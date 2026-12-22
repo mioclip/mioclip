@@ -3,8 +3,14 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
   pull_request:
     branches: [main]
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
   workflow_dispatch:
 
 concurrency:
@@ -77,6 +83,9 @@ jobs:
   lint-and-test-macos:
     name: Lint & Test (macOS)
     runs-on: macos-latest
+    # GitHub's free macOS runners periodically hit 15m queue timeouts before starting;
+    # keep Windows/Linux green and surface macOS results as non-blocking until macOS ships.
+    continue-on-error: true
 
     steps:
       - name: Checkout repository

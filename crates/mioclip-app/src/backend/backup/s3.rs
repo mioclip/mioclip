@@ -527,7 +527,9 @@ mod tests {
                 match method {
                     "PUT" => {
                         *store_c.lock().unwrap() = Some(body);
-                        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
                     }
                     "GET" if target.contains("list-type=2") => {
                         let maybe = store_c.lock().unwrap().clone();
@@ -540,33 +542,39 @@ mod tests {
                             "<ListBucketResult></ListBucketResult>".into()
                         };
                         let resp = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{xml}",
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{xml}",
                             xml.len()
                         );
                         let _ = stream.write_all(resp.as_bytes());
                     }
                     "GET" => {
                         if let Some(b) = store_c.lock().unwrap().clone() {
-                            let hdr =
-                                format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", b.len());
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                b.len()
+                            );
                             let _ = stream.write_all(hdr.as_bytes());
                             let _ = stream.write_all(&b);
                         } else {
-                            let _ = stream
-                                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
                         }
                     }
                     "DELETE" => {
                         *store_c.lock().unwrap() = None;
-                        let _ = stream
-                            .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n");
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
                     }
                     _ => {
                         let _ = stream.write_all(
-                            b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n",
+                            b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                         );
                     }
                 }
+                let _ = stream.flush();
+                let _ = stream.shutdown(std::net::Shutdown::Write);
             }
         });
 
