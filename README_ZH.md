@@ -22,6 +22,7 @@ https://github.com/user-attachments/assets/214e61ce-216a-46f3-bc83-5e834202355a
     <a href="#安装与下载">安装与下载</a> ·
     <a href="#界面预览">界面预览</a> ·
     <a href="#核心特性">核心特性</a> ·
+    <a href="#ai-skill开发扩展与规则">AI Skill</a> ·
     <a href="#开发与构建">开发与构建</a>
   </p>
 
@@ -51,8 +52,8 @@ https://github.com/user-attachments/assets/214e61ce-216a-46f3-bc83-5e834202355a
 
 前往 [MioClip 官网](https://mioclip.github.io/zh/) 或 [GitHub Releases 最新发布页](https://github.com/mioclip/mioclip/releases/latest) 下载：
 
-- **Windows 安装包（`*-setup.exe`）**：支持开始菜单快捷方式与规范卸载。
-- **免安装便携版（`*-windows-x86_64.zip`）**：解压后保持 `MioClip.exe` 与同级 `nsh/` 目录完整即可直接运行。
+- **Windows 安装包（`*-setup.exe`）**（推荐）：标准 Inno Setup 安装程序，支持开始菜单快捷方式、`mioclip://` 网页一键安装协议注册、`.mioclipextz` 文件关联与规范卸载。
+- **免安装便携版（`*-windows-x86_64.zip`）**：解压后保持 `MioClip.exe` 与同级 `nsh/` 目录完整即可直接运行。注意：便携版不写注册表，不支持网页一键安装（请在客户端内使用「扩展 → 通过链接安装」）。
 - **应用内签名热更新**：内置国内镜像优先级切换与签名校验，检查、下载与重启更新一键完成。
 
 配置保存在 `%LOCALAPPDATA%\com.unifan.mioclip\`（根目录存放可同步的 `settings.json`、`rule_subscriptions.json`、`rules\`、`extensions\`；`local\` 子目录隔离仅限本机的 `locals.json`、`secrets.json`、`cloud_sync.json`、`stats.json`、`mioclip.log`、`rules_cache\`）。
@@ -85,8 +86,9 @@ https://github.com/user-attachments/assets/214e61ce-216a-46f3-bc83-5e834202355a
 - 默认内置并自动同步 [MioClip 官方规则集](https://github.com/mioclip/mioclip-rules)，支持远程 HTTPS / `mioclip://` 一键订阅与本地 JSON 规则导入。
 - 深度覆盖 Office / WPS、Herdr 与 SSH 终端（自动复制 + `Ctrl+Insert`/`Shift+Insert`）、UU 远程静默、浏览器网址规则（`!` 白名单 / 通配符 / `regex:`）；**用户本地手写规则优先级始终高于订阅规则**。
 
-### 🧩 PopClip 扩展生态、文件夹子菜单与内置 QuickJS（v0.2.0）
-- **151 款官方扩展**：兼容 `.mioclipextz` / `.popclipextz` 扩展包（YAML / JSON）、URL 模板、模拟组合键、Shell / PowerShell 脚本、JS Module（`module: main.js`）以及内置 **QuickJS** 异步脚本引擎（`mioclip.fetch`、`XMLHttpRequest` 垫片、`mioclip.openHtml` 离线 HTML 预览、`capture html` + GFM 表格转 Markdown、点击加载图标协作取消）。
+### 🧩 PopClip 扩展生态、文件夹子菜单与内置 QuickJS（v0.4.0）
+- **153 款官方扩展**：兼容 `.mioclipextz` / `.popclipextz` 扩展包（YAML / JSON）、URL 模板、模拟组合键、Shell / PowerShell 脚本、JS Module（`module: main.js`）以及内置 **QuickJS** 异步脚本引擎（`mioclip.fetch` 流式 `onChunk`、`XMLHttpRequest` 垫片、`mioclip.showImage` 原生 SVG/WebP/GIF 图片气泡预览与一键复制保留动图、`file`/`folder` 门禁 + `mioclip.openPath`、`mioclip.openHtml` 离线 HTML 预览、`capture html` + GFM 表格转 Markdown、点击加载图标协作取消）。
+- **Iconify 在线图标、DPAPI 加密与界面缩放**：支持 `iconify:<prefix>:<name>` 在线图标搜索与本地磁盘缓存多镜像回退；`local/secrets.json` 默认启用 Windows DPAPI 加密存储；支持 100%–150% 分设备界面缩放。
 - **多层横向子菜单与嵌套文件夹**：最多支持 4 层悬停展开（移到空白处保持展开），支持 `submenu option` 折叠/平铺切换、单子项 `auto unwrap` 自动直出，以及 `preserve-color` / `svg:` / `file:<rel>.svg` / `square` / `circle` / `monospaced` 图标修饰。
 - **高效扩展中心**：内置**剪切（Cut）**动作、列表项直接拖拽排序与入组、纯快捷键撤销/重做排序（`Ctrl+Z` / `Ctrl+Shift+Z` / `Ctrl+Y`）、空文件夹自动隐藏箭头、新建文件夹/分隔符优先插在选中项后并自动滚入视野、精简文件夹弹窗、查看源码（支持复制为 Snippet）、创建副本、选项描述可点击链接以及 `mioclip version` 最低版本升级提示。
 - **工具条交互打磨**：默认 `40px` 高度并支持可同步的三档 **工具条大小**（`紧凑` / `标准` / `舒适`，最小文字宽度统一 `32px`）；独立 **触发与位置** 设置页签（含水平/垂直偏移与按钮提示速度）；HiDPI 自适应翻转定位、键盘输入自动隐藏及动态 AABB 离开 `150 DIP` 自动隐藏。
@@ -94,6 +96,39 @@ https://github.com/user-attachments/assets/214e61ce-216a-46f3-bc83-5e834202355a
 ### 📊 轻量本地用量统计与原生系统托盘
 - 按小时/天轻量存储弹出次数、调用转化率与扩展排行，支持 **今天 / 近 7 天 / 近 30 天 / 近 6 个月** 查看并自动低开销滚动清理超过 6 个月的历史记录。
 - 集成原生 Windows 托盘菜单（`显示主界面`、`打开扩展中心`、`划词弹出`、`长按粘贴`、`退出`），支持 **静默启动** 并在屏幕底部展示 Apple Design 风格就绪轻提示。
+
+---
+
+## AI Skill：开发扩展与规则
+
+官方提供两个专为 AI 助手（Cursor / Claude Code / Antigravity / Windsurf / Cline / Copilot / ChatGPT）定制的 **Skill**（渐进式披露结构，按需加载规范），一句话即可生成高质量扩展或取词适配规则集。
+
+### 1. 安装官方 Skill
+
+```bash
+# 扩展开发 Skill（.mioclipext / # mioclip YAML 代码片段）
+npx skills add mioclip/mioclip-extensions
+
+# 规则订阅 Skill（mioclip.rules/v1 JSON 规则集）
+npx skills add mioclip/mioclip-rules
+```
+
+也可以直接将 `SKILL.md` 原始链接喂给 AI 助手：
+- **扩展开发 Skill**：`https://raw.githubusercontent.com/mioclip/mioclip-extensions/main/skills/mioclip-extension-developer/SKILL.md`
+- **规则订阅 Skill**：`https://raw.githubusercontent.com/mioclip/mioclip-rules/main/skills/mioclip-rules-developer/SKILL.md`
+
+### 2. 开发扩展
+
+- **划词即装（Snippet）**：让 AI 输出以 `# mioclip` 开头的 YAML 代码块，在屏幕上直接选中该代码块即可弹出 **「安装扩展」** 按钮一键生效。
+- **扩展包开发（`.mioclipext`）**：在 `%LOCALAPPDATA%\com.unifan.mioclip\extensions\` 下新建 `MyTool.mioclipext/Config.yaml`（可附带 JS / SVG）进行本地实时调试。
+- **校验与收录**：在 [`mioclip/mioclip-extensions`](https://github.com/mioclip/mioclip-extensions) 中运行 `pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/validate.ps1` 校验通过后提 PR（加上 `author: { name, url }` 可在官网扩展中心展示可点击作者署名）。
+- **相关文档**：[开发文档](https://mioclip.github.io/zh/dev/) · [AI Skill 指南](https://mioclip.github.io/zh/dev/ai-skill/) · [扩展中心](https://mioclip.github.io/zh/extensions/)
+
+### 3. 开发取词规则（`mioclip.rules/v1`）
+
+- 用规则 Skill 生成 JSON 清单，涵盖应用取词策略（完全静默 / 无感取词 / 剪贴板增强）、终端安全快捷键（如 `Ctrl+Shift+C` / `Ctrl+Insert`）、手势抑制、无边框标题栏避让与网址排除规则（`!` 白名单、`*` 通配符、`regex:`）。
+- **本地测试**：将 `.json` 文件拖入客户端 **规则 → 订阅** 导入，或通过 HTTPS 链接 / `mioclip://subscribe-rules?url=...` 订阅。
+- **贡献规则**：向 [`mioclip/mioclip-rules`](https://github.com/mioclip/mioclip-rules) 提交 PR。完整字段说明见 [规则订阅开发规范](https://mioclip.github.io/zh/dev/rules/)。
 
 ---
 

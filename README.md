@@ -22,6 +22,7 @@ https://github.com/user-attachments/assets/e6093967-b928-4fc1-a837-b2071c18d9e9
     <a href="#installation">Installation</a> ·
     <a href="#screenshots">Screenshots</a> ·
     <a href="#key-features">Key Features</a> ·
+    <a href="#ai-skills-develop-extensions--rules">AI Skills</a> ·
     <a href="#development--build">Development</a>
   </p>
 
@@ -51,8 +52,8 @@ Built with **pure Rust** and the **NSH (`nsh` 0.10.1)** Direct2D native UI runti
 
 Visit the [Official Website](https://mioclip.github.io/) or [GitHub Releases](https://github.com/mioclip/mioclip/releases/latest) to download:
 
-- **Windows Installer (`*-setup.exe`)**: Standard installer with start-menu shortcut and clean uninstall.
-- **Portable Archive (`*-windows-x86_64.zip`)**: Extract anywhere and run `MioClip.exe` alongside its `nsh/` resource folder.
+- **Windows Installer (`*-setup.exe`)** *(recommended)*: Standard Inno Setup installer with start-menu shortcut, `mioclip://` one-click web install protocol registration, `.mioclipextz` file associations, and clean uninstall.
+- **Portable Archive (`*-windows-x86_64.zip`)**: Extract anywhere and run `MioClip.exe` alongside its `nsh/` resource folder. Note: portable builds do not write to the registry, so use **Extensions → Install from URL** inside the app instead of `mioclip://` web one-click install.
 - **Built-in Signed Updater**: Automatic update checks with priority mirror switching and signature verification.
 
 User settings are stored under `%LOCALAPPDATA%\com.unifan.mioclip\` (with syncable `settings.json`, `rule_subscriptions.json`, `rules\`, and `extensions\` at the root, and machine-local `locals.json`, `secrets.json`, `cloud_sync.json`, `stats.json`, `mioclip.log`, and `rules_cache\` isolated under `local\`).
@@ -85,8 +86,9 @@ User settings are stored under `%LOCALAPPDATA%\com.unifan.mioclip\` (with syncab
 - Subscribe to the [Official MioClip Ruleset](https://github.com/mioclip/mioclip-rules) or third-party HTTP/local `.json` manifests for per-app strategies (Pure UIA, Clipboard Fallback, Disabled), Office/WPS adapters, terminal auto-copy adapters (`Ctrl+Insert` / `Shift+Insert`), browser URL filters (`!` whitelist, `*` wildcards, `regex:`), and automatic mirror failover.
 - User-defined local rules always override subscribed rules cleanly.
 
-### 🧩 PopClip-Compatible Extensions, Folders & Embedded QuickJS (v0.2.0)
-- **151 Official Extensions**: Supports `.mioclipextz` / `.popclipextz` packages (YAML / JSON configs), URL templates, keystroke sequences, Shell/PowerShell actions, JS Modules (`module: main.js`), and sandboxed QuickJS (`mioclip.fetch`, `XMLHttpRequest`, `mioclip.openHtml`, `capture html` + GFM table Markdown conversion, cooperative spinner-click cancel).
+### 🧩 PopClip-Compatible Extensions, Folders & Embedded QuickJS (v0.4.0)
+- **153 Official Extensions**: Supports `.mioclipextz` / `.popclipextz` packages (YAML / JSON configs), URL templates, keystroke sequences, Shell/PowerShell actions, JS Modules (`module: main.js`), and sandboxed QuickJS (`mioclip.fetch` with SSE streaming `onChunk`, `XMLHttpRequest`, `mioclip.showImage` native SVG/WebP/GIF preview bubbles with 1-click copy preserving GIF animation, `file`/`folder` requirements + `mioclip.openPath`, `mioclip.openHtml`, `capture html` + GFM table Markdown conversion, cooperative spinner-click cancel).
+- **Iconify Online Icons, DPAPI Secrets & UI Scale**: `iconify:<prefix>:<name>` online icon search with local disk cache & mirror fallback, Windows DPAPI-encrypted `local/secrets.json`, and 100%–150% per-device interface scaling.
 - **Cascading Horizontal Submenus & Nested Folders**: Up to 4 levels deep with hover expansion, single-item `auto unwrap`, user-toggleable `submenu option`, and popclip-style icon modifiers (`preserve-color`, `svg:`, `file:<rel>.svg`, `square`/`circle`/`monospaced`).
 - **Streamlined Extension Center**: Built-in **Cut** extension, direct drag-and-drop reordering & nesting, keyboard layout undo/redo (`Ctrl+Z` / `Ctrl+Shift+Z` / `Ctrl+Y`), empty folders without disclosure chevrons, smart insert near selection with auto-scroll, source viewer (`Copy as Snippet`), duplicate extension, clickable links in option descriptions, and `mioclip version` upgrade prompts.
 - **Tuned Floating Bar Ergonomics**: Default `40px` height with synced integer-enum size presets (`Compact` / `Standard` / `Large`, min `32px` text button width), standalone **Trigger & Position** settings tab, HiDPI DIP-consistent placement & edge flipping, synced Tooltip Speed, keyboard input auto-dismiss, and `150 DIP` dynamic AABB away auto-dismiss.
@@ -94,6 +96,39 @@ User settings are stored under `%LOCALAPPDATA%\com.unifan.mioclip\` (with syncab
 ### 📊 Local Usage Analytics & Native System Tray
 - Lightweight hourly/daily local usage storage (`today`, `7 days`, `30 days`, `6 months` with automatic rolling retention past 6 months).
 - Native Windows System Tray (`Show Main Window`, `Open Extensions`, `Selection Popup`, `Long-Press Paste`, `Quit`) and optional **Silent Startup** with a brief Apple-style status HUD.
+
+---
+
+## AI Skills: Develop Extensions & Rules
+
+MioClip provides two official AI Skills (Cursor, Claude Code, Antigravity, Windsurf, Cline, Copilot, ChatGPT) with progressive disclosure references so you can generate production-ready extensions and capture rules in one prompt.
+
+### 1. Install Official Skills
+
+```bash
+# Extension developer skill (.mioclipext / # mioclip YAML snippets)
+npx skills add mioclip/mioclip-extensions
+
+# Capture rules developer skill (mioclip.rules/v1 JSON packs)
+npx skills add mioclip/mioclip-rules
+```
+
+Or reference the raw `SKILL.md` URLs directly in your AI tool:
+- **Extensions Skill**: `https://raw.githubusercontent.com/mioclip/mioclip-extensions/main/skills/mioclip-extension-developer/SKILL.md`
+- **Rules Skill**: `https://raw.githubusercontent.com/mioclip/mioclip-rules/main/skills/mioclip-rules-developer/SKILL.md`
+
+### 2. Develop Extensions
+
+- **Instant Snippet Install**: Ask your AI to output a `# mioclip` YAML snippet, then simply select the YAML text on screen — MioClip detects it and pops up an **Install Extension** button.
+- **Package Development (`.mioclipext`)**: Place `MyTool.mioclipext/Config.yaml` (plus optional JS/SVG files) under `%LOCALAPPDATA%\com.unifan.mioclip\extensions\` for live debugging.
+- **Validate & Contribute**: Run `pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/validate.ps1` in [`mioclip/mioclip-extensions`](https://github.com/mioclip/mioclip-extensions) and open a PR (add `author: { name, url }` for clickable creator attribution on the official store).
+- **Guides**: [Developer Docs](https://mioclip.github.io/dev/) · [AI Skill Guide](https://mioclip.github.io/dev/ai-skill/) · [Extensions Store](https://mioclip.github.io/extensions/)
+
+### 3. Develop Capture Rules (`mioclip.rules/v1`)
+
+- Use the Rules Skill to generate JSON manifests covering per-app capture modes (`disabled` / `non-invasive` / `clipboard`), terminal-safe shortcuts (e.g. `Ctrl+Shift+C` / `Ctrl+Insert`), gesture suppression, borderless titlebar insets, and URL exclusions (`!` whitelist, `*` wildcards, `regex:`).
+- **Test Locally**: Drag and drop your `.json` file into **Rules → Subscriptions** (or subscribe via an HTTPS URL / `mioclip://subscribe-rules?url=...`).
+- **Contribute**: Open a PR against [`mioclip/mioclip-rules`](https://github.com/mioclip/mioclip-rules). Full schema: [Rules Authoring Spec](https://mioclip.github.io/dev/rules/).
 
 ---
 
