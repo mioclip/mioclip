@@ -2966,4 +2966,219 @@ return JSON.stringify({ states, readyState: xhr.readyState, hasGlobal: typeof XM
         assert_eq!(img.caption, "QR");
         assert_eq!((img.width, img.height), (240, 240));
     }
+
+    #[test]
+    fn new_catalog_extensions_run_cleanly_in_quickjs() {
+        let ext_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../mioclip-extensions/extensions");
+        if !ext_root.is_dir() {
+            return;
+        }
+
+        let load_actions = |folder: &str| {
+            let dir = ext_root.join(folder);
+            let loaded = mioclip_ext::config::load_package(&dir).unwrap();
+            let built = mioclip_ext::model::Extension::from_value(&loaded.value).unwrap();
+            let compiled = mioclip_ext::compile_extension_in(&built.extension, Some(&dir)).unwrap();
+            let mut flat = Vec::new();
+            for act in compiled.actions {
+                match act.kind {
+                    mioclip_ext::CompiledKind::Submenu { items } => {
+                        for item in items {
+                            if !matches!(item.kind, mioclip_ext::CompiledKind::Separator) {
+                                flat.push(item);
+                            }
+                        }
+                    }
+                    _ => flat.push(act),
+                }
+            }
+            (dir, flat)
+        };
+
+        let run_js = |dir: &std::path::Path,
+                      act: &mioclip_ext::CompiledAction,
+                      text: &str,
+                      opts: &[(&str, &str)]| {
+            let mioclip_ext::CompiledKind::JavaScript { source } = &act.kind else {
+                panic!("expected JavaScript action for {}", act.title);
+            };
+            let mut map = HashMap::new();
+            for (k, v) in opts {
+                map.insert((*k).to_owned(), (*v).to_owned());
+            }
+            let inv = test_inv(text, text, &map);
+            run_outcome(source, Some(dir), act.identifier.as_deref(), &inv)
+                .unwrap_or_else(|e| panic!("{} failed: {e}", act.title))
+        };
+
+        // 1. PanguSpacing
+        let (dir, acts) = load_actions("PanguSpacing.mioclipext");
+        assert_eq!(
+            run_js(
+                &dir,
+                &acts[0],
+                "使用MioClip在Windows11上运行`fooBar`和https://example.com/a中文",
+                &[("normalize_punctuation", "0")],
+            )
+            .text
+            .as_deref(),
+            Some("使用 MioClip 在 Windows11 上运行 `fooBar` 和 https://example.com/a 中文")
+        );
+        assert_eq!(
+            run_js(
+                &dir,
+                &acts[0],
+                "你好,世界!",
+                &[("normalize_punctuation", "1")]
+            )
+            .text
+            .as_deref(),
+            Some("你好，世界！")
+        );
+
+        // 2. QuickGenerators (UUID, NanoID, password, ISO, Unix)
+        let (dir, acts) = load_actions("QuickGenerators.mioclipext");
+        let uuid = run_js(&dir, &acts[0], "", &[]).text.unwrap();
+        assert_eq!(uuid.len(), 36);
+        assert_eq!(uuid.chars().nth(14), Some('4'));
+        assert_eq!(run_js(&dir, &acts[1], "", &[]).text.unwrap().len(), 21);
+        assert_eq!(
+            run_js(&dir, &acts[2], "", &[("password_length", "20")])
+                .text
+                .unwrap()
+                .len(),
+            20
+        );
+        let iso = run_js(&dir, &acts[3], "", &[]).text.unwrap();
+        assert!(iso.ends_with('Z') && iso.contains('T'));
+        let unix = run_js(&dir, &acts[4], "", &[]).text.unwrap();
+        assert!(unix.parse::<u64>().unwrap() > 1_700_000_000);
+
+        // 3. TableToMarkdown
+        let (dir, acts) = load_actions("TableToMarkdown.mioclipext");
+        assert_eq!(
+            run_js(
+                &dir,
+                &acts[0],
+                "Name\tScore\nAlice\t100",
+                &[("alignment", "left")]
+            )
+            .text
+            .as_deref(),
+            Some("| Name | Score |\n| --- | --- |\n| Alice | 100 |")
+        );
+        assert_eq!(
+            run_js(
+                &dir,
+                &acts[0],
+                "\"A, B\",C|D\n1,2",
+                &[("alignment", "center")],
+            )
+            .text
+            .as_deref(),
+            Some("| A, B | C\\|D |\n| :---: | :---: |\n| 1 | 2 |")
+        );
+        assert_eq!(
+            run_js(
+                &dir,
+                &acts[0],
+                "K,V\na,\"x\"\"y\"",
+                &[("alignment", "right")]
+            )
+            .text
+            .as_deref(),
+            Some("| K | V |\n| ---: | ---: |\n| a | x\"y |")
+        );
+
+        // 4. MakeLink (URL-selected path works regardless of clipboard contents/lock)
+        let (dir, acts) = load_actions("MakeLink.mioclipext");
+        let md = run_js(
+            &dir,
+            &acts[0],
+            "https://mioclip.github.io",
+            &[("format", "markdown")],
+        )
+        .text
+        .unwrap();
+        assert!(md.ends_with("](https://mioclip.github.io)") && md.starts_with('['));
+        let html = run_js(
+            &dir,
+            &acts[0],
+            "https://mioclip.github.io",
+            &[("format", "html")],
+        )
+        .text
+        .unwrap();
+        assert!(
+            html.starts_with(r#"<a href="https://mioclip.github.io">"#) && html.ends_with("</a>")
+        );
+
+        // 5. PreviewImage
+        let (dir, acts) = load_actions("PreviewImage.mioclipext");
+        let svg_out = run_js(
+            &dir,
+            &acts[1],
+            r##"<svg viewBox="0 0 10 10"><rect width="10" height="10" fill="#000"/></svg>"##,
+            &[],
+        );
+        assert!(svg_out.show_image.and_then(|i| i.svg).is_some());
+        let uri_out = run_js(
+            &dir,
+            &acts[2],
+            "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+            &[],
+        );
+        assert!(uri_out.show_image.and_then(|i| i.data_uri).is_some());
+
+        // 6. Barcode
+        let (dir, acts) = load_actions("Barcode.mioclipext");
+        let b128 = run_js(&dir, &acts[0], "MIOCLIP-123", &[])
+            .show_image
+            .unwrap();
+        assert!(b128.svg.as_deref().unwrap().contains("<rect"));
+        assert!(b128.caption.contains("Code 128"));
+        let bean = run_js(&dir, &acts[0], "690123456789", &[])
+            .show_image
+            .unwrap();
+        assert!(bean.svg.as_deref().unwrap().contains("<rect"));
+        assert!(bean.caption.contains("EAN-13 · 6901234567892"));
+
+        // 7. CronExplain
+        let (dir, acts) = load_actions("CronExplain.mioclipext");
+        let c1 = run_js(&dir, &acts[0], "0 9 * * 1-5", &[]);
+        assert!(c1.explicit_show && c1.show_preview);
+        assert!(c1.text.as_deref().unwrap().contains("09:00"));
+        let c2 = run_js(&dir, &acts[0], "@daily", &[]);
+        assert!(c2.text.as_deref().unwrap().contains("0 0 * * *"));
+
+        // 8. JSONConvert
+        let (dir, acts) = load_actions("JSONConvert.mioclipext");
+        let ts = run_js(
+            &dir,
+            &acts[0],
+            r#"{"id":1,"name":"Mio"}"#,
+            &[("outputMode", "preview"), ("rootName", "User")],
+        );
+        assert!(
+            ts.text
+                .as_deref()
+                .unwrap()
+                .contains("export interface User")
+        );
+        let yml = run_js(
+            &dir,
+            &acts[1],
+            r#"{"name":"Mio","tags":["rust","nsh"]}"#,
+            &[("outputMode", "preview")],
+        );
+        assert!(yml.text.as_deref().unwrap().contains("name: Mio"));
+        let js = run_js(
+            &dir,
+            &acts[2],
+            "name: Mio\ncount: 3\nok: true\n",
+            &[("outputMode", "preview")],
+        );
+        assert!(js.text.as_deref().unwrap().contains("\"count\": 3"));
+    }
 }
