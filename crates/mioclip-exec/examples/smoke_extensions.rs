@@ -229,14 +229,9 @@ fn main() {
     assert!(out.contains("U+0041") && out.contains("[ZWSP] (U+200B)") && out.contains("U+4E2D"));
     passed += 1;
 
-    // 3. Calculate, ColorConverter, UnitConvert, TextStatistics, SumNumbers
+    // 3. Calculate, UnitConvert, TextStatistics, SumNumbers
     let b = load_bundle(&ext_root, "Calculate.mioclipext");
     assert_eq!(run_show_action(&b, 0, "(20+5)*4", &[]), "(20+5)*4 = 100");
-    passed += 1;
-
-    let b = load_bundle(&ext_root, "ColorConverter.mioclipext");
-    let col = run_show_action(&b, 0, "#3b82f6", &[]);
-    assert!(col.contains("#3B82F6") && col.contains("rgb(59, 130, 246)"));
     passed += 1;
 
     let b = load_bundle(&ext_root, "UnitConvert.mioclipext");
@@ -373,6 +368,7 @@ fn main() {
 
     let b = load_bundle(&ext_root, "MarkdownTools.mioclipext");
     assert_eq!(run_paste_action(&b, 0, "x", &[]), "**x**");
+    assert_eq!(run_paste_action(&b, 5, "a\nb", &[]), "- a\n- b");
     passed += 1;
 
     let b = load_bundle(&ext_root, "Slugify.mioclipext");
@@ -430,21 +426,7 @@ fn main() {
     assert_eq!(run_paste_action(&b, 0, "onlyone", &[]), "onlyone");
     passed += 1;
 
-    // 11. HashGenerator (real PowerShell shell execution + temp file cleanup)
-    let count_temp_ps1 = || -> usize {
-        std::fs::read_dir(std::env::temp_dir())
-            .map(|rd| {
-                rd.filter_map(Result::ok)
-                    .filter(|e| {
-                        let n = e.file_name();
-                        let s = n.to_string_lossy();
-                        s.starts_with("mioclip-") && s.ends_with(".ps1")
-                    })
-                    .count()
-            })
-            .unwrap_or(0)
-    };
-    let ps1_before = count_temp_ps1();
+    // 11. HashGenerator (pure JS MD5 + SHA-256, ASCII & UTF-8 CJK)
     let b = load_bundle(&ext_root, "HashGenerator.mioclipext");
     let md5_low = run_paste_action(&b, 0, "hello", &[("uppercase", "0")]);
     assert_eq!(md5_low, "5d41402abc4b2a76b9719d911017c592");
@@ -453,10 +435,12 @@ fn main() {
         sha_up,
         "2CF24DBA5FB0A30E26E83B2AC5B9E29E1B161E5C1FA7425E73043362938B9824"
     );
+    let md5_cjk = run_paste_action(&b, 0, "你好", &[("uppercase", "0")]);
+    assert_eq!(md5_cjk, "7eca689f0d3389d9dea66ae112e5cfd7");
+    let sha_cjk = run_paste_action(&b, 1, "你好", &[("uppercase", "0")]);
     assert_eq!(
-        count_temp_ps1(),
-        ps1_before,
-        "temp .ps1 script was not cleaned up"
+        sha_cjk,
+        "670d9743542cae3ea7ebe36af56bd53648b0a1126162e78d81a32934a711302e"
     );
     passed += 1;
 
