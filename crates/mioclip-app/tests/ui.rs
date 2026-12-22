@@ -3060,3 +3060,108 @@ fn show_image_e2e_local_file_data_uri_svg_4096_limit_and_async_copy() -> Result<
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
+
+#[test]
+fn online_icon_picker_selected_choice_hover_keeps_primary_background() -> Result<(), String> {
+    let state = MockBackend::with_sample_data();
+    state.lock().unwrap().snapshot.appearance = 2;
+    let mut app = start_app_with(state, MockUpdateDriver::with_update("0.2.0"), 1);
+
+    app.wait_for("id:extensions-enabled")?;
+    app.press("id:icon-btn-cloud.translate")?;
+    app.wait_for("自定义图标")?;
+    app.press("在线图标")?;
+    app.wait_for("Lucide")?;
+
+    let all_id = app
+        .screen()
+        .press_target("全部")?
+        .expect("All press target");
+    let lucide_id = app
+        .screen()
+        .press_target("Lucide")?
+        .expect("Lucide press target");
+    let tabler_id = app
+        .screen()
+        .press_target("Tabler")?
+        .expect("Tabler press target");
+    let all_sel = format!("view:{all_id}");
+    let lucide_sel = format!("view:{lucide_id}");
+    let tabler_sel = format!("view:{tabler_id}");
+
+    let to_rgb = |raw: u32| -> (f32, f32, f32, f32) {
+        let c = nsh_core::Rgba::from(nsh_core::Color(raw));
+        (c.r, c.g, c.b, c.a)
+    };
+    let get_rgba =
+        |app: &nsh_testing::Headless, sel: &str| -> Result<(f32, f32, f32, f32), String> {
+            let st = app
+                .screen()
+                .view_style(sel)?
+                .unwrap_or_else(|| panic!("missing view_style for {sel}"));
+            let raw = st
+                .background_color
+                .unwrap_or_else(|| panic!("missing bg for {sel}: {st:?}"));
+            Ok(to_rgb(raw))
+        };
+
+    // 1. Hover unselected Lucide -> light muted gray (#E8E8ED).
+    app.hover(&lucide_sel)?;
+    app.settle();
+    let (r, g, b, a) = get_rgba(&app, &lucide_sel)?;
+    println!("1_LUCIDE_UNSELECTED_HOVER=({r:.3}, {g:.3}, {b:.3}, {a:.3})");
+    assert!(
+        r > 0.85 && g > 0.85 && b > 0.85,
+        "expected unselected hovered Lucide to be light muted gray, got ({r:.3}, {g:.3}, {b:.3}, {a:.3})"
+    );
+
+    // 2. Click Lucide while hovered -> MUST turn blue primary (#007AFFE6).
+    app.press(&lucide_sel)?;
+    app.settle();
+    let (r, g, b, a) = get_rgba(&app, &lucide_sel)?;
+    println!("2_LUCIDE_AFTER_PRESS=({r:.3}, {g:.3}, {b:.3}, {a:.3})");
+    assert!(
+        r < 0.15 && g > 0.40 && b > 0.90 && a > 0.85,
+        "expected Lucide after-press bg to be blue primary, got ({r:.3}, {g:.3}, {b:.3}, {a:.3})"
+    );
+
+    // 3. Move hover to 全部 (now unselected) -> 全部 muted gray, Lucide solid blue.
+    app.hover(&all_sel)?;
+    app.settle();
+    let (ar, ag, ab, aa) = get_rgba(&app, &all_sel)?;
+    let (lr, lg, lb, la) = get_rgba(&app, &lucide_sel)?;
+    println!(
+        "3_ALL_HOVER=({ar:.3}, {ag:.3}, {ab:.3}, {aa:.3}) LUCIDE_IDLE=({lr:.3}, {lg:.3}, {lb:.3}, {la:.3})"
+    );
+    assert!(
+        ar > 0.85 && ag > 0.85 && ab > 0.85,
+        "expected unselected hovered 全部 to be light muted gray, got ({ar:.3}, {ag:.3}, {ab:.3}, {aa:.3})"
+    );
+    assert!(
+        lr < 0.15 && lg > 0.40 && lb > 0.90 && la > 0.98,
+        "expected idle selected Lucide to be solid blue primary, got ({lr:.3}, {lg:.3}, {lb:.3}, {la:.3})"
+    );
+
+    // 4. Move hover back to Lucide -> still blue (#007AFFE6).
+    app.hover(&lucide_sel)?;
+    app.settle();
+    let (r, g, b, a) = get_rgba(&app, &lucide_sel)?;
+    println!("4_LUCIDE_REHOVER=({r:.3}, {g:.3}, {b:.3}, {a:.3})");
+    assert!(
+        r < 0.15 && g > 0.40 && b > 0.90 && a > 0.85,
+        "expected re-hovered selected Lucide to stay blue primary, got ({r:.3}, {g:.3}, {b:.3}, {a:.3})"
+    );
+
+    // 5. Click Tabler & hover Tabler -> blue (#007AFFE6).
+    app.press(&tabler_sel)?;
+    app.hover(&tabler_sel)?;
+    app.settle();
+    let (r, g, b, a) = get_rgba(&app, &tabler_sel)?;
+    println!("5_TABLER_SELECTED_HOVER=({r:.3}, {g:.3}, {b:.3}, {a:.3})");
+    assert!(
+        r < 0.15 && g > 0.40 && b > 0.90 && a > 0.85,
+        "expected selected hovered Tabler to be blue primary, got ({r:.3}, {g:.3}, {b:.3}, {a:.3})"
+    );
+
+    Ok(())
+}

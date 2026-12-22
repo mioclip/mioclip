@@ -1466,29 +1466,37 @@ pub fn action_button(
         .rounded(px(metrics.btn_radius))
         .focus_visible(|s| s.border_1().border_color(move || theme().primary))
         .hover(move |s| {
-            if confirmed.get() {
-                s.bg(move || theme().primary)
-            } else if is_any_pending() {
-                s
-            } else {
-                s.bg(AdaptiveColor::new(
-                    rgb(0x000000).opacity(0.07),
-                    rgb(0xFFFFFF).opacity(0.12),
-                ))
-            }
+            s.bg(move || {
+                if confirmed.get() {
+                    theme().primary
+                } else if is_any_pending() {
+                    if is_this_loading() {
+                        theme().primary.opacity(0.12)
+                    } else {
+                        AdaptiveColor::from(rgb(0x000000).opacity(0.0))
+                    }
+                } else {
+                    AdaptiveColor::new(rgb(0x000000).opacity(0.07), rgb(0xFFFFFF).opacity(0.12))
+                }
+            })
         })
         .active(move |s| {
             if is_pure_submenu {
                 s
-            } else if confirmed.get() {
-                s.bg(move || theme().primary)
-            } else if is_any_pending() {
-                s
             } else {
-                s.bg(AdaptiveColor::new(
-                    rgb(0x000000).opacity(0.13),
-                    rgb(0xFFFFFF).opacity(0.18),
-                ))
+                s.bg(move || {
+                    if confirmed.get() {
+                        theme().primary
+                    } else if is_any_pending() {
+                        if is_this_loading() {
+                            theme().primary.opacity(0.12)
+                        } else {
+                            AdaptiveColor::from(rgb(0x000000).opacity(0.0))
+                        }
+                    } else {
+                        AdaptiveColor::new(rgb(0x000000).opacity(0.13), rgb(0xFFFFFF).opacity(0.18))
+                    }
+                })
             }
         })
         .style_when(move || confirmed.get(), |s| s.bg(move || theme().primary))

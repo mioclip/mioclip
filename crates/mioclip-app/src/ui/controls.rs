@@ -1291,11 +1291,13 @@ pub fn choice(
         .disabled_style(|s| s.opacity(0.35))
         .focus_visible(|s| s.border_color(move || theme().primary))
         .hover(move |s| {
-            if sel_hover.get() {
-                s.opacity(0.90)
-            } else {
-                s.bg(move || theme().muted)
-            }
+            s.bg(move || {
+                if sel_hover.get() {
+                    theme().primary.opacity(0.90)
+                } else {
+                    theme().muted
+                }
+            })
         })
         .active(|s| s.opacity(0.78))
         .style_with(move |s| {

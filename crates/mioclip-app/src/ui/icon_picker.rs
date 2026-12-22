@@ -759,11 +759,13 @@ fn render_icon_mode(state: IconPickerState) -> View {
                                     }
                                 })
                                 .hover(move |s| {
-                                    if is_sel() {
-                                        s.bg(move || theme().primary.opacity(0.12))
-                                    } else {
-                                        s.bg(move || theme().muted)
-                                    }
+                                    s.bg(move || {
+                                        if is_sel() {
+                                            theme().primary.opacity(0.12)
+                                        } else {
+                                            theme().muted
+                                        }
+                                    })
                                 })
                                 .child(icon(name, 17.0, 2.0, move || {
                                     if is_sel() {
@@ -1064,11 +1066,13 @@ fn render_online_mode(state: IconPickerState) -> View {
                                 }
                             })
                             .hover(move |s| {
-                                if is_sel_hover() {
-                                    s.bg(move || theme().primary.opacity(0.12))
-                                } else {
-                                    s.bg(move || theme().muted)
-                                }
+                                s.bg(move || {
+                                    if is_sel_hover() {
+                                        theme().primary.opacity(0.12)
+                                    } else {
+                                        theme().muted
+                                    }
+                                })
                             })
                             .child(svg_icon(svg_render, 17.0, move || {
                                 if is_sel() {
