@@ -212,6 +212,12 @@ fn translate_en(key: &str) -> Option<&'static str> {
         "确认胶囊" => "Confirmation pill",
         "关闭" => "Off",
         "查看源码" => "View source",
+        "打开目录" => "Open folder",
+        "重新加载" => "Reload",
+        "已重新加载" => "Reloaded",
+        "外部编辑后点击右上角刷新即可生效" => {
+            "Click reload after editing externally to apply"
+        }
         "创建副本" => "Duplicate",
         "已创建扩展副本" => "Extension duplicated",
         "复制源码" => "Copy source",
@@ -372,6 +378,14 @@ fn translate_en(key: &str) -> Option<&'static str> {
         "15 个" => "15",
         "20 个" => "20",
         "更多" => "More",
+        "生效应用" => "Active apps",
+        "仅限以下" => "Only in",
+        "排除以下" => "Hide in",
+        "选择运行中" => "Running apps",
+        "添加" => "Add",
+        "添加至少一个应用后生效" => "Add at least one app to take effect",
+        "暂无运行中的可见应用" => "No visible running apps",
+        "例如 code.exe" => "e.g. code.exe",
         _ => return None,
     })
 }

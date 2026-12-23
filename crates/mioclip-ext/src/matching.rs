@@ -47,6 +47,7 @@ pub struct Matcher {
     requirements: Requirements,
     regex: Option<Regex>,
     required_apps: Vec<String>,
+    extra_required_apps: Vec<String>,
     excluded_apps: Vec<String>,
     never: bool,
 }
@@ -107,6 +108,29 @@ impl Matcher {
         self
     }
 
+    /// Intersects user-configured allowed apps with any manifest `required apps`.
+    pub fn add_user_required_apps(&mut self, apps: Vec<String>) {
+        if self.extra_required_apps.is_empty() {
+            self.extra_required_apps = apps;
+        } else {
+            self.extra_required_apps
+                .retain(|existing| apps.iter().any(|cand| cand.eq_ignore_ascii_case(existing)));
+        }
+    }
+
+    /// Unions user-configured excluded apps with any manifest `excluded apps`.
+    pub fn add_user_excluded_apps(&mut self, apps: Vec<String>) {
+        for app in apps {
+            if !self
+                .excluded_apps
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(&app))
+            {
+                self.excluded_apps.push(app);
+            }
+        }
+    }
+
     /// Decide whether the action appears, and what text it gets.
     pub fn evaluate(&self, full_text: &str, process: &str, ctx: &Context) -> Option<Match> {
         if self.never || !self.app_allows(process) {
@@ -150,6 +174,10 @@ impl Matcher {
 
     pub fn app_allows(&self, process: &str) -> bool {
         if !self.required_apps.is_empty() && !matches_app(process, &self.required_apps) {
+            return false;
+        }
+        if !self.extra_required_apps.is_empty() && !matches_app(process, &self.extra_required_apps)
+        {
             return false;
         }
         !matches_app(process, &self.excluded_apps)
@@ -339,5 +367,22 @@ mod tests {
 
         let url_matcher = Matcher::new(reqs(&["url"]));
         assert!(url_matcher.evaluate("", "notepad.exe", &ctx()).is_none());
+    }
+
+    #[test]
+    fn user_app_filters_intersect_required_and_union_excluded() {
+        let mut m = Matcher::new(Requirements::default_text())
+            .with_required_apps(vec!["code.exe".into(), "cursor.exe".into()]);
+        m.add_user_required_apps(vec!["code.exe".into(), "notepad.exe".into()]);
+        assert!(m.app_allows("code.exe"));
+        assert!(!m.app_allows("cursor.exe"));
+        assert!(!m.app_allows("notepad.exe"));
+
+        let mut ex =
+            Matcher::new(Requirements::default_text()).with_excluded_apps(vec!["excel.exe".into()]);
+        ex.add_user_excluded_apps(vec!["notepad.exe".into(), "excel.exe".into()]);
+        assert!(!ex.app_allows("excel.exe"));
+        assert!(!ex.app_allows("notepad.exe"));
+        assert!(ex.app_allows("code.exe"));
     }
 }

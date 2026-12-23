@@ -335,6 +335,11 @@ pub struct Settings {
     pub ui_scale: UiScale,
     /// Selected cloud sync provider tab: 0 = WebDAV (default), 1 = S3 (stored in `local/locals.json`).
     pub cloud_provider: CloudProvider,
+    /// Machine-local/per-OS extension app filters (empty when unused; pruned from `settings.json`).
+    pub extension_app_filters: std::collections::HashMap<String, ExtensionAppFilter>,
+    /// Preserved extension app filters belonging to other operating systems.
+    pub other_platform_extension_app_filters:
+        std::collections::HashMap<String, std::collections::HashMap<String, ExtensionAppFilter>>,
     /// Every key we did not recognise, preserved as-is.
     pub extra: Map<String, Value>,
 }
@@ -382,6 +387,8 @@ impl Default for Settings {
             bar_max_items: 0,
             ui_scale: UiScale::default(),
             cloud_provider: CloudProvider::default(),
+            extension_app_filters: std::collections::HashMap::new(),
+            other_platform_extension_app_filters: std::collections::HashMap::new(),
             extra: Map::new(),
         }
     }
@@ -416,6 +423,7 @@ const KNOWN: &[&str] = &[
     "bar max items",
     "ui scale",
     "cloud provider",
+    "extension app filters",
 ];
 
 /// How far the bar may be pushed from the selection, either way.
@@ -434,6 +442,45 @@ pub fn is_valid_bar_max_items(v: u32) -> bool {
     v == 0 || (BAR_MAX_ITEMS_MIN..=BAR_MAX_ITEMS_MAX).contains(&v)
 }
 
+/// Per-extension app filter mode configured by the user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ExtensionAppFilterMode {
+    #[default]
+    All,
+    Only,
+    Exclude,
+}
+
+/// Per-extension user app filter (`only` whitelist or `exclude` blacklist).
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub struct ExtensionAppFilter {
+    #[serde(default)]
+    pub mode: ExtensionAppFilterMode,
+    #[serde(default)]
+    pub apps: Vec<String>,
+}
+
+impl ExtensionAppFilter {
+    /// Returns true when this filter actively restricts which apps show the extension.
+    pub fn is_active(&self) -> bool {
+        self.mode != ExtensionAppFilterMode::All && !self.apps.is_empty()
+    }
+
+    /// Trims, lowercases, and deduplicates `apps` in place while preserving order.
+    pub fn normalize(&mut self) {
+        let mut seen = std::collections::HashSet::new();
+        let mut clean = Vec::with_capacity(self.apps.len());
+        for raw in &self.apps {
+            let norm = raw.trim().to_ascii_lowercase();
+            if !norm.is_empty() && seen.insert(norm.clone()) {
+                clean.push(norm);
+            }
+        }
+        self.apps = clean;
+    }
+}
+
 /// Special value indicating an extension should force-display its text title.
 pub const CUSTOM_ICON_TEXT: &str = "text";
 /// Alias for force-displaying text title (no icon).
@@ -449,6 +496,10 @@ impl Settings {
         self.local_extension_options.remove(id);
         self.extension_sources.remove(id);
         self.extension_icons.remove(id);
+        self.extension_app_filters.remove(id);
+        for map in self.other_platform_extension_app_filters.values_mut() {
+            map.remove(id);
+        }
         for folder in &mut self.extension_folders {
             folder.items.retain(|x| x != id);
         }
@@ -587,6 +638,36 @@ impl Settings {
             _ => {}
         }
         string_list("excluded urls", &mut settings.excluded_urls);
+
+        if let Some(Value::Object(by_os)) = map.get("extension app filters") {
+            for (os_key, per_ext_val) in by_os {
+                let Some(per_ext_obj) = per_ext_val.as_object() else {
+                    continue;
+                };
+                let mut parsed_bucket = std::collections::HashMap::new();
+                for (ext_id, f_val) in per_ext_obj {
+                    if let Ok(mut filter) =
+                        serde_json::from_value::<ExtensionAppFilter>(f_val.clone())
+                    {
+                        filter.normalize();
+                        if filter.is_active() {
+                            parsed_bucket.insert(ext_id.clone(), filter);
+                        }
+                    }
+                }
+                if parsed_bucket.is_empty() {
+                    continue;
+                }
+                let norm = normalize_platform_key(os_key);
+                if norm == CURRENT_PLATFORM {
+                    settings.extension_app_filters = parsed_bucket;
+                } else {
+                    settings
+                        .other_platform_extension_app_filters
+                        .insert(norm, parsed_bucket);
+                }
+            }
+        }
 
         Self::parse_extension_options_map(
             map,
@@ -970,6 +1051,30 @@ impl Settings {
         };
         // Appended last, and never allowed to shadow a key we own: a stale
         // value from a future version must not override this build's answer.
+        let mut filters_by_os = Map::new();
+        for (os_key, bucket) in &self.other_platform_extension_app_filters {
+            let active: Map<String, Value> = bucket
+                .iter()
+                .filter(|(_, f)| f.is_active())
+                .filter_map(|(id, f)| serde_json::to_value(f).ok().map(|v| (id.clone(), v)))
+                .collect();
+            if !active.is_empty() {
+                filters_by_os.insert(os_key.clone(), Value::Object(active));
+            }
+        }
+        let current_filters: Map<String, Value> = self
+            .extension_app_filters
+            .iter()
+            .filter(|(_, f)| f.is_active())
+            .filter_map(|(id, f)| serde_json::to_value(f).ok().map(|v| (id.clone(), v)))
+            .collect();
+        if !current_filters.is_empty() {
+            filters_by_os.insert(CURRENT_PLATFORM.to_owned(), Value::Object(current_filters));
+        }
+        if !filters_by_os.is_empty() {
+            map.insert("extension app filters".into(), Value::Object(filters_by_os));
+        }
+
         for (key, value) in &self.extra {
             map.entry(key.clone()).or_insert_with(|| value.clone());
         }
@@ -996,6 +1101,7 @@ impl Settings {
                 | "extension icons"
                 | "extension folders"
                 | "app rules"
+                | "extension app filters"
                 | "excluded urls"
                 | "language"
                 | "click feedback"
@@ -1698,6 +1804,8 @@ mod tests {
                 vec![mioclip_core::AppRule::disabled("com.apple.Preview")],
             )]
             .into(),
+            extension_app_filters: std::collections::HashMap::new(),
+            other_platform_extension_app_filters: std::collections::HashMap::new(),
             excluded_urls: vec!["figma.com".into(), "*.notion.site".into()],
             theme: 1,
             language: 1,
@@ -2326,5 +2434,68 @@ mod legacy_migration_tests {
                 "expected warning for invalid bar max items: {invalid}"
             );
         }
+    }
+
+    #[test]
+    fn extension_app_filters_round_trip_per_os_and_prune_when_empty() {
+        let def = Settings::default();
+        assert!(def.to_value().get("extension app filters").is_none());
+        assert!(def.sync_value().get("extension app filters").is_none());
+
+        let other_os = if cfg!(target_os = "macos") {
+            "windows"
+        } else {
+            "macos"
+        };
+        let raw = json!({
+            "extension app filters": {
+                CURRENT_PLATFORM: {
+                    "com.demo.only": { "mode": "only", "apps": [" Code.exe ", "code.exe", ""] },
+                    "com.demo.empty": { "mode": "only", "apps": [] },
+                    "com.demo.all": { "mode": "all", "apps": ["notepad.exe"] }
+                },
+                other_os: {
+                    "com.demo.other": { "mode": "exclude", "apps": ["Safari"] }
+                }
+            }
+        });
+        let (mut parsed, warnings) = Settings::from_value(&raw);
+        assert!(warnings.is_empty(), "warnings: {warnings:?}");
+        assert_eq!(parsed.extension_app_filters.len(), 1);
+        assert_eq!(
+            parsed.extension_app_filters["com.demo.only"].apps,
+            vec!["code.exe"]
+        );
+        assert!(
+            parsed
+                .other_platform_extension_app_filters
+                .contains_key(other_os)
+        );
+
+        let synced = parsed.sync_value();
+        assert_eq!(
+            synced["extension app filters"][CURRENT_PLATFORM]["com.demo.only"]["mode"],
+            json!("only")
+        );
+        assert_eq!(
+            synced["extension app filters"][other_os]["com.demo.other"]["mode"],
+            json!("exclude")
+        );
+        assert!(
+            parsed.local_value().get("extension app filters").is_none(),
+            "extension app filters should live in shared settings.json per OS, not locals.json"
+        );
+
+        parsed.remove_extension("com.demo.only");
+        assert!(
+            parsed.to_value()["extension app filters"]
+                .get(CURRENT_PLATFORM)
+                .is_none()
+        );
+        assert!(
+            parsed.to_value()["extension app filters"]
+                .get(other_os)
+                .is_some()
+        );
     }
 }

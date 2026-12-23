@@ -88,6 +88,13 @@ pub struct ExtensionField {
     pub list_fields: Option<Vec<ListSubField>>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtensionAppFilterView {
+    pub mode: String,
+    pub apps: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExtensionItem {
@@ -121,6 +128,8 @@ pub struct ExtensionItem {
     pub description: Option<String>,
     #[serde(default)]
     pub fields: Vec<ExtensionField>,
+    #[serde(default)]
+    pub app_filter: Option<ExtensionAppFilterView>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

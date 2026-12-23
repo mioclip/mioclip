@@ -250,6 +250,19 @@ pub fn describe_item(
         (default, custom)
     };
     let icon = custom_icon.clone().or_else(|| default_icon.clone());
+    let app_filter = settings
+        .extension_app_filters
+        .get(&id)
+        .filter(|f| f.is_active())
+        .map(|f| crate::backend::types::ExtensionAppFilterView {
+            mode: match f.mode {
+                mioclip_runtime::settings::ExtensionAppFilterMode::All => "all",
+                mioclip_runtime::settings::ExtensionAppFilterMode::Only => "only",
+                mioclip_runtime::settings::ExtensionAppFilterMode::Exclude => "exclude",
+            }
+            .to_owned(),
+            apps: f.apps.clone(),
+        });
     ExtensionItem {
         version: ext.and_then(|e| e.version.clone()),
         online: settings.extension_sources.contains_key(&id),
@@ -267,6 +280,7 @@ pub fn describe_item(
         default_icon,
         description: ext.and_then(|e| e.description.clone()),
         fields,
+        app_filter,
     }
 }
 
@@ -1003,6 +1017,23 @@ pub fn tree_move(
         prefs.extension_order = new_order;
     }
     Ok(())
+}
+
+/// Returns the local directory containing a non-builtin extension bundle.
+pub fn extension_dir_path(entry: &ExtensionEntry) -> Result<std::path::PathBuf, String> {
+    if is_builtin(entry) || is_folder(entry) || is_separator(entry) {
+        return Err("内置项或虚拟项没有本地目录".into());
+    }
+    let path = &entry.path;
+    if path.is_dir() {
+        Ok(path.clone())
+    } else if path.is_file() {
+        path.parent()
+            .map(std::path::Path::to_path_buf)
+            .ok_or_else(|| "扩展目录不存在".into())
+    } else {
+        Err("扩展目录不存在".into())
+    }
 }
 
 /// Reads the manifest and text script files of an extension bundle for the source viewer.

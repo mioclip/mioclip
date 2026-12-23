@@ -16,11 +16,11 @@ use mioclip_app::{
     backend::{
         ActionOffer, AppBackend, AppRuleItem, AppSnapshot, BackupPreview, BackupRestoreReport,
         BackupSummary, BatchUpdateItem, BatchUpdatePreview, BatchUpdateResult, ChoiceItem,
-        CloudSyncPublicConfig, CloudTestReport, CloudUploadReport, ExtensionField, ExtensionItem,
-        InstallPreview, ListSubField, LocalBoxFuture, RuleItemView, RuleSubscriptionView,
-        S3PublicConfig, SaveCloudSyncInput, StoreCatalog, StoreExtensionItem, StoreInstallResult,
-        SubProbePreview, SyncResult, TodayStats, UsageBucket, UsageReport, UsageTriggers,
-        WebDavPublicConfig,
+        CloudSyncPublicConfig, CloudTestReport, CloudUploadReport, ExtensionAppFilterView,
+        ExtensionField, ExtensionItem, ExtensionSourceFile, ExtensionSourceView, InstallPreview,
+        ListSubField, LocalBoxFuture, RuleItemView, RuleSubscriptionView, S3PublicConfig,
+        SaveCloudSyncInput, StoreCatalog, StoreExtensionItem, StoreInstallResult, SubProbePreview,
+        SyncResult, TodayStats, UsageBucket, UsageReport, UsageTriggers, WebDavPublicConfig,
     },
     build_app_with_backend, register_test_fixture,
     updater::{AppUpdateInfo, ShellInfo, UpdateDriver, UpdateFuture, UpdateProgress},
@@ -62,6 +62,8 @@ struct MockState {
     store_installed: Vec<(String, String)>,
     store_fetch_calls: Vec<bool>,
     store_return_stale_once: bool,
+    source_views: HashMap<String, ExtensionSourceView>,
+    opened_extension_folders: Vec<String>,
 }
 
 struct MockBackend {
@@ -128,6 +130,7 @@ fn sample_snapshot() -> AppSnapshot {
                 default_icon: Some("copy".into()),
                 description: Some("复制所选文本到剪贴板".into()),
                 fields: vec![],
+                app_filter: None,
             },
             ExtensionItem {
                 version: Some("1.2.0".into()),
@@ -228,6 +231,7 @@ fn sample_snapshot() -> AppSnapshot {
                         list_fields: None,
                     },
                 ],
+                app_filter: None,
             },
             ExtensionItem {
                 version: Some("0.9.0".into()),
@@ -298,6 +302,7 @@ fn sample_snapshot() -> AppSnapshot {
                         },
                     ]),
                 }],
+                app_filter: None,
             },
         ],
         preview: Some(vec![
@@ -455,6 +460,18 @@ impl AppBackend for MockBackend {
                     }
                 }
             }
+            "extAppFilter" => {
+                if let Ok((id, mode, apps)) =
+                    serde_json::from_str::<(String, String, Vec<String>)>(value)
+                    && let Some(ext) = st.snapshot.extensions.iter_mut().find(|e| e.id == id)
+                {
+                    if mode == "all" || apps.is_empty() {
+                        ext.app_filter = None;
+                    } else {
+                        ext.app_filter = Some(ExtensionAppFilterView { mode, apps });
+                    }
+                }
+            }
             "separator" => {
                 if enabled {
                     st.snapshot.extensions.push(ExtensionItem {
@@ -474,6 +491,7 @@ impl AppBackend for MockBackend {
                         default_icon: None,
                         description: None,
                         fields: vec![],
+                        app_filter: None,
                     });
                 } else {
                     st.snapshot.extensions.retain(|e| e.id != value);
@@ -502,6 +520,7 @@ impl AppBackend for MockBackend {
                         default_icon: Some("folder".into()),
                         description: None,
                         fields: vec![],
+                        app_filter: None,
                     },
                 );
                 if let Some(pid) = parent
@@ -795,6 +814,7 @@ impl AppBackend for MockBackend {
                 default_icon: Some("sparkles".into()),
                 description: Some("AI assistant".into()),
                 fields: vec![],
+                app_filter: None,
             });
         }
         Box::pin(async { Ok(()) })
@@ -917,6 +937,7 @@ impl AppBackend for MockBackend {
                 default_icon: item.as_ref().map(|i| i.icon.clone()),
                 description: item.as_ref().map(|i| i.description_zh.clone()),
                 fields: Vec::new(),
+                app_filter: None,
             });
             false
         };
@@ -1241,6 +1262,25 @@ impl AppBackend for MockBackend {
             .unwrap()
             .cloud_ops
             .push("open_data_dir".to_owned());
+        Ok(())
+    }
+
+    fn extension_source(&self, id: &str) -> Result<ExtensionSourceView, String> {
+        self.state
+            .lock()
+            .unwrap()
+            .source_views
+            .get(id)
+            .cloned()
+            .ok_or_else(|| "找不到该扩展".to_owned())
+    }
+
+    fn open_extension_folder(&self, id: &str) -> Result<(), String> {
+        self.state
+            .lock()
+            .unwrap()
+            .opened_extension_folders
+            .push(id.to_owned());
         Ok(())
     }
 }
@@ -1872,6 +1912,7 @@ fn range_and_number_with_unit_controls_work() -> Result<(), String> {
                     list_fields: None,
                 },
             ],
+            app_filter: None,
         });
     }
     let mut app = start_app_with(
@@ -2225,6 +2266,7 @@ fn extensions_active_inactive_sections_collapse_toggle_and_version_error() -> Re
             default_icon: Some("sparkles".into()),
             description: None,
             fields: Vec::new(),
+            app_filter: None,
         });
     let mut app = start_app_with(
         Arc::clone(&state),
@@ -2312,6 +2354,7 @@ fn extensions_center_handles_large_list_search_and_folder_ops() -> Result<(), St
             default_icon: Some("folder".into()),
             description: None,
             fields: Vec::new(),
+            app_filter: None,
         }];
         for i in 1..=249_usize {
             let parent = if i <= 2 {
@@ -2336,6 +2379,7 @@ fn extensions_center_handles_large_list_search_and_folder_ops() -> Result<(), St
                 default_icon: None,
                 description: Some(format!("Synthetic item #{i}")),
                 fields: Vec::new(),
+                app_filter: None,
             });
         }
         s.snapshot.extensions = exts;
@@ -3374,6 +3418,7 @@ fn push_installed_ext(state: &Arc<Mutex<MockState>>, id: &str, name: &str, versi
             default_icon: Some("code".into()),
             description: None,
             fields: Vec::new(),
+            app_filter: None,
         });
 }
 
@@ -3731,5 +3776,217 @@ fn toolbar_overflow_setting_and_dispatch() -> Result<(), String> {
         vec![5],
         "clicking first overflow item should dispatch original action ID 5"
     );
+    Ok(())
+}
+
+#[test]
+fn extension_app_filter_modal_and_row_badge() -> Result<(), String> {
+    let state = MockBackend::with_sample_data();
+    let driver = Arc::new(MockUpdateDriver {
+        available: Mutex::new(None),
+        installed: AtomicBool::new(false),
+    });
+
+    let mut app = start_app_with(state.clone(), driver, 1);
+    app.wait_for("id:expand-builtin.copy")?;
+    app.press("id:expand-builtin.copy")?;
+    app.wait_for("id:ext-settings-modal")?;
+    app.wait_for("text:/生效应用/")?;
+
+    // 1. Switching to "仅限以下" with 0 apps must NOT emit a no-op backend reload.
+    app.press("仅限以下")?;
+    app.wait_for("id:ext-app-filter-input")?;
+    assert!(
+        state
+            .lock()
+            .unwrap()
+            .changes
+            .iter()
+            .all(|(k, _, _)| k != "extAppFilter"),
+        "switching mode with 0 apps should not trigger extAppFilter save"
+    );
+
+    // 2. Inline running-app tray supports rapid multi-select without closing.
+    app.press("id:ext-app-filter-pick")?;
+    app.wait_for("id:ext-app-pick-code.exe")?;
+    app.press("id:ext-app-pick-code.exe")?;
+    app.wait_for("id:ext-app-chip-code.exe")?;
+    app.wait_for("id:ext-app-pick-notepad.exe")?;
+    app.press("id:ext-app-pick-notepad.exe")?;
+    app.wait_for("id:ext-app-chip-notepad.exe")?;
+
+    // 3. Removing all chips clears backend filter WITHOUT snapping mode back to "全部".
+    app.press("id:ext-app-chip-notepad.exe")?;
+    app.wait_for_gone("id:ext-app-chip-notepad.exe", Duration::from_secs(1))?;
+    app.press("id:ext-app-chip-code.exe")?;
+    app.wait_for_gone("id:ext-app-chip-code.exe", Duration::from_secs(1))?;
+    app.wait_for("id:ext-app-filter-input")?;
+    assert!(
+        state
+            .lock()
+            .unwrap()
+            .snapshot
+            .extensions
+            .iter()
+            .find(|e| e.id == "builtin.copy")
+            .unwrap()
+            .app_filter
+            .is_none(),
+        "removing last chip should clear persisted app_filter"
+    );
+
+    // 4. Add manually, switch to "排除以下", close modal -> row badge updates.
+    app.type_text("id:ext-app-filter-input", "code.exe")?;
+    app.press("id:ext-app-filter-add")?;
+    app.wait_for("id:ext-app-chip-code.exe")?;
+    app.press("排除以下")?;
+    app.press("id:settings-modal-close")?;
+    app.wait_for_gone("id:ext-settings-modal", Duration::from_secs(1))?;
+    app.wait_for("text:/排除 1 个应用/")?;
+
+    {
+        let st = state.lock().unwrap();
+        let copy_ext = st
+            .snapshot
+            .extensions
+            .iter()
+            .find(|e| e.id == "builtin.copy")
+            .unwrap();
+        assert_eq!(
+            copy_ext
+                .app_filter
+                .as_ref()
+                .map(|f| (f.mode.as_str(), f.apps.as_slice())),
+            Some(("exclude", ["code.exe".to_owned()].as_slice()))
+        );
+    }
+
+    // 5. Reopening modal restores persisted filter state.
+    app.press("id:expand-builtin.copy")?;
+    app.wait_for("id:ext-settings-modal")?;
+    app.wait_for("id:ext-app-chip-code.exe")?;
+    Ok(())
+}
+
+#[test]
+fn extension_source_viewer_back_open_folder_and_reload() -> Result<(), String> {
+    let state = MockBackend::with_sample_data();
+    {
+        let mut st = state.lock().unwrap();
+        st.snapshot.appearance = 2; // Light mode check
+        st.source_views.insert(
+            "cloud.translate".into(),
+            ExtensionSourceView {
+                id: "cloud.translate".into(),
+                name: "Translate".into(),
+                snippet: Some("# mioclip\nname: Translate\n".into()),
+                files: vec![
+                    ExtensionSourceFile {
+                        name: "Config.yaml".into(),
+                        content: "name: Translate\nidentifier: cloud.translate\n".into(),
+                    },
+                    ExtensionSourceFile {
+                        name: "main.js".into(),
+                        content: "exports.v = 1;".into(),
+                    },
+                ],
+            },
+        );
+    }
+    let driver = Arc::new(MockUpdateDriver {
+        available: Mutex::new(None),
+        installed: AtomicBool::new(false),
+    });
+
+    let mut app = start_app_with(state.clone(), driver, 1);
+    app.wait_for("id:expand-cloud.translate")?;
+    app.press("id:expand-cloud.translate")?;
+    app.wait_for("id:modal-view-source")?;
+    app.press("id:modal-view-source")?;
+    app.wait_for("id:ext-source-viewer")?;
+    app.wait_for("text:/identifier: cloud\\.translate/")?;
+
+    // Back button is positioned to the left of reload and open-folder buttons,
+    // and all header controls fit cleanly inside the modal card bounds without overlapping.
+    let screen = app.screen();
+    let card_node = screen
+        .layout("id:ext-source-viewer")?
+        .ok_or("missing ext-source-viewer")?;
+    let back_node = screen
+        .layout("id:source-back-btn")?
+        .ok_or("missing source-back-btn")?;
+    let reload_node = screen
+        .layout("id:source-reload-btn")?
+        .ok_or("missing source-reload-btn")?;
+    let open_node = screen
+        .layout("id:source-open-dir-btn")?
+        .ok_or("missing source-open-dir-btn")?;
+    let card_right = card_node.bounds.origin.x + card_node.bounds.size.width;
+    let card_bottom = card_node.bounds.origin.y + card_node.bounds.size.height;
+    let back_right = back_node.bounds.origin.x + back_node.bounds.size.width;
+    let reload_right = reload_node.bounds.origin.x + reload_node.bounds.size.width;
+    let open_right = open_node.bounds.origin.x + open_node.bounds.size.width;
+    assert!(
+        back_node.bounds.origin.x < reload_node.bounds.origin.x
+            && reload_right <= open_node.bounds.origin.x,
+        "expected back on left, reload before open: back={:?}..{:?} reload={:?}..{:?} open={:?}..{:?}",
+        back_node.bounds.origin.x,
+        back_right,
+        reload_node.bounds.origin.x,
+        reload_right,
+        open_node.bounds.origin.x,
+        open_right
+    );
+    for (name, node) in [
+        ("back", back_node),
+        ("reload", reload_node),
+        ("open", open_node),
+    ] {
+        let right = node.bounds.origin.x + node.bounds.size.width;
+        let bottom = node.bounds.origin.y + node.bounds.size.height;
+        assert!(
+            !node.hidden
+                && node.bounds.origin.x >= card_node.bounds.origin.x
+                && right <= card_right
+                && node.bounds.origin.y >= card_node.bounds.origin.y
+                && bottom <= card_bottom,
+            "header control `{name}` escaped card bounds: node={node:?} card={card_node:?}"
+        );
+    }
+
+    // Open extension folder invokes backend with this extension ID.
+    app.press("id:source-open-dir-btn")?;
+    assert_eq!(
+        state.lock().unwrap().opened_extension_folders,
+        vec!["cloud.translate".to_owned()]
+    );
+
+    // Switch to second file tab, simulate external edit, click reload -> keeps tab & refreshes.
+    app.press("id:source-tab-1")?;
+    app.wait_for("text:/exports\\.v = 1;/")?;
+    state
+        .lock()
+        .unwrap()
+        .source_views
+        .get_mut("cloud.translate")
+        .unwrap()
+        .files[1]
+        .content = "exports.v = 2;".into();
+    app.press("id:source-reload-btn")?;
+    app.wait_for("text:/exports\\.v = 2;/")?;
+    assert!(
+        state
+            .lock()
+            .unwrap()
+            .changes
+            .iter()
+            .any(|(k, v, en)| k == "refresh" && v.is_empty() && *en),
+        "expected reload button to trigger backend refresh"
+    );
+
+    // Back button returns to extension settings modal.
+    app.press("id:source-back-btn")?;
+    app.wait_for_gone("id:ext-source-viewer", Duration::from_secs(1))?;
+    app.wait_for("id:ext-settings-modal")?;
     Ok(())
 }

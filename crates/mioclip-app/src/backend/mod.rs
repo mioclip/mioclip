@@ -62,6 +62,10 @@ pub trait AppBackend: Send + Sync + 'static {
     fn extension_source(&self, _id: &str) -> Result<ExtensionSourceView, String> {
         Err("不支持查看源码".into())
     }
+    /// Open a specific non-builtin extension's directory in the OS file manager.
+    fn open_extension_folder(&self, _id: &str) -> Result<(), String> {
+        Err("不支持打开扩展目录".into())
+    }
     /// Duplicate a non-builtin extension bundle with a new identifier.
     fn duplicate_extension(&self, _id: &str) -> Result<String, String> {
         Err("不支持复制扩展".into())
@@ -744,6 +748,22 @@ impl Model {
             }
             "options" => extensions::edit(&self.entries, &mut next, value)?,
             "icon" => extensions::set_icon(&self.entries, &mut next, value)?,
+            "extAppFilter" => {
+                let (id, mode_raw, apps): (String, String, Vec<String>) =
+                    serde_json::from_str(value).map_err(|_| "Invalid app filter payload")?;
+                let mode = match mode_raw.as_str() {
+                    "only" => mioclip_runtime::settings::ExtensionAppFilterMode::Only,
+                    "exclude" => mioclip_runtime::settings::ExtensionAppFilterMode::Exclude,
+                    _ => mioclip_runtime::settings::ExtensionAppFilterMode::All,
+                };
+                let mut filter = mioclip_runtime::settings::ExtensionAppFilter { mode, apps };
+                filter.normalize();
+                if filter.is_active() {
+                    next.extension_app_filters.insert(id, filter);
+                } else {
+                    next.extension_app_filters.remove(&id);
+                }
+            }
             "folderCreate" => {
                 let default_name = if self.is_english() {
                     "New Folder"
@@ -940,6 +960,7 @@ impl Model {
                 | "reorder"
                 | "options"
                 | "icon"
+                | "extAppFilter"
                 | "separator"
                 | "refresh"
                 | "folderCreate"
@@ -3031,6 +3052,23 @@ impl AppBackend for LiveBackend {
             .find(|e| entry_id(e) == id)
             .ok_or_else(|| "找不到该扩展".to_owned())?;
         extensions::read_extension_source(entry)
+    }
+
+    fn open_extension_folder(&self, id: &str) -> Result<(), String> {
+        let dir = {
+            let m = MODEL.lock().unwrap();
+            let entry = m
+                .entries
+                .iter()
+                .find(|e| entry_id(e) == id)
+                .ok_or_else(|| "找不到该扩展".to_owned())?;
+            extensions::extension_dir_path(entry)?
+        };
+        if mioclip_exec::open_dir_in_default_manager(dir) {
+            Ok(())
+        } else {
+            Err("无法打开扩展目录".into())
+        }
     }
 
     fn duplicate_extension(&self, id: &str) -> Result<String, String> {

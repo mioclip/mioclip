@@ -792,3 +792,36 @@ fn describe_item_hides_options_for_other_platforms() {
     let ids: Vec<&str> = item.fields.iter().map(|f| f.id.as_str()).collect();
     assert_eq!(ids, vec!["shared", "cur_only"]);
 }
+
+#[test]
+fn extension_dir_path_handles_dir_file_missing_and_virtual_entries() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ext_dir = tmp.path().join("MyExt.mioclipext");
+    std::fs::create_dir_all(&ext_dir).unwrap();
+    let file_path = tmp.path().join("single.js");
+    std::fs::write(&file_path, "// ok").unwrap();
+
+    let mk = |id: &str, path: std::path::PathBuf| ExtensionEntry {
+        path,
+        identifier: Some(id.into()),
+        state: mioclip_ext::registry::ExtensionState::Enabled,
+        warnings: Vec::new(),
+        error: None,
+        name: "Test".into(),
+        action_count: 1,
+        extension: None,
+    };
+
+    assert_eq!(
+        extension_dir_path(&mk("com.test.dir", ext_dir.clone())).unwrap(),
+        ext_dir
+    );
+    assert_eq!(
+        extension_dir_path(&mk("com.test.file", file_path)).unwrap(),
+        tmp.path()
+    );
+    assert!(extension_dir_path(&mk("com.test.missing", tmp.path().join("nope"))).is_err());
+    assert!(extension_dir_path(&mk("mioclip.copy", std::path::PathBuf::new())).is_err());
+    assert!(extension_dir_path(&mk("mioclip.folder.1", ext_dir.clone())).is_err());
+    assert!(extension_dir_path(&mk("mioclip.separator.1", ext_dir)).is_err());
+}

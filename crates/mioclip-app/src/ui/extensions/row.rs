@@ -618,6 +618,57 @@ pub(super) fn render_extension_row(ctx: RowCtx) -> View {
                 .number_of_lines(1),
             )
             .child(when(
+                move || {
+                    row_sig.with(|r| {
+                        r.item
+                            .app_filter
+                            .as_ref()
+                            .is_some_and(|f| f.mode != "all" && !f.apps.is_empty())
+                    })
+                },
+                move || {
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .px(px(6.0))
+                        .h(px(18.0))
+                        .rounded_full()
+                        .flex_shrink_0()
+                        .bg(AdaptiveColor::new(
+                            rgb(0x000000).opacity(0.05),
+                            rgb(0xFFFFFF).opacity(0.08),
+                        ))
+                        .child(
+                            text(move || {
+                                row_sig.with(|r| {
+                                    let Some(f) = r.item.app_filter.as_ref() else {
+                                        return SharedString::default();
+                                    };
+                                    let n = f.apps.len();
+                                    SharedString::from(if f.mode == "exclude" {
+                                        if crate::i18n::english() {
+                                            format!(
+                                                "Excludes {n} app{}",
+                                                if n == 1 { "" } else { "s" }
+                                            )
+                                        } else {
+                                            format!("排除 {n} 个应用")
+                                        }
+                                    } else if crate::i18n::english() {
+                                        format!("Only {n} app{}", if n == 1 { "" } else { "s" })
+                                    } else {
+                                        format!("仅 {n} 个应用")
+                                    })
+                                })
+                            })
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(move || theme().muted_foreground),
+                        )
+                },
+            ))
+            .child(when(
                 move || row_sig.with(|r| r.item.error.is_some()),
                 move || {
                     let err_msg = move || {
@@ -780,6 +831,7 @@ mod tests {
             default_icon: None,
             description: None,
             fields: Vec::new(),
+            app_filter: None,
         })
     }
 

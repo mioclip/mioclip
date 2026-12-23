@@ -89,13 +89,58 @@ pub fn load_all(settings: &Settings) -> (Vec<ExtensionEntry>, Vec<Offer>) {
     entries.sort_by_key(|entry| position(entry));
     entries.shrink_to_fit();
 
-    let actions = compose_with_folders(
+    let mut actions = compose_with_folders(
         &entries,
         &settings.extension_folders,
         &settings.extension_icons,
         &settings.merged_extension_options(),
     );
+    apply_extension_app_filters(&mut actions, &settings.extension_app_filters);
     (entries, actions)
+}
+
+fn apply_filter_to_compiled_action(
+    action: &mut CompiledAction,
+    filter: &settings::ExtensionAppFilter,
+) {
+    match filter.mode {
+        settings::ExtensionAppFilterMode::All => return,
+        settings::ExtensionAppFilterMode::Only => {
+            action.matcher.add_user_required_apps(filter.apps.clone());
+        }
+        settings::ExtensionAppFilterMode::Exclude => {
+            action.matcher.add_user_excluded_apps(filter.apps.clone());
+        }
+    }
+    for sub in &mut action.submenu {
+        apply_filter_to_compiled_action(sub, filter);
+    }
+    if let mioclip_ext::runtime::CompiledKind::Submenu { items } = &mut action.kind {
+        for sub in items {
+            apply_filter_to_compiled_action(sub, filter);
+        }
+    }
+}
+
+/// Applies user-configured per-extension app filters onto all compiled offers
+/// (including nested folders and submenu actions).
+pub fn apply_extension_app_filters(
+    offers: &mut [Offer],
+    filters: &HashMap<String, settings::ExtensionAppFilter>,
+) {
+    if filters.is_empty() {
+        return;
+    }
+    for offer in offers {
+        if let Some(filter) = filters.get(&offer.extension_id)
+            && filter.is_active()
+        {
+            apply_filter_to_compiled_action(&mut offer.action, filter);
+        }
+        if let Some(children) = &mut offer.folder_children {
+            apply_extension_app_filters(children, filters);
+        }
+    }
 }
 
 fn resolve_extension_options(
@@ -2709,5 +2754,156 @@ exports.actions = (input, options) => {
         assert_eq!(flat.get("shared").map(String::as_str), Some("all"));
         assert_eq!(flat.get("cur_only").map(String::as_str), Some("cur"));
         assert!(!flat.contains_key("other_only"));
+    }
+
+    #[test]
+    fn apply_extension_app_filters_gates_normal_and_deferred_matches() {
+        let entries = builtin_entries();
+        let copy_entry = entries
+            .iter()
+            .find(|e| entry_id(e) == "mioclip.copy")
+            .expect("copy builtin")
+            .clone();
+        let mut offers = compose(&[copy_entry], &HashMap::new(), &HashMap::new());
+        assert_eq!(offers.len(), 1);
+
+        let mut filters = HashMap::new();
+        filters.insert(
+            "mioclip.copy".to_owned(),
+            settings::ExtensionAppFilter {
+                mode: settings::ExtensionAppFilterMode::Only,
+                apps: vec!["code.exe".to_owned()],
+            },
+        );
+        apply_extension_app_filters(&mut offers, &filters);
+
+        let sel_code = Selection {
+            text: "hello".into(),
+            process: "code.exe".into(),
+            ..Default::default()
+        };
+        let sel_note = Selection {
+            text: "hello".into(),
+            process: "notepad.exe".into(),
+            ..Default::default()
+        };
+        assert_eq!(match_actions(&sel_code, &offers, &HashMap::new()).len(), 1);
+        assert!(match_actions(&sel_note, &offers, &HashMap::new()).is_empty());
+
+        let def_code = Selection {
+            deferred: true,
+            process: "code.exe".into(),
+            ..Default::default()
+        };
+        let def_note = Selection {
+            deferred: true,
+            process: "notepad.exe".into(),
+            ..Default::default()
+        };
+        assert_eq!(match_actions(&def_code, &offers, &HashMap::new()).len(), 1);
+        assert!(match_actions(&def_note, &offers, &HashMap::new()).is_empty());
+    }
+
+    #[test]
+    fn extension_app_filter_persists_to_disk_and_prunes_cleanly() {
+        let dir =
+            std::env::temp_dir().join(format!("mioclip-ext-app-filter-e2e-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings_path = dir.join("settings.json");
+
+        let mut s = Settings::default();
+        s.extension_app_filters.insert(
+            "mioclip.copy".to_owned(),
+            settings::ExtensionAppFilter {
+                mode: settings::ExtensionAppFilterMode::Only,
+                apps: vec!["code.exe".to_owned()],
+            },
+        );
+        std::fs::write(
+            &settings_path,
+            serde_json::to_string_pretty(&s.sync_value()).unwrap(),
+        )
+        .unwrap();
+
+        let raw_on_disk: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&settings_path).unwrap()).unwrap();
+        assert!(
+            raw_on_disk.get("extension app filters").is_some(),
+            "active filter must be persisted in settings.json"
+        );
+
+        let (reloaded, warnings) = Settings::from_value(&raw_on_disk);
+        assert!(warnings.is_empty(), "warnings: {warnings:?}");
+        let entries = builtin_entries();
+        let copy_entry = entries
+            .iter()
+            .find(|e| entry_id(e) == "mioclip.copy")
+            .unwrap()
+            .clone();
+        let mut offers = compose(
+            std::slice::from_ref(&copy_entry),
+            &HashMap::new(),
+            &HashMap::new(),
+        );
+        apply_extension_app_filters(&mut offers, &reloaded.extension_app_filters);
+        assert_eq!(
+            match_actions(
+                &Selection {
+                    text: "abc".into(),
+                    process: "code.exe".into(),
+                    ..Default::default()
+                },
+                &offers,
+                &HashMap::new()
+            )
+            .len(),
+            1
+        );
+        assert!(
+            match_actions(
+                &Selection {
+                    text: "abc".into(),
+                    process: "notepad.exe".into(),
+                    ..Default::default()
+                },
+                &offers,
+                &HashMap::new()
+            )
+            .is_empty()
+        );
+
+        // Clearing filter removes the key entirely from settings.json and restores matching.
+        let mut cleared = reloaded;
+        cleared.extension_app_filters.clear();
+        std::fs::write(
+            &settings_path,
+            serde_json::to_string_pretty(&cleared.sync_value()).unwrap(),
+        )
+        .unwrap();
+        let raw_cleared: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&settings_path).unwrap()).unwrap();
+        assert!(
+            raw_cleared.get("extension app filters").is_none(),
+            "empty filters must be pruned from settings.json"
+        );
+        let (reloaded_cleared, _) = Settings::from_value(&raw_cleared);
+        let mut offers_cleared = compose(&[copy_entry], &HashMap::new(), &HashMap::new());
+        apply_extension_app_filters(&mut offers_cleared, &reloaded_cleared.extension_app_filters);
+        assert_eq!(
+            match_actions(
+                &Selection {
+                    text: "abc".into(),
+                    process: "notepad.exe".into(),
+                    ..Default::default()
+                },
+                &offers_cleared,
+                &HashMap::new()
+            )
+            .len(),
+            1
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
