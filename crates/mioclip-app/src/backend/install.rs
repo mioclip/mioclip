@@ -565,7 +565,7 @@ pub fn prepare_update_all() -> Result<String> {
     .to_string())
 }
 
-pub fn finish_update_all(ticket: &str, confirm: bool) -> Result<String> {
+pub fn finish_update_all(ticket: &str, confirm: bool, selected_ids: &[String]) -> Result<String> {
     let mut pending = PENDING_BATCH.lock().unwrap();
     ensure!(
         pending.as_ref().is_some_and(|p| p.ticket == ticket),
@@ -573,7 +573,7 @@ pub fn finish_update_all(ticket: &str, confirm: bool) -> Result<String> {
     );
     let PendingBatch { items, .. } = pending.take().unwrap();
     drop(pending);
-    if !confirm {
+    if !confirm || selected_ids.is_empty() {
         return Ok(json!({ "updated": 0, "failed": [] }).to_string());
     }
 
@@ -582,6 +582,9 @@ pub fn finish_update_all(ticket: &str, confirm: bool) -> Result<String> {
     let mut failed = Vec::new();
 
     for item in items {
+        if !selected_ids.iter().any(|s| s == &item.id) {
+            continue;
+        }
         let PendingBatchItem {
             temp,
             target,

@@ -70,6 +70,7 @@ pub struct InstallerController {
     pub busy_label: Signal<String>,
     pub preview: Signal<Option<InstallPreview>>,
     pub batch: Signal<Option<BatchUpdatePreview>>,
+    pub batch_selected: Signal<Vec<String>>,
     pub upgrade_required: Signal<Option<(String, String)>>,
 }
 
@@ -93,6 +94,7 @@ impl InstallerController {
             busy_label: signal(String::new()),
             preview: signal(None),
             batch: signal(None),
+            batch_selected: signal(Vec::new()),
             upgrade_required: signal(None),
         }
     }
@@ -357,6 +359,9 @@ impl InstallerController {
                             });
                         }
                     } else {
+                        let all_ids: Vec<String> =
+                            batch.updates.iter().map(|u| u.id.clone()).collect();
+                        let _ = me.batch_selected.try_set(all_ids);
                         let _ = me.batch.try_set(Some(batch));
                     }
                 }
@@ -369,7 +374,12 @@ impl InstallerController {
         let Some(batch) = self.batch.get_untracked() else {
             return;
         };
+        let selected = self.batch_selected.get_untracked();
+        if accept && selected.is_empty() {
+            return;
+        }
         let _ = self.batch.try_set(None);
+        let _ = self.batch_selected.try_set(Vec::new());
         let me = self.clone();
         self.spawn_task(async move {
             if accept {
@@ -378,7 +388,10 @@ impl InstallerController {
                     .busy_label
                     .try_set(tr("正在更新云端扩展…", "Updating cloud extensions…").to_owned());
             }
-            let res = me.backend.finish_update_all(batch.ticket, accept).await;
+            let res = me
+                .backend
+                .finish_update_all(batch.ticket, accept, selected)
+                .await;
             if accept {
                 let _ = me.busy.try_set(false);
                 let _ = me.busy_label.try_set(String::new());
@@ -930,11 +943,22 @@ impl InstallerController {
             move || me_open.batch.get().is_some(),
             move || me_close.confirm_update_all(false),
             move || {
-                let Some(batch) = me_body.batch.get() else {
+                let Some(batch) = me_body.batch.get_untracked() else {
                     return view().into_element();
                 };
+                let all_ids: Vec<String> = batch.updates.iter().map(|u| u.id.clone()).collect();
+                let total = all_ids.len();
+                let sel_sig = me_body.batch_selected;
+                let all_ids_count = all_ids.clone();
+                let sel_count: Rc<dyn Fn() -> usize> = Rc::new(move || {
+                    sel_sig.with(|cur| all_ids_count.iter().filter(|id| cur.contains(id)).count())
+                });
                 let me_no = me_body.clone();
                 let me_yes = me_body.clone();
+                let sel_all_sig = me_body.batch_selected;
+                let sel_inv_sig = me_body.batch_selected;
+                let all_ids_sel = all_ids.clone();
+                let all_ids_inv = all_ids;
                 let format_batch_ver = |v: Option<&str>| -> String {
                     v.filter(|s| !s.is_empty())
                         .map(|s| format!("v{}", s.trim_start_matches(['v', 'V'])))
@@ -942,33 +966,105 @@ impl InstallerController {
                 };
                 let mut list = view().gap_2().pr_1();
                 for item in &batch.updates {
+                    let item_id_press = item.id.clone();
+                    let sel_row_sig = me_body.batch_selected;
+                    let is_checked_of = {
+                        let id = item.id.clone();
+                        let s = me_body.batch_selected;
+                        Rc::new(move || s.with(|cur| cur.contains(&id)))
+                    };
+                    let chk_sel = Rc::clone(&is_checked_of);
+                    let chk_row_bd = Rc::clone(&is_checked_of);
+                    let chk_row_bg = Rc::clone(&is_checked_of);
+                    let chk_box_bd = Rc::clone(&is_checked_of);
+                    let chk_box_bg = Rc::clone(&is_checked_of);
+                    let chk_icon = is_checked_of;
                     let ver = format!(
                         "{} → {}",
                         format_batch_ver(item.previous.as_deref()),
                         format_batch_ver(item.version.as_deref())
                     );
                     list = list.child(
-                        view()
+                        button()
+                            .test_id(&format!("batch-item-{}", item.id))
+                            .accessibility_label(item.name.clone())
+                            .selected(move || chk_sel())
+                            .w_full()
                             .flex_row()
                             .items_center()
                             .justify_between()
-                            .gap_2()
+                            .gap(px(10.0))
                             .rounded(px(10.0))
                             .border_1()
-                            .border_color(AdaptiveColor::new(
-                                rgb(0x000000).opacity(0.05),
-                                rgb(0xFFFFFF).opacity(0.07),
-                            ))
-                            .bg(AdaptiveColor::new(
-                                rgb(0x000000).opacity(0.03),
-                                rgb(0xFFFFFF).opacity(0.05),
-                            ))
+                            .border_color(move || {
+                                if chk_row_bd() {
+                                    theme().primary.opacity(0.32)
+                                } else {
+                                    theme().border
+                                }
+                            })
+                            .bg(move || {
+                                if chk_row_bg() {
+                                    theme().primary.opacity(0.06)
+                                } else {
+                                    theme().card
+                                }
+                            })
+                            .hover(|s| {
+                                s.bg(AdaptiveColor::new(
+                                    rgb(0x000000).opacity(0.05),
+                                    rgb(0xFFFFFF).opacity(0.08),
+                                ))
+                            })
+                            .active(|s| s.opacity(0.85))
                             .px(px(12.0))
                             .py(px(8.0))
+                            .on_press(move || {
+                                let mut cur = sel_row_sig.get_untracked();
+                                if let Some(pos) = cur.iter().position(|x| x == &item_id_press) {
+                                    cur.remove(pos);
+                                } else {
+                                    cur.push(item_id_press.clone());
+                                }
+                                let _ = sel_row_sig.try_set(cur);
+                            })
+                            .child(
+                                view()
+                                    .w(px(16.0))
+                                    .h(px(16.0))
+                                    .rounded(px(5.0))
+                                    .border_1()
+                                    .border_color(move || {
+                                        if chk_box_bd() {
+                                            theme().primary
+                                        } else {
+                                            theme().muted_foreground.opacity(0.45)
+                                        }
+                                    })
+                                    .bg(move || {
+                                        if chk_box_bg() {
+                                            theme().primary
+                                        } else {
+                                            theme().primary.opacity(0.0)
+                                        }
+                                    })
+                                    .items_center()
+                                    .justify_center()
+                                    .flex_shrink_0()
+                                    .child(when(
+                                        move || chk_icon(),
+                                        || {
+                                            icon(IconName::Check, 11.0, 2.8, move || {
+                                                theme().primary_foreground
+                                            })
+                                        },
+                                    )),
+                            )
                             .child(
                                 view()
                                     .flex_1()
                                     .min_w(px(0.0))
+                                    .items_start()
                                     .gap(px(2.0))
                                     .child(
                                         text(item.name.clone())
@@ -1000,6 +1096,63 @@ impl InstallerController {
                             ),
                     );
                 }
+
+                let cnt_txt = Rc::clone(&sel_count);
+                let cnt_all_dis = Rc::clone(&sel_count);
+                let selection_bar = view()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        text(move || {
+                            let k = cnt_txt();
+                            SharedString::from(if english() {
+                                format!("{k} of {total} selected")
+                            } else {
+                                format!("已选 {k} / {total}")
+                            })
+                        })
+                        .test_id("batch-selected-count")
+                        .text_size(px(12.0))
+                        .text_color(text_muted),
+                    )
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                choice(
+                                    None,
+                                    move || SharedString::from(tr("全选", "Select all")),
+                                    false,
+                                    move || cnt_all_dis() == total,
+                                    move || {
+                                        let _ = sel_all_sig.try_set(all_ids_sel.clone());
+                                    },
+                                )
+                                .test_id("batch-select-all"),
+                            )
+                            .child(
+                                choice(
+                                    None,
+                                    move || SharedString::from(tr("反选", "Invert")),
+                                    false,
+                                    false,
+                                    move || {
+                                        let cur = sel_inv_sig.get_untracked();
+                                        let next: Vec<String> = all_ids_inv
+                                            .iter()
+                                            .filter(|id| !cur.iter().any(|c| c == *id))
+                                            .cloned()
+                                            .collect();
+                                        let _ = sel_inv_sig.try_set(next);
+                                    },
+                                )
+                                .test_id("batch-invert-selection"),
+                            ),
+                    );
 
                 let failed_box = (!batch.failed.is_empty()).then(|| {
                     let mut fcol = view()
@@ -1080,6 +1233,7 @@ impl InstallerController {
                             .px_5()
                             .py(px(14.0))
                             .gap(px(10.0))
+                            .child(selection_bar)
                             .child(scroll().max_h(px(240.0)).child(list))
                             .child(failed_box),
                     )
@@ -1108,18 +1262,29 @@ impl InstallerController {
                                 move || me_no.confirm_update_all(false),
                             ))
                             .child((!updates_empty).then(|| {
-                                let update_all_lbl = SharedString::from(if english() {
-                                    format!("Update all ({count})")
-                                } else {
-                                    format!("全部更新 ({count})")
-                                });
+                                let cnt_lbl = Rc::clone(&sel_count);
+                                let cnt_dis = Rc::clone(&sel_count);
                                 choice(
                                     None,
-                                    move || update_all_lbl.clone(),
+                                    move || {
+                                        let k = cnt_lbl();
+                                        SharedString::from(if english() {
+                                            if k > 0 {
+                                                format!("Update ({k})")
+                                            } else {
+                                                "Update".to_owned()
+                                            }
+                                        } else if k > 0 {
+                                            format!("更新 ({k})")
+                                        } else {
+                                            "更新".to_owned()
+                                        })
+                                    },
                                     true,
-                                    false,
+                                    move || cnt_dis() == 0,
                                     move || me_yes.confirm_update_all(true),
                                 )
+                                .test_id("batch-confirm-update")
                             })),
                     )
                     .into_element()

@@ -282,7 +282,11 @@ fn translate_en(key: &str) -> Option<&'static str> {
         "留空将显示扩展完整名称，建议 1–4 个字符以保持工具条紧凑。" => {
             "Leave blank to show the full title. 1–4 characters work best on the floating bar."
         }
+        "更新扩展" => "Update extensions",
         "更新所有云端扩展" => "Update all cloud extensions",
+        "全选" => "Select all",
+        "反选" => "Invert",
+        "更新" => "Update",
         "重新加载本地扩展" => "Reload local extensions",
         "删除扩展" => "Delete extension",
         "确认删除" => "Delete",

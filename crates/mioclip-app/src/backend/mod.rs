@@ -149,6 +149,7 @@ pub trait AppBackend: Send + Sync + 'static {
         &self,
         ticket: String,
         confirm: bool,
+        selected_ids: Vec<String>,
     ) -> LocalBoxFuture<'static, Result<BatchUpdateResult, String>>;
     fn uninstall_extension(&self, id: String) -> LocalBoxFuture<'static, Result<(), String>>;
     fn fetch_store_catalog(
@@ -3005,10 +3006,12 @@ impl AppBackend for LiveBackend {
         &self,
         ticket: String,
         confirm: bool,
+        selected_ids: Vec<String>,
     ) -> LocalBoxFuture<'static, Result<BatchUpdateResult, String>> {
         Box::pin(async move {
             let raw = blocking(move || {
-                install::finish_update_all(&ticket, confirm).map_err(|e| format!("{e:#}"))
+                install::finish_update_all(&ticket, confirm, &selected_ids)
+                    .map_err(|e| format!("{e:#}"))
             })
             .await
             .map_err(|e| e.to_string())??;

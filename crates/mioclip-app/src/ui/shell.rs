@@ -280,11 +280,7 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
     let stats_tick = signal(0_u64);
     let store_versions: Signal<Rc<Vec<crate::backend::store::StoreVersionEntry>>> =
         signal(Rc::new(Vec::new()));
-    let ext_updates_dismissed = signal(false);
     let ext_update_count: Rc<dyn Fn() -> usize> = Rc::new(move || {
-        if ext_updates_dismissed.get() {
-            return 0;
-        }
         let versions = store_versions.get();
         if versions.is_empty() {
             return 0;
@@ -2191,9 +2187,6 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
                                             }),
                                             open_settings_id: open_ext_settings,
                                             ext_update_count: ext_upd_ext.clone(),
-                                            on_dismiss_ext_updates: Rc::new(move || {
-                                                let _ = ext_updates_dismissed.try_set(true);
-                                            }),
                                         })
                                     }
                                 }))

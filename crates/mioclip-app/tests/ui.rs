@@ -54,6 +54,8 @@ struct MockState {
     uninstalled: Vec<String>,
     installed_urls: Vec<String>,
     batch_confirmed: usize,
+    batch_selected_ids: Vec<Vec<String>>,
+    batch_preview_override: Option<BatchUpdatePreview>,
     sub_mutations: Vec<(String, String, String, bool)>,
     running_visible: Vec<String>,
     running_all: Vec<String>,
@@ -830,8 +832,9 @@ impl AppBackend for MockBackend {
     }
 
     fn prepare_update_all(&self) -> LocalBoxFuture<'static, Result<BatchUpdatePreview, String>> {
-        Box::pin(async {
-            Ok(BatchUpdatePreview {
+        let preview = self.state.lock().unwrap().batch_preview_override.clone();
+        Box::pin(async move {
+            Ok(preview.unwrap_or_else(|| BatchUpdatePreview {
                 ticket: "batch-1".into(),
                 checked: 1,
                 up_to_date: 0,
@@ -843,7 +846,7 @@ impl AppBackend for MockBackend {
                     source: "https://example.com/Translate.mioclipextz".into(),
                 }],
                 failed: vec![],
-            })
+            }))
         })
     }
 
@@ -851,13 +854,20 @@ impl AppBackend for MockBackend {
         &self,
         _ticket: String,
         confirm: bool,
+        selected_ids: Vec<String>,
     ) -> LocalBoxFuture<'static, Result<BatchUpdateResult, String>> {
-        if confirm {
-            self.state.lock().unwrap().batch_confirmed += 1;
-        }
-        Box::pin(async {
+        let updated = if confirm {
+            let mut st = self.state.lock().unwrap();
+            st.batch_confirmed += 1;
+            let n = selected_ids.len();
+            st.batch_selected_ids.push(selected_ids);
+            n
+        } else {
+            0
+        };
+        Box::pin(async move {
             Ok(BatchUpdateResult {
-                updated: 1,
+                updated,
                 failed: vec![],
             })
         })
@@ -1732,9 +1742,9 @@ fn extensions_search_toggle_options_separator_icon_picker_install_and_delete() -
     app.wait_for_gone("恢复默认", Duration::from_secs(1))?;
 
     // Batch update all
-    app.press("label:更新所有云端扩展")?;
+    app.press("label:更新扩展")?;
     app.wait_for("text:/发现 1 个云端扩展更新/")?;
-    app.press("text:/全部更新/")?;
+    app.press("id:batch-confirm-update")?;
     app.wait_for("text:/已更新 1 个扩展/")?;
     assert_eq!(state.lock().unwrap().batch_confirmed, 1);
 
@@ -5486,7 +5496,7 @@ fn bilingual_ui_layout_has_no_overflow_or_overlap() -> Result<(), String> {
 }
 
 #[test]
-fn startup_extension_update_check_shows_dot_banner_and_dismisses_cleanly() -> Result<(), String> {
+fn startup_extension_update_check_shows_btn_dot_and_selectable_modal() -> Result<(), String> {
     let state = MockBackend::with_sample_data();
     {
         let mut st = state.lock().unwrap();
@@ -5513,6 +5523,28 @@ fn startup_extension_update_check_shows_dot_banner_and_dismisses_cleanly() -> Re
             source_id: "official".into(),
             source_name: "MioClip 官方源".into(),
         }];
+        st.batch_preview_override = Some(BatchUpdatePreview {
+            ticket: "batch-sel".into(),
+            checked: 2,
+            up_to_date: 0,
+            updates: vec![
+                BatchUpdateItem {
+                    id: "cloud.translate".into(),
+                    name: "Translate".into(),
+                    previous: Some("1.2.0".into()),
+                    version: Some("1.5.0".into()),
+                    source: "https://example.com/Translate.mioclipextz".into(),
+                },
+                BatchUpdateItem {
+                    id: "cloud.qr".into(),
+                    name: "QR Code".into(),
+                    previous: Some("1.0.0".into()),
+                    version: Some("2.0.0".into()),
+                    source: "https://example.com/QRCode.mioclipextz".into(),
+                },
+            ],
+            failed: vec![],
+        });
     }
     let driver = Arc::new(MockUpdateDriver {
         available: Mutex::new(None),
@@ -5531,14 +5563,14 @@ fn startup_extension_update_check_shows_dot_banner_and_dismisses_cleanly() -> Re
     let mut app = Headless::start(cfg).expect("start headless app");
 
     app.wait_for("id:ext-update-dot")?;
-    app.wait_for("id:ext-update-banner")?;
-    app.wait_for("text:/1 extension update available/")?;
+    app.wait_for("id:ext-update-btn-dot")?;
+    assert!(!app.shows("id:ext-update-banner"));
     app.settle();
 
-    let issues = audit_screen_layout(&app, 760.0, 500.0, "EN 760x500 ext-update-banner");
+    let issues = audit_screen_layout(&app, 760.0, 500.0, "EN 760x500 ext-update-btn-dot");
     assert!(
         issues.is_empty(),
-        "Unexpected layout issues with update banner:\n{}",
+        "Unexpected layout issues with update button dot:\n{}",
         issues.join("\n")
     );
 
@@ -5548,9 +5580,35 @@ fn startup_extension_update_check_shows_dot_banner_and_dismisses_cleanly() -> Re
         "expected exactly one startup store catalog fetch"
     );
 
-    app.press("id:ext-update-banner-dismiss")?;
-    app.wait_for_gone("id:ext-update-banner", Duration::from_secs(1))?;
-    app.wait_for_gone("id:ext-update-dot", Duration::from_secs(1))?;
+    // Open selectable batch update modal via the renamed toolbar button
+    app.press("id:ext-update-btn")?;
+    app.wait_for("2 of 2 selected")?;
+    app.wait_for("Update (2)")?;
+    app.settle();
+
+    // Uncheck Translate -> 1 of 2
+    app.press("id:batch-item-cloud.translate")?;
+    app.wait_for("1 of 2 selected")?;
+    app.wait_for("Update (1)")?;
+
+    // Invert selection -> selects only Translate (1 of 2)
+    app.press("id:batch-invert-selection")?;
+    app.wait_for("1 of 2 selected")?;
+
+    // Select all -> 2 of 2
+    app.press("id:batch-select-all")?;
+    app.wait_for("2 of 2 selected")?;
+
+    // Uncheck QR Code and confirm -> only Translate should be sent to backend
+    app.press("id:batch-item-cloud.qr")?;
+    app.wait_for("1 of 2 selected")?;
+    app.press("id:batch-confirm-update")?;
+    app.wait_for("text:/Updated 1 extension/")?;
+
+    assert_eq!(
+        state.lock().unwrap().batch_selected_ids,
+        vec![vec!["cloud.translate".to_owned()]]
+    );
     Ok(())
 }
 
@@ -5609,7 +5667,7 @@ fn startup_extension_update_check_respects_preference_toggle() -> Result<(), Str
             "expected no startup store fetch when preference is false"
         );
         assert!(!app.shows("id:ext-update-dot"));
-        assert!(!app.shows("id:ext-update-banner"));
+        assert!(!app.shows("id:ext-update-btn-dot"));
     }
 
     // Part B: Enabled preference fetches once, renders cleanly in EN 760x500 Settings,
