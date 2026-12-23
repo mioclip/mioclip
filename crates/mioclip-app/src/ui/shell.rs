@@ -277,7 +277,7 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
     let prefs_tab = signal(SharedString::from(initial_prefs_tab));
     let stats_tick = signal(0_u64);
     let main_open = signal(!silent_launch);
-    if os().is_desktop() {
+    if !headless && os().is_desktop() {
         effect(move || {
             let open = main_open.get();
             set_macos_dock_visible(open);
@@ -418,7 +418,7 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
     let show_main: Rc<dyn Fn()> = Rc::new(move || {
         hud.dismiss();
         refresh_show();
-        if os().is_desktop() {
+        if !headless && os().is_desktop() {
             set_macos_dock_visible(true);
         }
         let _ = main_open.try_set(true);
