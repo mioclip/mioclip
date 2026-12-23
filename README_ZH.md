@@ -36,7 +36,7 @@ https://github.com/user-attachments/assets/214e61ce-216a-46f3-bc83-5e834202355a
 
 `MioClip` 是专为 Windows 打造的高性能原生划词效率工具条（对标 macOS PopClip 并兼容其扩展生态）：在任意应用程序中选中文本，光标旁即刻浮出轻量工具条，一键完成搜索、翻译、复制、打开链接、格式化或自定义 QuickJS / Shell 工作流。
 
-底层全部采用 **纯 Rust** 与 **NSH (`nsh` 0.10.1)** Direct2D 原生渲染打造，彻底摒弃 Electron 与 WebView 运行时。后台托盘静默常驻时可达 **每秒 0 次唤醒**、**0% 空闲 CPU 占用** 与 **极低常驻内存**。
+底层全部采用 **纯 Rust** 与 **NSH (`nsh` 0.11.0)** Direct2D 原生渲染打造，彻底摒弃 Electron 与 WebView 运行时。后台托盘静默常驻时可达 **每秒 0 次唤醒**、**0% 空闲 CPU 占用** 与 **极低常驻内存**。
 
 ---
 
@@ -135,7 +135,7 @@ npx skills add mioclip/mioclip-rules
 ## 技术栈
 
 - **核心语言**：[Rust 2024 Edition](https://www.rust-lang.org/) (MSRV 1.92+)
-- **桌面框架**：[NSH (`nsh` 0.10.1)](https://github.com/longbridge/nsh)（纯 Rust Direct2D 原生界面渲染，无前端 JS UI 运行时）
+- **桌面框架**：[NSH (`nsh` 0.11.0)](https://github.com/longbridge/nsh)（纯 Rust Direct2D 原生界面渲染，无前端 JS UI 运行时）
 - **脚本运行时**：内嵌 [QuickJS](https://bellard.org/quickjs/)（`quickjs-jit`，仅用于 PopClip / MioClip 扩展动作脚本）
 - **Windows 底层集成**：Win32 鼠标/键盘钩子、UI Automation (`TextPattern2`)、COM/OLE 数据对象、原生托盘与全局热键
 - **网络与序列化**：`ureq`（`rustls` + 系统根证书校验）、`serde`、`serde_json`、`yaml_serde`
@@ -144,7 +144,7 @@ npx skills add mioclip/mioclip-rules
 
 ## 开发与构建
 
-需要 **Rust 1.92+** 与 **NSH CLI (`nsh` 0.10.1)**。
+需要 **Rust 1.92+** 与 **NSH CLI (`nsh` 0.11.0)**。
 
 ```powershell
 # 启动开发模式（读取当前 %LOCALAPPDATA%\com.unifan.mioclip 配置）

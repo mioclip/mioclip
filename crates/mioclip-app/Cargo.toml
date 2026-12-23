@@ -19,9 +19,9 @@ mioclip-runtime = { path = "../mioclip-runtime" }
 mioclip-exec.workspace = true
 mioclip-ext.workspace = true
 
-nsh-core = { version = "=0.10.1", features = ["svg", "updater"] }
-nsh-base = { version = "=0.10.1", default-features = false, features = ["plot"] }
-nsh-updater = "=0.10.1"
+nsh-core = { version = "=0.11.0", features = ["svg", "updater"] }
+nsh-base = { version = "=0.11.0", default-features = false, features = ["plot"] }
+nsh-updater = "=0.11.0"
 
 anyhow.workspace = true
 async-channel = "2"
@@ -41,7 +41,7 @@ url = "2"
 zip = { version = "9.9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-nsh-platform-windows = { version = "=0.10.1", default-features = false, features = ["plot", "svg", "updater", "webp"] }
+nsh-platform-windows = { version = "=0.11.0", default-features = false, features = ["plot", "svg", "updater", "webp"] }
 windows = { version = "0.62.2", features = [
     "Win32_Graphics_Gdi",
     "Win32_UI_HiDpi",
@@ -57,7 +57,7 @@ windows = { version = "0.62.2", features = [
 ] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-nsh-platform-macos = { version = "=0.10.1", default-features = false, features = ["plot", "svg", "updater"] }
+nsh-platform-macos = { version = "=0.11.0", default-features = false, features = ["plot", "svg", "updater"] }
 dispatch2 = "0.3.1"
 objc2 = "0.6.5"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = [
@@ -68,7 +68,7 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
 ] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-nsh-platform-linux = { version = "=0.10.1", default-features = false, features = ["plot", "svg", "updater", "webp"] }
+nsh-platform-linux = { version = "=0.11.0", default-features = false, features = ["plot", "svg", "updater", "webp"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -77,5 +77,5 @@ libc = "0.2"
 winresource = "0.1"
 
 [dev-dependencies]
-nsh-engine = { version = "=0.10.1", default-features = false }
-nsh-testing = { version = "=0.10.1", default-features = false }
+nsh-engine = { version = "=0.11.0", default-features = false }
+nsh-testing = { version = "=0.11.0", default-features = false }

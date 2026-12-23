@@ -36,7 +36,7 @@ https://github.com/user-attachments/assets/e6093967-b928-4fc1-a837-b2071c18d9e9
 
 `MioClip` brings the PopClip workflow natively to Windows: select text in any application and a lightweight action bar appears beside your cursor—ready to search, translate, copy, open links, format code, or trigger your own QuickJS / shell scripts.
 
-Built with **pure Rust** and the **NSH (`nsh` 0.10.1)** Direct2D native UI runtime, MioClip eliminates Electron/WebView bloat completely, achieving **0 idle wakeups/sec**, **0% idle CPU**, and **ultra-low memory footprint** in the background tray.
+Built with **pure Rust** and the **NSH (`nsh` 0.11.0)** Direct2D native UI runtime, MioClip eliminates Electron/WebView bloat completely, achieving **0 idle wakeups/sec**, **0% idle CPU**, and **ultra-low memory footprint** in the background tray.
 
 ---
 
@@ -135,7 +135,7 @@ Or reference the raw `SKILL.md` URLs directly in your AI tool:
 ## Tech Stack
 
 - **Language**: [Rust 2024 Edition](https://www.rust-lang.org/) (MSRV 1.92+)
-- **UI Runtime**: [NSH (`nsh` 0.10.1)](https://github.com/longbridge/nsh) (Pure Rust Direct2D native UI, zero JavaScript UI VM)
+- **UI Runtime**: [NSH (`nsh` 0.11.0)](https://github.com/longbridge/nsh) (Pure Rust Direct2D native UI, zero JavaScript UI VM)
 - **Script Engine**: Embedded [QuickJS](https://bellard.org/quickjs/) (`quickjs-jit`) for PopClip/MioClip extension scripts
 - **Windows Integration**: Raw Win32 Hooks, UI Automation (`TextPattern2`), COM/OLE DataObject, Native Tray & Global Hotkeys
 - **Networking & Serialization**: `ureq` (`rustls` + platform verifier), `serde`, `serde_json`, `yaml_serde`
@@ -144,7 +144,7 @@ Or reference the raw `SKILL.md` URLs directly in your AI tool:
 
 ## Development & Build
 
-Requires **Rust 1.92+** and **NSH CLI (`nsh` 0.10.1)**.
+Requires **Rust 1.92+** and **NSH CLI (`nsh` 0.11.0)**.
 
 ```powershell
 # Launch MioClip in development mode (uses real %LOCALAPPDATA%\com.unifan.mioclip config)

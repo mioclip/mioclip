@@ -7,7 +7,7 @@
 
 ## 架构与里程碑总览（截至 v0.4.0）
 
-当前技术栈为纯 Rust（edition 2024，`resolver = "3"`）+ **NSH (`0.10.1`)**，工作区采用单向分层：
+当前技术栈为纯 Rust（edition 2024，`resolver = "3"`）+ **NSH (`0.11.0`)**，工作区采用单向分层：
 
 - `mioclip-app` —— 桌面主界面、动作条、托盘、设置、安装器、同步与更新（NSH）
 - `mioclip-core` —— 选区捕获引擎（钩子、手势、UIA / `ElementFromPoint` / OLE 剪贴板兜底）

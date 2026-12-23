@@ -1,6 +1,6 @@
 # MioClip
 
-Windows 版 NSH 0.10.1 桌面界面，依托 `mioclip-runtime` 的取词、匹配和动作执行引擎。
+Windows 版 NSH 0.11.0 桌面界面，依托 `mioclip-runtime` 的取词、匹配和动作执行引擎。
 
 在仓库根目录运行 `nsh check` 和 `nsh package --target windows`。解压 `.nsh/out/MioClip.zip` 后，保留 EXE 旁边的 `nsh` 资源目录。
 

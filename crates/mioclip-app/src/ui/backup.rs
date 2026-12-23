@@ -4,8 +4,7 @@ use std::rc::Rc;
 
 use nsh_base::{button, theme};
 use nsh_core::{
-    element::{input, pick_paths},
-    file_dialog::OpenDialog,
+    element::{file_dialog, input},
     prelude::*,
 };
 
@@ -148,14 +147,8 @@ pub fn backup_sync_section(
         owner.run(|| {
             spawn(async move {
                 let fname = default_backup_filename();
-                let target = match pick_paths(OpenDialog::folders()).await {
-                    Ok(Some(paths)) => match paths.into_iter().next() {
-                        Some(dir) => dir.join(&fname).to_string_lossy().into_owned(),
-                        None => {
-                            let _ = local_busy.try_set(false);
-                            return;
-                        }
-                    },
+                let target = match file_dialog().open_folder().await {
+                    Ok(Some(dir)) => dir.join(&fname).to_string_lossy().into_owned(),
                     Ok(None) => {
                         let _ = local_busy.try_set(false);
                         return;
