@@ -7,10 +7,12 @@ pub mod text;
 
 use std::ptr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::hook::gesture::{Trigger, TriggerKind};
 use crate::macos::ffi::{
-    AXUIElementCopyParameterizedAttributeValue, AXUIElementCreateApplication,
+    AXTextMarkerRangeCopyEndMarker, AXTextMarkerRangeCopyStartMarker, AXTextMarkerRangeCreate,
+    AXTextMarkerRef, AXUIElementCopyParameterizedAttributeValue, AXUIElementCreateApplication,
     AXUIElementCreateSystemWide, AXUIElementIsAttributeSettable, AXValueCreate, AXValueGetValue,
     CFArrayGetCount, CFArrayGetTypeID, CFArrayGetValueAtIndex, CFGetTypeID, CFRange, CFRetain,
     CFStringCreateWithSubstring, CFStringGetLength, CFStringGetTypeID, CFTypeRef, CGRect, CfGuard,
@@ -47,14 +49,30 @@ impl Engine {
     }
 
     pub fn capture(&self, trigger: &Trigger, triggered_by_user: bool) -> Option<Selection> {
-        let hwnd = win::foreground_window()?;
         let trigger_hwnd = win::to_hwnd(trigger.hwnd);
-        if !triggered_by_user
-            && (win::is_current_process_window(hwnd)
-                || win::is_current_process_window(trigger_hwnd))
-        {
+        if !triggered_by_user && win::is_current_process_window(trigger_hwnd) {
             tracing::debug!("gesture inside MioClip's own window; ignoring");
             return None;
+        }
+        let mut hwnd = win::foreground_window()?;
+        if !triggered_by_user && win::is_current_process_window(hwnd) {
+            // Right after dragging directly from MioClip onto another app's window, macOS
+            // may momentarily still report MioClip as frontmost before activation settles.
+            if trigger.hwnd != 0 && !win::is_current_process_window(trigger_hwnd) {
+                for _ in 0..4 {
+                    std::thread::sleep(Duration::from_millis(10));
+                    if let Some(next) = win::foreground_window()
+                        && !win::is_current_process_window(next)
+                    {
+                        hwnd = next;
+                        break;
+                    }
+                }
+            }
+            if win::is_current_process_window(hwnd) {
+                tracing::debug!("gesture inside MioClip's own window; ignoring");
+                return None;
+            }
         }
 
         let process = win::process_name(hwnd).unwrap_or_default();
@@ -98,24 +116,56 @@ impl Engine {
         }
 
         if !triggered_by_user && !is_ibeam && !trigger.saw_ibeam && profile.suppress_non_ibeam {
+            tracing::debug!(
+                process = %process,
+                "gesture suppressed by rule with non-IBeam cursor; ignoring"
+            );
             return None;
         }
 
         // Tier 1: macOS Accessibility API (`AXUIElement`) — zero clipboard perturbation.
-        if win::accessibility_trusted()
-            && let Some(ax_sel) = capture_via_ax(trigger, pid, &process, hwnd.0, prefer_place)
-        {
-            return Some(ax_sel);
+        if win::accessibility_trusted() {
+            if let Some(ax_sel) = capture_via_ax(trigger, pid, &process, hwnd.0, prefer_place) {
+                return Some(ax_sel);
+            }
+            // Newly woken Chromium/Electron/Firefox PIDs build their AX tree asynchronously,
+            // and HEAD-inserted CGEventTap callbacks fire before the target finishes mouseUp.
+            let freshly_woken = win::was_woken_within(pid, Duration::from_millis(350));
+            let (retries, delay_ms) = if freshly_woken {
+                (6_u8, 30_u64)
+            } else if !triggered_by_user {
+                (1_u8, 25_u64)
+            } else {
+                (0_u8, 0_u64)
+            };
+            for attempt in 1..=retries {
+                std::thread::sleep(Duration::from_millis(delay_ms));
+                if let Some(ax_sel) = capture_via_ax(trigger, pid, &process, hwnd.0, prefer_place) {
+                    tracing::debug!(
+                        process = %process,
+                        attempt,
+                        freshly_woken,
+                        "AX capture succeeded on retry"
+                    );
+                    return Some(ax_sel);
+                }
+            }
         }
 
         // Tier 2: Auto-copy detection / `AXMenuBar` Copy & `NSPasteboard` fallback.
-        let copy_menu_enabled = win::edit_menu_enabled(pid, win::EditMenuItem::Copy);
-        if !triggered_by_user && copy_menu_enabled == Some(false) {
-            return None;
-        }
-
         let auto_copied = trigger.clipboard_sequence != 0
             && clipboard::change_count() != trigger.clipboard_sequence;
+        let copy_menu_enabled = if !triggered_by_user && !auto_copied {
+            let enabled = win::edit_menu_enabled(pid, win::EditMenuItem::Copy);
+            if enabled == Some(false) {
+                tracing::debug!(process = %process, "capture skipped: copy menu disabled");
+                return None;
+            }
+            enabled
+        } else {
+            None
+        };
+
         let allow_fallback = triggered_by_user
             || auto_copied
             || (self.clipboard_enabled
@@ -125,17 +175,29 @@ impl Engine {
                     || trigger.kind == TriggerKind::DoubleClick));
 
         if !allow_fallback {
+            tracing::debug!(
+                process = %process,
+                clipboard_enabled = self.clipboard_enabled,
+                is_ibeam,
+                saw_ibeam = trigger.saw_ibeam,
+                kind = ?trigger.kind,
+                "capture skipped: clipboard fallback not allowed"
+            );
             return None;
         }
 
-        let (raw_text, html) = clipboard::capture_via_clipboard(
+        let Some((raw_text, html)) = clipboard::capture_via_clipboard(
             pid,
             fg_snap.class_name.as_deref(),
             profile.copy_shortcut,
             trigger.clipboard_sequence,
-        )?;
+        ) else {
+            tracing::debug!(process = %process, "capture skipped: clipboard returned nothing");
+            return None;
+        };
         let cleaned = text::clean(&raw_text);
         if !text::is_meaningful(&cleaned) {
+            tracing::debug!(process = %process, "capture skipped: clipboard text not meaningful");
             return None;
         }
         let is_editable = ax_focused_element(pid)
@@ -390,49 +452,31 @@ fn ax_selection_bounds(el: *mut std::ffi::c_void, mouse_end: Point) -> Option<CG
         })
 }
 
-fn is_sane_char_rect(r: CGRect, mouse_end: Point) -> bool {
-    if !r.origin.x.is_finite()
-        || !r.origin.y.is_finite()
-        || !r.size.width.is_finite()
-        || !r.size.height.is_finite()
-    {
-        return false;
+fn ax_copy_param_attr(el: *mut std::ffi::c_void, attr: &str, param: CFTypeRef) -> Option<CfGuard> {
+    if el.is_null() || param.is_null() {
+        return None;
     }
-    if r.size.width <= 1.0 || r.size.height <= 0.0 || r.size.height >= 100.0 {
-        return false;
-    }
-    let mx = f64::from(mouse_end.x);
-    let my = f64::from(mouse_end.y);
-    if mx != 0.0 || my != 0.0 {
-        let clamped_x = mx.clamp(r.origin.x, r.origin.x + r.size.width);
-        let clamped_y = my.clamp(r.origin.y, r.origin.y + r.size.height);
-        let dx = mx - clamped_x;
-        let dy = my - clamped_y;
-        if dx * dx + dy * dy > 450.0 * 450.0 {
-            return false;
-        }
-    }
-    true
-}
-
-fn ax_bounds_for_cf_range(el: *mut std::ffi::c_void, range: CFRange) -> Option<CGRect> {
-    let range_val = CfGuard::new(unsafe {
-        AXValueCreate(K_AX_VALUE_CFRANGE_TYPE, (&range as *const CFRange).cast())
-    })?;
-    let param_attr = cf_string("AXBoundsForRange")?;
+    let param_attr = cf_string(attr)?;
     let mut result: CFTypeRef = ptr::null();
     let err = unsafe {
-        AXUIElementCopyParameterizedAttributeValue(
-            el,
-            param_attr.as_ptr(),
-            range_val.as_ptr(),
-            &mut result,
-        )
+        AXUIElementCopyParameterizedAttributeValue(el, param_attr.as_ptr(), param, &mut result)
     };
     if err != K_AX_ERROR_SUCCESS {
         return None;
     }
-    let val = CfGuard::new(result)?;
+    CfGuard::new(result)
+}
+
+fn ax_bounds_for_marker_range(
+    el: *mut std::ffi::c_void,
+    start: AXTextMarkerRef,
+    end: AXTextMarkerRef,
+) -> Option<CGRect> {
+    if start.is_null() || end.is_null() {
+        return None;
+    }
+    let range = CfGuard::new(unsafe { AXTextMarkerRangeCreate(ptr::null(), start, end) })?;
+    let val = ax_copy_param_attr(el, "AXBoundsForTextMarkerRange", range.as_ptr())?;
     let mut rect = CGRect::default();
     let ok = unsafe {
         AXValueGetValue(
@@ -444,61 +488,88 @@ fn ax_bounds_for_cf_range(el: *mut std::ffi::c_void, range: CFRange) -> Option<C
     ok.then_some(rect)
 }
 
-fn ax_selection_corners(
-    el: *mut std::ffi::c_void,
-    mouse_end: Point,
-) -> Option<(Point, Point, Point, Point)> {
-    // Strategy 1: first & last character bounds give exact multi-line start/end corners.
-    if let Some(range_val) = ax_copy_attr(el, "AXSelectedTextRange") {
-        let mut range = CFRange::default();
-        let ok = unsafe {
-            AXValueGetValue(
-                range_val.as_ptr(),
-                K_AX_VALUE_CFRANGE_TYPE,
-                (&mut range as *mut CFRange).cast(),
-            )
-        };
-        if ok
-            && range.length > 0
-            && let (Some(first), Some(last)) = (
-                ax_bounds_for_cf_range(
-                    el,
-                    CFRange {
-                        location: range.location,
-                        length: 1,
-                    },
-                ),
-                ax_bounds_for_cf_range(
-                    el,
-                    CFRange {
-                        location: range.location + range.length - 1,
-                        length: 1,
-                    },
-                ),
-            )
-            && is_sane_char_rect(first, mouse_end)
-            && is_sane_char_rect(last, mouse_end)
+fn is_sane_endpoint_rect(r: CGRect, allow_zero_width: bool) -> bool {
+    if !r.origin.x.is_finite()
+        || !r.origin.y.is_finite()
+        || !r.size.width.is_finite()
+        || !r.size.height.is_finite()
+    {
+        return false;
+    }
+    let width_ok = if allow_zero_width {
+        r.size.width >= 0.0
+    } else {
+        r.size.width > 1.0
+    };
+    width_ok && r.size.width < 200.0 && r.size.height > 0.0 && r.size.height < 100.0
+}
+
+fn are_sane_corner_rects(first: CGRect, last: CGRect, mouse_end: Point) -> bool {
+    let min_x = first.origin.x.min(last.origin.x);
+    let min_y = first.origin.y.min(last.origin.y);
+    let max_x = (first.origin.x + first.size.width).max(last.origin.x + last.size.width);
+    let max_y = (first.origin.y + first.size.height).max(last.origin.y + last.size.height);
+    let u_w = max_x - min_x;
+    let u_h = max_y - min_y;
+    if !u_w.is_finite() || !u_h.is_finite() || u_w > 3000.0 || u_h > 1200.0 {
+        return false;
+    }
+    if mouse_end != Point::default() {
+        let mx = f64::from(mouse_end.x);
+        let my = f64::from(mouse_end.y);
+        let near_origin = mx.abs() <= 100.0 && my.abs() <= 100.0;
+        if !near_origin
+            && ((first.origin.x == 0.0 && first.origin.y == 0.0)
+                || (last.origin.x == 0.0 && last.origin.y == 0.0))
         {
-            return Some((
-                Point::new(first.origin.x.round() as i32, first.origin.y.round() as i32),
-                Point::new(
-                    first.origin.x.round() as i32,
-                    (first.origin.y + first.size.height).round() as i32,
-                ),
-                Point::new(
-                    (last.origin.x + last.size.width).round() as i32,
-                    last.origin.y.round() as i32,
-                ),
-                Point::new(
-                    (last.origin.x + last.size.width).round() as i32,
-                    (last.origin.y + last.size.height).round() as i32,
-                ),
-            ));
+            return false;
+        }
+        let clamped_x = mx.clamp(min_x, max_x);
+        let clamped_y = my.clamp(min_y, max_y);
+        let dx = mx - clamped_x;
+        let dy = my - clamped_y;
+        if dx * dx + dy * dy > 450.0 * 450.0 {
+            return false;
         }
     }
+    true
+}
 
-    // Strategy 2: whole-range bounds fallback (AXSelectedTextRange / AXSelectedTextMarkerRange).
-    let r = ax_selection_bounds(el, mouse_end)?;
+fn corners_from_endpoints(first: CGRect, last: CGRect) -> (Point, Point, Point, Point) {
+    (
+        Point::new(first.origin.x.round() as i32, first.origin.y.round() as i32),
+        Point::new(
+            first.origin.x.round() as i32,
+            (first.origin.y + first.size.height).round() as i32,
+        ),
+        Point::new(
+            (last.origin.x + last.size.width).round() as i32,
+            last.origin.y.round() as i32,
+        ),
+        Point::new(
+            (last.origin.x + last.size.width).round() as i32,
+            (last.origin.y + last.size.height).round() as i32,
+        ),
+    )
+}
+
+fn corners_from_whole_rect(
+    r: CGRect,
+    selected_text: &str,
+    mouse_start: Point,
+    mouse_end: Point,
+) -> Option<(Point, Point, Point, Point)> {
+    if !is_sane_selection_rect(r, mouse_end) {
+        return None;
+    }
+    let is_single_line = r.size.height <= 42.0
+        && !selected_text.contains('\n')
+        && (mouse_start == Point::default()
+            || mouse_end == Point::default()
+            || (mouse_end.y - mouse_start.y).abs() <= 24);
+    if !is_single_line && mouse_end != Point::default() {
+        return None;
+    }
     let left = r.origin.x.round() as i32;
     let top = r.origin.y.round() as i32;
     let right = (r.origin.x + r.size.width).round() as i32;
@@ -509,6 +580,130 @@ fn ax_selection_corners(
         Point::new(right, top),
         Point::new(right, bottom),
     ))
+}
+
+fn ax_bounds_for_cf_range(el: *mut std::ffi::c_void, range: CFRange) -> Option<CGRect> {
+    let range_val = CfGuard::new(unsafe {
+        AXValueCreate(K_AX_VALUE_CFRANGE_TYPE, (&range as *const CFRange).cast())
+    })?;
+    let val = ax_copy_param_attr(el, "AXBoundsForRange", range_val.as_ptr())?;
+    let mut rect = CGRect::default();
+    let ok = unsafe {
+        AXValueGetValue(
+            val.as_ptr(),
+            K_AX_VALUE_CGRECT_TYPE,
+            (&mut rect as *mut CGRect).cast(),
+        )
+    };
+    ok.then_some(rect)
+}
+
+fn ax_text_range_corners(
+    el: *mut std::ffi::c_void,
+    mouse_end: Point,
+) -> Option<(Point, Point, Point, Point)> {
+    let range_val = ax_copy_attr(el, "AXSelectedTextRange")?;
+    let mut range = CFRange::default();
+    let ok = unsafe {
+        AXValueGetValue(
+            range_val.as_ptr(),
+            K_AX_VALUE_CFRANGE_TYPE,
+            (&mut range as *mut CFRange).cast(),
+        )
+    };
+    if !ok || range.length <= 0 {
+        return None;
+    }
+    let first = ax_bounds_for_cf_range(
+        el,
+        CFRange {
+            location: range.location,
+            length: 1,
+        },
+    )
+    .filter(|r| is_sane_endpoint_rect(*r, false))?;
+    let last = ax_bounds_for_cf_range(
+        el,
+        CFRange {
+            location: range.location + range.length - 1,
+            length: 1,
+        },
+    )
+    .filter(|r| is_sane_endpoint_rect(*r, false))
+    .or_else(|| {
+        (range.length >= 2)
+            .then(|| {
+                ax_bounds_for_cf_range(
+                    el,
+                    CFRange {
+                        location: range.location + range.length - 2,
+                        length: 1,
+                    },
+                )
+            })
+            .flatten()
+            .filter(|r| is_sane_endpoint_rect(*r, false))
+    })
+    .or_else(|| {
+        ax_bounds_for_cf_range(
+            el,
+            CFRange {
+                location: range.location + range.length,
+                length: 0,
+            },
+        )
+        .filter(|r| is_sane_endpoint_rect(*r, true))
+    })?;
+    are_sane_corner_rects(first, last, mouse_end).then(|| corners_from_endpoints(first, last))
+}
+
+fn ax_marker_range_corners(
+    el: *mut std::ffi::c_void,
+    mouse_end: Point,
+) -> Option<(Point, Point, Point, Point)> {
+    let marker_range = ax_copy_attr(el, "AXSelectedTextMarkerRange")?;
+    let start_m = CfGuard::new(unsafe { AXTextMarkerRangeCopyStartMarker(marker_range.as_ptr()) })?;
+    let end_m = CfGuard::new(unsafe { AXTextMarkerRangeCopyEndMarker(marker_range.as_ptr()) })?;
+
+    let first = ax_copy_param_attr(el, "AXNextTextMarkerForTextMarker", start_m.as_ptr())
+        .and_then(|next_m| ax_bounds_for_marker_range(el, start_m.as_ptr(), next_m.as_ptr()))
+        .filter(|r| is_sane_endpoint_rect(*r, false))
+        .or_else(|| {
+            ax_bounds_for_marker_range(el, start_m.as_ptr(), start_m.as_ptr())
+                .filter(|r| is_sane_endpoint_rect(*r, true))
+        })?;
+
+    let last = ax_copy_param_attr(el, "AXPreviousTextMarkerForTextMarker", end_m.as_ptr())
+        .and_then(|prev_m| ax_bounds_for_marker_range(el, prev_m.as_ptr(), end_m.as_ptr()))
+        .filter(|r| is_sane_endpoint_rect(*r, false))
+        .or_else(|| {
+            ax_bounds_for_marker_range(el, end_m.as_ptr(), end_m.as_ptr())
+                .filter(|r| is_sane_endpoint_rect(*r, true))
+        })?;
+
+    are_sane_corner_rects(first, last, mouse_end).then(|| corners_from_endpoints(first, last))
+}
+
+fn ax_selection_corners(
+    el: *mut std::ffi::c_void,
+    selected_text: &str,
+    mouse_start: Point,
+    mouse_end: Point,
+) -> Option<(Point, Point, Point, Point)> {
+    // Strategy 1: first & last character bounds via AXSelectedTextRange.
+    if let Some(corners) = ax_text_range_corners(el, mouse_end) {
+        return Some(corners);
+    }
+
+    // Strategy 2: first & last character bounds via AXSelectedTextMarkerRange (WebKit/Chromium/Electron).
+    if let Some(corners) = ax_marker_range_corners(el, mouse_end) {
+        return Some(corners);
+    }
+
+    // Strategy 3: whole-range bounds fallback (single-line or hotkey only; multi-line union
+    // boxes would fling the bar to the widest line instead of the cursor end).
+    let r = ax_selection_bounds(el, mouse_end)?;
+    corners_from_whole_rect(r, selected_text, mouse_start, mouse_end)
 }
 
 fn capture_via_ax(
@@ -528,18 +723,19 @@ fn capture_via_ax(
     let is_editable = ax_element_is_editable(el)
         || ax_element_is_editable(focused_guard.as_ptr().cast_mut())
         || win::edit_menu_enabled(pid, win::EditMenuItem::Paste) == Some(true);
-    let (pos_level, start_top, start_bottom, end_top, end_bottom) =
-        if let Some((st, sb, et, eb)) = ax_selection_corners(el, trigger.mouse_end) {
-            (PosLevel::SelFull, st, sb, et, eb)
-        } else {
-            (
-                trigger.fallback_pos_level,
-                Point::default(),
-                Point::default(),
-                Point::default(),
-                Point::default(),
-            )
-        };
+    let (pos_level, start_top, start_bottom, end_top, end_bottom) = if let Some((st, sb, et, eb)) =
+        ax_selection_corners(el, &cleaned, trigger.mouse_start, trigger.mouse_end)
+    {
+        (PosLevel::SelFull, st, sb, et, eb)
+    } else {
+        (
+            trigger.fallback_pos_level,
+            Point::default(),
+            Point::default(),
+            Point::default(),
+            Point::default(),
+        )
+    };
 
     Some(Selection {
         text: cleaned,
@@ -600,4 +796,103 @@ pub fn fetch_deferred_selection_with_shortcut(
 ) -> Option<(String, Option<String>)> {
     let (pid, bid) = frontmost_pid_and_bundle();
     clipboard::capture_via_clipboard(pid, bid.as_deref(), copy_shortcut, 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::macos::ffi::CGSize;
+    use crate::types::Place;
+
+    fn rect(x: f64, y: f64, w: f64, h: f64) -> CGRect {
+        CGRect {
+            origin: crate::macos::ffi::CGPoint { x, y },
+            size: CGSize {
+                width: w,
+                height: h,
+            },
+        }
+    }
+
+    #[test]
+    fn wide_single_line_selection_passes_corner_validation() {
+        let first = rect(100.0, 200.0, 10.0, 20.0);
+        let last = rect(750.0, 200.0, 12.0, 20.0);
+        assert!(is_sane_endpoint_rect(first, false));
+        assert!(is_sane_endpoint_rect(last, false));
+        // `first` is >650pt away from `mouse_end`, yet the union rect encloses `mouse_end`.
+        assert!(are_sane_corner_rects(first, last, Point::new(760, 210)));
+    }
+
+    #[test]
+    fn multiline_short_second_line_anchors_at_end_or_mouse() {
+        // Mirrors screenshot: wide line 1 (x=60..830), short line 2 (x=60..95).
+        let first = rect(60.0, 90.0, 14.0, 20.0);
+        let last = rect(81.0, 120.0, 14.0, 20.0);
+        let mouse_start = Point::new(60, 100);
+        let mouse_end = Point::new(95, 130);
+
+        assert!(are_sane_corner_rects(first, last, mouse_end));
+        let (st, sb, et, eb) = corners_from_endpoints(first, last);
+        assert_eq!(eb, Point::new(95, 140));
+        let sel = Selection {
+            text: "line1 line2".into(),
+            pos_level: PosLevel::SelFull,
+            start_top: st,
+            start_bottom: sb,
+            end_top: et,
+            end_bottom: eb,
+            mouse_start,
+            mouse_end,
+            ..Default::default()
+        };
+        let anchor = sel.anchor_with(0, 1.0).unwrap();
+        assert_eq!(anchor.x, 95);
+        assert_eq!(anchor.place, Place::Below);
+
+        // Union bounding box must be rejected for multi-line drag so caller falls back to MouseDual.
+        let union = rect(60.0, 90.0, 770.0, 50.0);
+        assert!(corners_from_whole_rect(union, "line1 line2", mouse_start, mouse_end).is_none());
+        let fallback_sel = Selection {
+            text: "line1 line2".into(),
+            pos_level: PosLevel::MouseDual,
+            mouse_start,
+            mouse_end,
+            ..Default::default()
+        };
+        assert_eq!(fallback_sel.anchor_with(0, 1.0).unwrap().x, 95);
+    }
+
+    #[test]
+    fn single_line_whole_rect_and_hotkey_multiline_allowed() {
+        let single = rect(100.0, 200.0, 240.0, 20.0);
+        assert_eq!(
+            corners_from_whole_rect(
+                single,
+                "hello world",
+                Point::new(100, 210),
+                Point::new(340, 210)
+            ),
+            Some((
+                Point::new(100, 200),
+                Point::new(100, 220),
+                Point::new(340, 200),
+                Point::new(340, 220),
+            ))
+        );
+
+        let union = rect(60.0, 90.0, 770.0, 50.0);
+        assert!(
+            corners_from_whole_rect(union, "line1\nline2", Point::default(), Point::default())
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn bogus_origin_endpoint_far_from_cursor_is_rejected() {
+        let bogus = rect(0.0, 0.0, 10.0, 20.0);
+        let valid = rect(500.0, 400.0, 12.0, 20.0);
+        assert!(!are_sane_corner_rects(bogus, valid, Point::new(510, 410)));
+        assert!(!are_sane_corner_rects(valid, bogus, Point::new(510, 410)));
+    }
 }

@@ -10,3 +10,4 @@ dhat-heap.json
 
 # Native Shell generated project and build products
 /.nsh/
+.DS_Store

@@ -297,9 +297,9 @@ fn snapshot(event_type: CGEventType, event: CGEventRef) -> Option<RawMouseEvent>
         if kind == MouseEventKind::LeftDown && ibeam {
             DRAG_SAW_IBEAM.store(true, Ordering::Relaxed);
         }
-        let fg_pid = crate::win::foreground_window().map_or(0, |w| w.0 as i32);
-        let fg_rect = crate::win::focused_window_rect(fg_pid);
-        let (hit_hwnd, is_overlay) = crate::win::hit_test_window(point);
+        let fg_pid = crate::win::foreground_window_in_hook().map_or(0, |w| w.0 as i32);
+        let (hit_hwnd, is_overlay, hit_rect, fg_rect) =
+            crate::win::hit_test_and_fg_rects(point, fg_pid);
         let resolved_hwnd = if hit_hwnd != 0 {
             hit_hwnd
         } else {
@@ -307,10 +307,10 @@ fn snapshot(event_type: CGEventType, event: CGEventRef) -> Option<RawMouseEvent>
         };
         let win_rect = if is_overlay {
             Rect::default()
-        } else if resolved_hwnd == fg_pid as isize {
-            fg_rect
+        } else if hit_hwnd != 0 {
+            hit_rect
         } else {
-            crate::win::focused_window_rect(resolved_hwnd as i32)
+            fg_rect
         };
         (
             cursor,

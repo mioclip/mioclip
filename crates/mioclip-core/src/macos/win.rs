@@ -1,10 +1,11 @@
 //! macOS window, app, display, cursor, and accessibility metadata helpers.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::ffi::c_double;
+use std::path::Path;
 use std::ptr;
 use std::sync::{Mutex, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use objc2::msg_send;
 use objc2::rc::autoreleasepool;
@@ -63,12 +64,14 @@ pub fn request_accessibility_permission() -> bool {
     }
 }
 
-fn frontmost_pid() -> i32 {
+fn frontmost_pid_inner(pump_runloop: bool) -> i32 {
     autoreleasepool(|_| {
         // Non-blocking run-loop pass so NSWorkspace refreshes activation notifications
         // on background threads (matches selection-hook/src/mac/lib/utils.mm).
-        if let (Some(rl_cls), Some(date_cls)) =
-            (AnyClass::get(c"NSRunLoop"), AnyClass::get(c"NSDate"))
+        // Skip inside CGEventTap callbacks, which are already executing inside CFRunLoopRun.
+        if pump_runloop
+            && let (Some(rl_cls), Some(date_cls)) =
+                (AnyClass::get(c"NSRunLoop"), AnyClass::get(c"NSDate"))
         {
             let rl: *mut AnyObject = unsafe { msg_send![rl_cls, currentRunLoop] };
             let past: *mut AnyObject = unsafe { msg_send![date_cls, distantPast] };
@@ -92,6 +95,10 @@ fn frontmost_pid() -> i32 {
         let pid: i32 = unsafe { msg_send![app, processIdentifier] };
         pid.max(0)
     })
+}
+
+fn frontmost_pid() -> i32 {
+    frontmost_pid_inner(true)
 }
 
 fn running_app_for_pid(pid: i32) -> *mut AnyObject {
@@ -127,6 +134,17 @@ fn app_display_or_exec_name(app: *mut AnyObject) -> Option<String> {
 
 pub fn foreground_window() -> Option<NativeWindow> {
     let pid = frontmost_pid();
+    (pid > 0).then_some(NativeWindow(pid as isize))
+}
+
+/// Non-pumping `foreground_window` lookup for periodic UI-thread guard polls.
+pub fn foreground_window_no_pump() -> Option<NativeWindow> {
+    let pid = frontmost_pid_inner(false);
+    (pid > 0).then_some(NativeWindow(pid as isize))
+}
+
+pub(crate) fn foreground_window_in_hook() -> Option<NativeWindow> {
+    let pid = frontmost_pid_inner(false);
     (pid > 0).then_some(NativeWindow(pid as isize))
 }
 
@@ -309,19 +327,107 @@ pub fn active_browser_url_with(
     doc_from_el(focused.as_ptr().cast_mut())
 }
 
+fn woken_map() -> &'static Mutex<HashMap<i32, Instant>> {
+    static WOKEN: OnceLock<Mutex<HashMap<i32, Instant>>> = OnceLock::new();
+    WOKEN.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn is_system_ui_bundle(bundle_id: &str) -> bool {
+    let b = bundle_id.to_ascii_lowercase();
+    matches!(
+        b.as_str(),
+        "com.apple.dock"
+            | "com.apple.controlcenter"
+            | "com.apple.loginwindow"
+            | "com.apple.finder"
+            | "com.apple.systemuiserver"
+            | "com.apple.notificationcenterui"
+            | "com.apple.windowmanager"
+            | "com.apple.spotlight"
+            | "com.apple.textinputmenuagent"
+            | "com.apple.systempreferences"
+    )
+}
+
+fn should_proactively_wake_bundle(bundle_id: &str) -> bool {
+    if is_system_ui_bundle(bundle_id) {
+        return false;
+    }
+    let b = bundle_id.to_ascii_lowercase();
+    [
+        "firefox",
+        "zen",
+        "thunderbird",
+        "chromium",
+        "chrome",
+        "edge",
+        "electron",
+        "vscode",
+        "cursor",
+    ]
+    .iter()
+    .any(|needle| b.contains(needle))
+}
+
+fn should_proactively_wake_app(
+    process: &str,
+    bundle_id: Option<&str>,
+    bundle_path: Option<&str>,
+) -> bool {
+    if bundle_id.is_some_and(is_system_ui_bundle) {
+        return false;
+    }
+    if is_browser_window(NativeWindow(0), process) {
+        return true;
+    }
+    if bundle_id.is_some_and(should_proactively_wake_bundle) {
+        return true;
+    }
+    if let Some(path) = bundle_path {
+        let frameworks = Path::new(path).join("Contents").join("Frameworks");
+        const KNOWN_FRAMEWORKS: &[&str] = &[
+            "Electron Framework.framework",
+            "Chromium Embedded Framework.framework",
+            "Google Chrome Framework.framework",
+            "Microsoft Edge Framework.framework",
+            "Brave Browser Framework.framework",
+            "Arc Framework.framework",
+            "Vivaldi Framework.framework",
+            "Opera Framework.framework",
+        ];
+        if KNOWN_FRAMEWORKS
+            .iter()
+            .any(|name| frameworks.join(name).exists())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn was_woken_within(pid: i32, window: Duration) -> bool {
+    woken_map()
+        .lock()
+        .ok()
+        .and_then(|guard| guard.get(&pid).map(|t| t.elapsed() < window))
+        .unwrap_or(false)
+}
+
 /// Enable `AXEnhancedUserInterface` and `AXManualAccessibility` once per Chromium/Electron/Firefox PID
 /// so accessibility text attributes populate reliably (same strategy used by PopClip/selection-hook).
 pub fn wake_chromium_uia(hwnd: NativeWindow) -> bool {
     let pid = hwnd.0 as i32;
-    if pid <= 0 || !accessibility_trusted() {
+    if pid <= 0 || pid == std::process::id() as i32 || !accessibility_trusted() {
         return false;
     }
-    static WOKEN: OnceLock<Mutex<HashSet<i32>>> = OnceLock::new();
-    let set = WOKEN.get_or_init(|| Mutex::new(HashSet::new()));
-    if let Ok(mut guard) = set.lock()
-        && !guard.insert(pid)
-    {
+    if bundle_id(pid).as_deref().is_some_and(is_system_ui_bundle) {
         return false;
+    }
+    if let Ok(mut guard) = woken_map().lock() {
+        if guard.contains_key(&pid) {
+            return false;
+        }
+        guard.insert(pid, Instant::now());
     }
     let Some(app_el) = CfGuard::new(unsafe { AXUIElementCreateApplication(pid) }) else {
         return false;
@@ -339,6 +445,65 @@ pub fn wake_chromium_uia(hwnd: NativeWindow) -> bool {
     }
     let _ = K_AX_ERROR_SUCCESS;
     true
+}
+
+/// Proactively wake accessibility trees for already-running browsers and Chromium/Electron/Gecko apps
+/// right after the macOS event tap starts, so the user's very first selection is not dropped.
+pub fn warm_up_running_apps() {
+    if !accessibility_trusted() {
+        return;
+    }
+    let self_pid = std::process::id() as i32;
+    let targets: Vec<i32> = autoreleasepool(|_| {
+        let Some(ws_cls) = AnyClass::get(c"NSWorkspace") else {
+            return Vec::new();
+        };
+        let ws: *mut AnyObject = unsafe { msg_send![ws_cls, sharedWorkspace] };
+        if ws.is_null() {
+            return Vec::new();
+        }
+        let apps: *mut AnyObject = unsafe { msg_send![ws, runningApplications] };
+        if apps.is_null() {
+            return Vec::new();
+        }
+        let count: usize = unsafe { msg_send![apps, count] };
+        let mut pids = Vec::new();
+        for i in 0..count {
+            let app: *mut AnyObject = unsafe { msg_send![apps, objectAtIndex: i] };
+            if app.is_null() {
+                continue;
+            }
+            let policy: isize = unsafe { msg_send![app, activationPolicy] };
+            if policy != 0 {
+                continue;
+            }
+            let pid: i32 = unsafe { msg_send![app, processIdentifier] };
+            if pid <= 0 || pid == self_pid {
+                continue;
+            }
+            let process = app_display_or_exec_name(app).unwrap_or_default();
+            let bid_obj: *mut AnyObject = unsafe { msg_send![app, bundleIdentifier] };
+            let bid = ns_to_string(bid_obj).filter(|s| !s.is_empty());
+            let bundle_url: *mut AnyObject = unsafe { msg_send![app, bundleURL] };
+            let bundle_path = if !bundle_url.is_null() {
+                let path_obj: *mut AnyObject = unsafe { msg_send![bundle_url, path] };
+                ns_to_string(path_obj).filter(|s| !s.is_empty())
+            } else {
+                None
+            };
+            if should_proactively_wake_app(&process, bid.as_deref(), bundle_path.as_deref()) {
+                pids.push(pid);
+            }
+        }
+        pids
+    });
+    let mut woken = 0usize;
+    for pid in targets {
+        if wake_chromium_uia(NativeWindow(pid as isize)) {
+            woken += 1;
+        }
+    }
+    tracing::debug!(woken, "proactively warmed up macOS AX trees");
 }
 
 /// Standard Edit menu item queried from the foreground app's `AXMenuBar`.
@@ -626,7 +791,8 @@ pub fn sample_cursor_is_ibeam() -> bool {
         let ibeam: *mut AnyObject = unsafe { msg_send![cls, IBeamCursor] };
         if !ibeam.is_null() {
             let ibeam_hs: CGPoint = unsafe { msg_send![ibeam, hotSpot] };
-            if hotspot_eq(hs, (ibeam_hs.x, ibeam_hs.y)) {
+            if (ibeam_hs.x != 0.0 || ibeam_hs.y != 0.0) && hotspot_eq(hs, (ibeam_hs.x, ibeam_hs.y))
+            {
                 return true;
             }
         }
@@ -634,9 +800,28 @@ pub fn sample_cursor_is_ibeam() -> bool {
     })
 }
 
-/// Front-to-back window hit test in Quartz coordinates.
-/// Returns `(OVERLAY_WINDOW_TOKEN, true)` when hitting MioClip's own floating overlay.
-pub fn hit_test_window(point: Point) -> (isize, bool) {
+fn overlay_visual_rect_slot() -> &'static Mutex<Option<Rect>> {
+    static OVERLAY_VISUAL_RECT: OnceLock<Mutex<Option<Rect>>> = OnceLock::new();
+    OVERLAY_VISUAL_RECT.get_or_init(|| Mutex::new(None))
+}
+
+/// Records the visible bounding box (in logical Quartz points) of MioClip's
+/// floating overlay window so clicks in transparent tooltip/shadow padding
+/// pass through and dismiss the bar instead of counting as a bar hit.
+pub fn set_overlay_visual_rect(rect: Option<Rect>) {
+    if let Ok(mut guard) = overlay_visual_rect_slot().lock() {
+        *guard = rect;
+    }
+}
+
+/// Single-pass front-to-back window hit test and foreground window bounds lookup in Quartz coordinates.
+/// Returns `(hit_hwnd_or_token, is_overlay, hit_rect, fg_rect)`.
+///
+/// Full-screen system windows such as the Dock (`layer = 20`, `alpha = 1.0`) sit above
+/// `NSFloatingWindowLevel` (`layer = 3`) in `CGWindowListCopyWindowInfo`, so we check our
+/// own floating overlays across all non-normal layers first and only treat `layer == 0`
+/// windows as target app windows.
+pub(crate) fn hit_test_and_fg_rects(point: Point, fg_pid: i32) -> (isize, bool, Rect, Rect) {
     let raw = unsafe {
         CGWindowListCopyWindowInfo(
             K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS,
@@ -644,13 +829,15 @@ pub fn hit_test_window(point: Point) -> (isize, bool) {
         )
     };
     let Some(list) = CfGuard::new(raw) else {
-        return (0, false);
+        return (0, false, Rect::default(), Rect::default());
     };
     let self_pid = std::process::id() as i32;
     let px = f64::from(point.x);
     let py = f64::from(point.y);
     let count = unsafe { CFArrayGetCount(list.as_ptr()) };
     let bounds_key = cf_string("kCGWindowBounds");
+    let mut first_normal: Option<(isize, Rect)> = None;
+    let mut fg_rect: Option<Rect> = None;
     for i in 0..count {
         let dict = unsafe { CFArrayGetValueAtIndex(list.as_ptr(), i) };
         if dict.is_null() {
@@ -678,14 +865,73 @@ pub fn hit_test_window(point: Point) -> (isize, bool) {
         if w <= 1.0 || h <= 1.0 {
             continue;
         }
+        let pid = cf_dict_i32(dict, "kCGWindowOwnerPID").unwrap_or(0);
+        let layer = cf_dict_i32(dict, "kCGWindowLayer").unwrap_or(0);
+        let rect = Rect {
+            left: x.round() as i32,
+            top: y.round() as i32,
+            right: (x + w).round() as i32,
+            bottom: (y + h).round() as i32,
+        };
+        if layer == 0 && fg_pid > 0 && pid == fg_pid && fg_rect.is_none() {
+            fg_rect = Some(rect);
+        }
         if px >= x && px < x + w && py >= y && py < y + h {
-            let pid = cf_dict_i32(dict, "kCGWindowOwnerPID").unwrap_or(0);
-            let layer = cf_dict_i32(dict, "kCGWindowLayer").unwrap_or(0);
             if pid == self_pid && layer > 0 {
-                return (OVERLAY_WINDOW_TOKEN, true);
+                let visual_rect = overlay_visual_rect_slot().lock().ok().and_then(|g| *g);
+                if let Some(r) = visual_rect
+                    && (point.x < r.left
+                        || point.x >= r.right
+                        || point.y < r.top
+                        || point.y >= r.bottom)
+                {
+                    continue;
+                }
+                return (
+                    OVERLAY_WINDOW_TOKEN,
+                    true,
+                    Rect::default(),
+                    fg_rect.unwrap_or_default(),
+                );
             }
-            return (pid.max(0) as isize, false);
+            if layer == 0 && first_normal.is_none() {
+                first_normal = Some((pid.max(0) as isize, rect));
+            }
         }
     }
-    (0, false)
+    let (hit_pid, hit_rect) = first_normal.unwrap_or((0, Rect::default()));
+    (hit_pid, false, hit_rect, fg_rect.unwrap_or_default())
+}
+
+/// Front-to-back window hit test in Quartz coordinates.
+/// Returns `(OVERLAY_WINDOW_TOKEN, true)` when hitting MioClip's own floating overlay.
+pub fn hit_test_window(point: Point) -> (isize, bool) {
+    let (hwnd, is_overlay, _, _) = hit_test_and_fg_rects(point, 0);
+    (hwnd, is_overlay)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identifies_macos_system_ui_bundles() {
+        assert!(is_system_ui_bundle("com.apple.dock"));
+        assert!(is_system_ui_bundle("COM.APPLE.FINDER"));
+        assert!(is_system_ui_bundle("com.apple.systempreferences"));
+        assert!(!is_system_ui_bundle("com.microsoft.edgemac"));
+        assert!(!is_system_ui_bundle("com.apple.Safari"));
+    }
+
+    #[test]
+    fn proactively_wakes_browser_and_electron_bundles_only() {
+        assert!(should_proactively_wake_bundle("com.microsoft.edgemac"));
+        assert!(should_proactively_wake_bundle("org.mozilla.firefox"));
+        assert!(should_proactively_wake_bundle("com.microsoft.VSCode"));
+        assert!(should_proactively_wake_bundle("com.todesktop.cursor"));
+        assert!(should_proactively_wake_bundle("app.zen-browser.zen"));
+        assert!(!should_proactively_wake_bundle("com.apple.finder"));
+        assert!(!should_proactively_wake_bundle("com.apple.Terminal"));
+        assert!(!should_proactively_wake_bundle("com.apple.Notes"));
+    }
 }

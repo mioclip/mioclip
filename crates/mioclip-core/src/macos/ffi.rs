@@ -42,6 +42,8 @@ pub type AXUIElementRef = *mut c_void;
 pub type AXValueRef = *const c_void;
 pub type AXValueType = u32;
 pub type AXError = i32;
+pub type AXTextMarkerRef = *const c_void;
+pub type AXTextMarkerRangeRef = *const c_void;
 
 pub type CGEventTapCallBack = Option<
     unsafe extern "C" fn(
@@ -270,6 +272,17 @@ unsafe extern "C" {
         the_type: AXValueType,
         value_ptr: *mut c_void,
     ) -> bool;
+    pub fn AXTextMarkerRangeCreate(
+        allocator: CFAllocatorRef,
+        start_marker: AXTextMarkerRef,
+        end_marker: AXTextMarkerRef,
+    ) -> AXTextMarkerRangeRef;
+    pub fn AXTextMarkerRangeCopyStartMarker(
+        text_marker_range: AXTextMarkerRangeRef,
+    ) -> AXTextMarkerRef;
+    pub fn AXTextMarkerRangeCopyEndMarker(
+        text_marker_range: AXTextMarkerRangeRef,
+    ) -> AXTextMarkerRef;
 }
 
 /// RAII wrapper for owned CoreFoundation references.

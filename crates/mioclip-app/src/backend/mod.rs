@@ -58,6 +58,9 @@ pub trait AppBackend: Send + Sync + 'static {
     }
     /// Position the native floating action bar window (used on Linux X11 where GTK 4 lacks window positioning).
     fn position_overlay(&self, _x: f32, _y: f32, _w: f32, _h: f32) {}
+    /// Publish the visible bounding box `[left, top, right, bottom]` (in DIP) of the floating
+    /// overlay window so clicks in transparent padding pass through and dismiss the bar.
+    fn set_overlay_visual_rect(&self, _rect: Option<[f32; 4]>) {}
     /// Read manifest and text script files for an extension bundle.
     fn extension_source(&self, _id: &str) -> Result<ExtensionSourceView, String> {
         Err("不支持查看源码".into())
@@ -578,6 +581,8 @@ impl Model {
         self.source = 0;
         clear_and_cancel(&mut self.active_cancel);
         self.shared.set_bar_hwnd(0);
+        #[cfg(target_os = "macos")]
+        win::set_overlay_visual_rect(None);
         mioclip_core::hook::MouseHook::set_bar_active(false);
         if was_active || had_running {
             self.event = "hide".into();
@@ -2233,7 +2238,11 @@ impl AppBackend for LiveBackend {
     fn poll(&self) -> String {
         let mut m = MODEL.lock().unwrap();
         if m.source != 0 {
-            if win::foreground_window() != Some(win::to_hwnd(m.source)) {
+            #[cfg(target_os = "macos")]
+            let fg = win::foreground_window_no_pump();
+            #[cfg(not(target_os = "macos"))]
+            let fg = win::foreground_window();
+            if fg != Some(win::to_hwnd(m.source)) {
                 m.dismiss();
             } else if m.shared.bar_hwnd.load(Ordering::Acquire) == 0 {
                 #[cfg(windows)]
@@ -2303,6 +2312,21 @@ impl AppBackend for LiveBackend {
         }
         #[cfg(not(target_os = "linux"))]
         let _ = (x, y, w, h);
+    }
+
+    fn set_overlay_visual_rect(&self, rect: Option<[f32; 4]>) {
+        #[cfg(target_os = "macos")]
+        {
+            let r = rect.map(|[l, t, r, b]| mioclip_core::Rect {
+                left: l.floor() as i32,
+                top: t.floor() as i32,
+                right: r.ceil() as i32,
+                bottom: b.ceil() as i32,
+            });
+            win::set_overlay_visual_rect(r);
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = rect;
     }
 
     fn copy_text(&self, text: &str) -> bool {

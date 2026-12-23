@@ -390,12 +390,31 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
         if !is_open || res.is_some() {
             return;
         }
-        let (win_x, win_y, win_w, win_h) = if is_loading_pill {
-            loading_pill_window_bounds(&st, cur_bar_size, cur_ui_scale)
+        let (win_x, win_y, win_w, win_h, visual_aabb) = if is_loading_pill {
+            let (wx, wy, ww, wh) = loading_pill_window_bounds(&st, cur_bar_size, cur_ui_scale);
+            (
+                wx,
+                wy,
+                ww,
+                wh,
+                [
+                    wx + BAR_PAD_X,
+                    wy + BAR_PAD_TOP,
+                    wx + ww - BAR_PAD_X,
+                    wy + wh - BAR_PAD_BOTTOM,
+                ],
+            )
         } else {
             let layout = compute_overlay_layout_scaled(&st, &path, cur_bar_size, cur_ui_scale);
-            (layout.win_x, layout.win_y, layout.win_w, layout.win_h)
+            (
+                layout.win_x,
+                layout.win_y,
+                layout.win_w,
+                layout.win_h,
+                overlay_visual_aabb(&layout),
+            )
         };
+        b_pos_overlay.set_overlay_visual_rect(Some(visual_aabb));
         let _ = bar_win.try_with(|slot| {
             if let Some(wr) = slot {
                 wr.set_bounds(WindowFrame {
@@ -488,6 +507,7 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
         let ctrl = bar_ctrl.clone();
         let stop = stop_active_bar_guard.clone();
         let trim_after_close = schedule_idle_trim.clone();
+        let b_clear = backend.clone();
         Rc::new(move || {
             stop();
             let _ = exiting_confirm_rev.try_with(|r| *r = None);
@@ -499,6 +519,7 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
             if let Some(wr) = existing {
                 wr.close();
             }
+            b_clear.set_overlay_visual_rect(None);
             let _ = result_state.try_set(None);
             let _ = bar_open.try_set(false);
             if had_open {
@@ -1233,7 +1254,16 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
             let detach_fn = Rc::clone(&open_detached_bubble);
 
             Rc::new(move |ev: ToolbarEvent| {
-                let (win_x, win_y, total_w, total_h, next_place, err_rev, replay_enter) = match ev {
+                let (
+                    win_x,
+                    win_y,
+                    total_w,
+                    total_h,
+                    next_place,
+                    err_rev,
+                    replay_enter,
+                    visual_aabb,
+                ) = match ev {
                     ToolbarEvent::Empty => return,
                     ToolbarEvent::InstallSnippet(snippet) => {
                         let _ = open_path.try_set(Vec::new());
@@ -1311,6 +1341,7 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
                             pl,
                             None,
                             true,
+                            overlay_visual_aabb(&layout),
                         )
                     }
                     ToolbarEvent::Result(res_box) => {
@@ -1364,10 +1395,17 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
                             pl,
                             is_err.then_some(res_rev),
                             !already_showing_result || is_err,
+                            [
+                                wx + BAR_PAD_X,
+                                wy + BAR_PAD_TOP,
+                                wx + tw - BAR_PAD_X,
+                                wy + th - BAR_PAD_BOTTOM,
+                            ],
                         )
                     }
                 };
 
+                b_show.set_overlay_visual_rect(Some(visual_aabb));
                 let existing = bar_win.try_with(|slot| slot.clone()).flatten();
                 if let Some(wr) = existing {
                     wr.set_bounds(WindowFrame {
@@ -1395,6 +1433,7 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
                     bar_attrs.pointer_events = Some(WindowPointerEvents::BoxNone);
 
                     let stop_oc = stop_guard.clone();
+                    let b_oc = b_show.clone();
                     let b_click = b_act.clone();
                     let ctrl_content = ctrl_bar.clone();
                     let ctrl_done = ctrl_bar.clone();
@@ -1416,6 +1455,7 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
                                 .on_open_change(move |ev| {
                                     if !ev.open {
                                         let _ = bar_win.try_with(|slot| *slot = None);
+                                        b_oc.set_overlay_visual_rect(None);
                                         let _ = bar_open.try_set(false);
                                         stop_oc();
                                     }
@@ -2462,7 +2502,7 @@ fn set_macos_dock_visible(visible: bool) -> bool {
                 let _ = apply(mtm, visible);
             }
         });
-        return true;
+        true
     }
     #[cfg(not(target_os = "macos"))]
     {

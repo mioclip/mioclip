@@ -10,7 +10,7 @@ use objc2::rc::autoreleasepool;
 use objc2::runtime::{AnyClass, AnyObject, Bool};
 
 use crate::macos::ffi::{
-    CGEventCreateKeyboardEvent, CGEventPost, CGEventPostToPid, CGEventSetFlags, CfGuard,
+    CGEventCreateKeyboardEvent, CGEventPost, CGEventSetFlags, CfGuard,
     K_CG_EVENT_FLAG_MASK_COMMAND, K_CG_EVENT_FLAG_MASK_CONTROL, K_CG_EVENT_FLAG_MASK_SHIFT,
     K_CG_HID_EVENT_TAP, ns_string, ns_to_string,
 };
@@ -172,6 +172,82 @@ struct SavedItem {
     entries: Vec<(String, Vec<u8>)>,
 }
 
+const MAX_BACKUP_ITEM_BYTES: usize = 8 * 1024 * 1024;
+
+fn ns_data_to_bytes(data: *mut AnyObject, max_bytes: usize) -> Option<Vec<u8>> {
+    if data.is_null() {
+        return None;
+    }
+    let len: usize = unsafe { msg_send![data, length] };
+    if len == 0 || len > max_bytes {
+        return None;
+    }
+    // `-[NSData bytes]` returns `const void *` (`^v`). Using `*const u8` (`*`) triggers
+    // objc2 debug message verification panics.
+    let ptr: *const std::ffi::c_void = unsafe { msg_send![data, bytes] };
+    if ptr.is_null() {
+        return None;
+    }
+    Some(unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len) }.to_vec())
+}
+
+fn build_pasteboard_items(items: &[SavedItem]) -> *mut AnyObject {
+    let Some(item_cls) = AnyClass::get(c"NSPasteboardItem") else {
+        return ptr::null_mut();
+    };
+    let Some(arr_cls) = AnyClass::get(c"NSMutableArray") else {
+        return ptr::null_mut();
+    };
+    let Some(data_cls) = AnyClass::get(c"NSData") else {
+        return ptr::null_mut();
+    };
+    let list: *mut AnyObject = unsafe { msg_send![arr_cls, array] };
+    if list.is_null() {
+        return ptr::null_mut();
+    }
+    for saved in items {
+        let raw_item: *mut AnyObject = unsafe { msg_send![item_cls, alloc] };
+        if raw_item.is_null() {
+            continue;
+        }
+        let item: *mut AnyObject = unsafe { msg_send![raw_item, init] };
+        if item.is_null() {
+            continue;
+        }
+        for (ty, bytes) in &saved.entries {
+            let uti = ns_string(ty);
+            if uti.is_null() {
+                continue;
+            }
+            let data: *mut AnyObject = unsafe {
+                msg_send![
+                    data_cls,
+                    dataWithBytes: bytes.as_ptr().cast::<std::ffi::c_void>(),
+                    length: bytes.len()
+                ]
+            };
+            if !data.is_null() {
+                unsafe {
+                    let _: Bool = msg_send![item, setData: data, forType: uti];
+                }
+            }
+        }
+        // Tag as transient so clipboard managers ignore MioClip's own restore write.
+        let transient_uti = ns_string(UTI_TRANSIENT);
+        let empty_data: *mut AnyObject = unsafe { msg_send![data_cls, data] };
+        if !transient_uti.is_null() && !empty_data.is_null() {
+            unsafe {
+                let _: Bool = msg_send![item, setData: empty_data, forType: transient_uti];
+            }
+        }
+        unsafe {
+            let _: () = msg_send![list, addObject: item];
+            let _: () = msg_send![item, release];
+        }
+    }
+    list
+}
+
 /// Snapshot of every item and UTI representation on `NSPasteboard.generalPasteboard`.
 pub struct ClipboardBackup {
     items: Vec<SavedItem>,
@@ -217,17 +293,7 @@ impl ClipboardBackup {
                         continue;
                     }
                     let data: *mut AnyObject = unsafe { msg_send![item, dataForType: ty_obj] };
-                    if data.is_null() {
-                        continue;
-                    }
-                    let len: usize = unsafe { msg_send![data, length] };
-                    const MAX_BACKUP_ITEM_BYTES: usize = 8 * 1024 * 1024;
-                    if len == 0 || len > MAX_BACKUP_ITEM_BYTES {
-                        continue;
-                    }
-                    let ptr: *const u8 = unsafe { msg_send![data, bytes] };
-                    if !ptr.is_null() {
-                        let bytes = unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec();
+                    if let Some(bytes) = ns_data_to_bytes(data, MAX_BACKUP_ITEM_BYTES) {
                         entries.push((ty, bytes));
                     }
                 }
@@ -247,61 +313,12 @@ impl ClipboardBackup {
         }
         autoreleasepool(|_| {
             let pb = general_pasteboard();
-            let Some(item_cls) = AnyClass::get(c"NSPasteboardItem") else {
-                return;
-            };
-            let Some(arr_cls) = AnyClass::get(c"NSMutableArray") else {
-                return;
-            };
-            let Some(data_cls) = AnyClass::get(c"NSData") else {
-                return;
-            };
             if pb.is_null() {
                 return;
             }
-            let list: *mut AnyObject = unsafe { msg_send![arr_cls, array] };
+            let list = build_pasteboard_items(&self.items);
             if list.is_null() {
                 return;
-            }
-            for saved in &self.items {
-                let raw_item: *mut AnyObject = unsafe { msg_send![item_cls, alloc] };
-                if raw_item.is_null() {
-                    continue;
-                }
-                let item: *mut AnyObject = unsafe { msg_send![raw_item, init] };
-                if item.is_null() {
-                    continue;
-                }
-                for (ty, bytes) in &saved.entries {
-                    let uti = ns_string(ty);
-                    if uti.is_null() {
-                        continue;
-                    }
-                    let data: *mut AnyObject = unsafe {
-                        msg_send![
-                            data_cls,
-                            dataWithBytes: bytes.as_ptr().cast::<std::ffi::c_void>(),
-                            length: bytes.len()
-                        ]
-                    };
-                    if !data.is_null() {
-                        unsafe {
-                            let _: Bool = msg_send![item, setData: data, forType: uti];
-                        }
-                    }
-                }
-                // Tag as transient so clipboard managers ignore MioClip's own restore write.
-                let transient_uti = ns_string(UTI_TRANSIENT);
-                let empty_data: *mut AnyObject = unsafe { msg_send![data_cls, data] };
-                if !transient_uti.is_null() && !empty_data.is_null() {
-                    unsafe {
-                        let _: Bool = msg_send![item, setData: empty_data, forType: transient_uti];
-                    }
-                }
-                unsafe {
-                    let _: () = msg_send![list, addObject: item];
-                    let _: () = msg_send![item, release];
-                }
             }
             unsafe {
                 // Keep restore local to this Mac so it does not trigger Universal Clipboard / Handoff.
@@ -319,7 +336,7 @@ impl ClipboardBackup {
     }
 }
 
-pub(crate) fn synthesize_copy(pid: i32, shortcut: CopyShortcut) {
+pub(crate) fn synthesize_copy(_pid: i32, shortcut: CopyShortcut) {
     let flags = match shortcut {
         CopyShortcut::None | CopyShortcut::Unknown => return,
         CopyShortcut::CtrlShiftC => K_CG_EVENT_FLAG_MASK_CONTROL | K_CG_EVENT_FLAG_MASK_SHIFT,
@@ -331,15 +348,11 @@ pub(crate) fn synthesize_copy(pid: i32, shortcut: CopyShortcut) {
         unsafe {
             CGEventSetFlags(d.as_ptr().cast_mut(), flags);
             CGEventSetFlags(u.as_ptr().cast_mut(), flags);
-            if pid > 0 {
-                CGEventPostToPid(pid, d.as_ptr().cast_mut());
-                sleep(Duration::from_millis(5));
-                CGEventPostToPid(pid, u.as_ptr().cast_mut());
-            } else {
-                CGEventPost(K_CG_HID_EVENT_TAP, d.as_ptr().cast_mut());
-                sleep(Duration::from_millis(5));
-                CGEventPost(K_CG_HID_EVENT_TAP, u.as_ptr().cast_mut());
-            }
+            // Post via HID event tap so AppKit/Chromium/Electron process menu key equivalents
+            // (direct CGEventPostToPid events are frequently ignored for Cmd+C).
+            CGEventPost(K_CG_HID_EVENT_TAP, d.as_ptr().cast_mut());
+            sleep(Duration::from_millis(5));
+            CGEventPost(K_CG_HID_EVENT_TAP, u.as_ptr().cast_mut());
         }
     }
 }
@@ -436,4 +449,59 @@ pub(crate) fn capture_via_clipboard(
     }
 
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ns_data_and_pasteboard_item_roundtrip() {
+        autoreleasepool(|_| {
+            let payload: Vec<u8> = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0xFF];
+            let saved = vec![SavedItem {
+                entries: vec![(UTI_PNG.to_string(), payload.clone())],
+            }];
+
+            let list = build_pasteboard_items(&saved);
+            assert!(!list.is_null());
+
+            let count: usize = unsafe { msg_send![list, count] };
+            assert_eq!(count, 1);
+
+            let item: *mut AnyObject = unsafe { msg_send![list, objectAtIndex: 0usize] };
+            assert!(!item.is_null());
+
+            let png_uti = ns_string(UTI_PNG);
+            assert!(!png_uti.is_null());
+            let png_data: *mut AnyObject = unsafe { msg_send![item, dataForType: png_uti] };
+            assert!(!png_data.is_null());
+            assert_eq!(
+                ns_data_to_bytes(png_data, MAX_BACKUP_ITEM_BYTES).as_deref(),
+                Some(payload.as_slice())
+            );
+
+            // Size limit rejects payloads larger than `max_bytes`.
+            assert_eq!(ns_data_to_bytes(png_data, payload.len() - 1), None);
+
+            // Transient marker is attached with empty data.
+            let transient_uti = ns_string(UTI_TRANSIENT);
+            assert!(!transient_uti.is_null());
+            let transient_data: *mut AnyObject =
+                unsafe { msg_send![item, dataForType: transient_uti] };
+            assert!(!transient_data.is_null());
+            let transient_len: usize = unsafe { msg_send![transient_data, length] };
+            assert_eq!(transient_len, 0);
+            assert_eq!(
+                ns_data_to_bytes(transient_data, MAX_BACKUP_ITEM_BYTES),
+                None
+            );
+
+            // Null NSData returns None cleanly.
+            assert_eq!(
+                ns_data_to_bytes(ptr::null_mut(), MAX_BACKUP_ITEM_BYTES),
+                None
+            );
+        });
+    }
 }

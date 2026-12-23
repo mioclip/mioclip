@@ -152,6 +152,7 @@ fn run(shared: &Shared, sink: fn(Message)) {
                                 "macOS Accessibility permission granted; mouse hook started automatically"
                             );
                         }
+                        win::warm_up_running_apps();
                         break pair;
                     }
                     Err(e) => {
