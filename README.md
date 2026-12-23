@@ -13,6 +13,7 @@ https://github.com/user-attachments/assets/e6093967-b928-4fc1-a837-b2071c18d9e9
     <a href="https://github.com/longbridge/nsh"><img src="https://img.shields.io/badge/UI-NSH%20Native-6366f1?style=flat-square&labelColor=18181b" alt="UI: NSH Native" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-0ea5e9?style=flat-square&labelColor=18181b" alt="License: GPL-3.0" /></a>
     <a href="https://linux.do"><img src="https://img.shields.io/badge/Community-LINUX%20DO-0066FF?style=flat-square&labelColor=18181b" alt="LINUX DO Community" /></a>
+    <a href="https://rustyard.store/apps/mioclip/"><img src="https://rustyard.store/badge.svg" height="20" alt="Listed on Rustyard" /></a>
   </p>
 
   <p>
