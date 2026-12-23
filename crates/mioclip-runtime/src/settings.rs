@@ -16,6 +16,21 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+fn default_store_source_enabled() -> bool {
+    true
+}
+
+/// User-configured third-party extension store index source.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoreSourceConfig {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    #[serde(default = "default_store_source_enabled")]
+    pub enabled: bool,
+}
+
 /// A user-created toolbar folder grouping multiple extensions into a hover submenu.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -340,6 +355,8 @@ pub struct Settings {
     pub verbose_diagnostic_log: bool,
     /// Machine-local/per-OS extension app filters (empty when unused; pruned from `settings.json`).
     pub extension_app_filters: std::collections::HashMap<String, ExtensionAppFilter>,
+    /// User-configured third-party extension store sources (synced in `settings.json`).
+    pub store_sources: Vec<StoreSourceConfig>,
     /// Preserved extension app filters belonging to other operating systems.
     pub other_platform_extension_app_filters:
         std::collections::HashMap<String, std::collections::HashMap<String, ExtensionAppFilter>>,
@@ -392,6 +409,7 @@ impl Default for Settings {
             cloud_provider: CloudProvider::default(),
             verbose_diagnostic_log: false,
             extension_app_filters: std::collections::HashMap::new(),
+            store_sources: Vec::new(),
             other_platform_extension_app_filters: std::collections::HashMap::new(),
             extra: Map::new(),
         }
@@ -429,6 +447,7 @@ const KNOWN: &[&str] = &[
     "cloud provider",
     "verbose diagnostic log",
     "extension app filters",
+    "store sources",
 ];
 
 /// How far the bar may be pushed from the selection, either way.
@@ -747,6 +766,41 @@ impl Settings {
             }
             Some(other) => warnings.push(format!(
                 "\"extension folders\" should be an array of objects, found {other}"
+            )),
+        }
+
+        match map.get("store sources") {
+            None => {}
+            Some(Value::Array(items)) => {
+                let mut seen_ids = std::collections::HashSet::new();
+                for item in items {
+                    match serde_json::from_value::<StoreSourceConfig>(item.clone()) {
+                        Ok(mut src) => {
+                            src.id = src.id.trim().to_owned();
+                            src.name = src.name.trim().to_owned();
+                            src.url = src.url.trim().to_owned();
+                            if src.id.is_empty()
+                                || src.id.eq_ignore_ascii_case("official")
+                                || src.name.is_empty()
+                                || src.url.is_empty()
+                            {
+                                warnings.push(format!(
+                                    "\"store sources\" contains invalid or reserved entry {item}; skipping it"
+                                ));
+                                continue;
+                            }
+                            if seen_ids.insert(src.id.clone()) {
+                                settings.store_sources.push(src);
+                            }
+                        }
+                        Err(_) => warnings.push(format!(
+                            "\"store sources\" contains invalid entry {item}; skipping it"
+                        )),
+                    }
+                }
+            }
+            Some(other) => warnings.push(format!(
+                "\"store sources\" should be an array of objects, found {other}"
             )),
         }
 
@@ -1085,6 +1139,13 @@ impl Settings {
             map.insert("extension app filters".into(), Value::Object(filters_by_os));
         }
 
+        if !self.store_sources.is_empty() {
+            map.insert(
+                "store sources".into(),
+                serde_json::to_value(&self.store_sources).unwrap_or_else(|_| json!([])),
+            );
+        }
+
         for (key, value) in &self.extra {
             map.entry(key.clone()).or_insert_with(|| value.clone());
         }
@@ -1110,6 +1171,7 @@ impl Settings {
                 | "extension sources"
                 | "extension icons"
                 | "extension folders"
+                | "store sources"
                 | "app rules"
                 | "extension app filters"
                 | "excluded urls"
@@ -1815,6 +1877,7 @@ mod tests {
             )]
             .into(),
             extension_app_filters: std::collections::HashMap::new(),
+            store_sources: Vec::new(),
             other_platform_extension_app_filters: std::collections::HashMap::new(),
             excluded_urls: vec!["figma.com".into(), "*.notion.site".into()],
             theme: 1,
@@ -2522,5 +2585,40 @@ mod legacy_migration_tests {
         assert!(parsed.verbose_diagnostic_log);
         assert_eq!(parsed.local_value()["verbose diagnostic log"], json!(true));
         assert!(parsed.sync_value().get("verbose diagnostic log").is_none());
+    }
+
+    #[test]
+    fn store_sources_round_trip_in_shared_settings_and_omit_when_empty() {
+        let def = Settings::default();
+        assert!(def.to_value().get("store sources").is_none());
+        assert!(def.sync_value().get("store sources").is_none());
+        assert!(def.local_value().get("store sources").is_none());
+
+        let raw = json!({
+            "store sources": [
+                { "id": "official", "name": "Fake Official", "url": "https://evil.example/index.json" },
+                { "id": "team-1", "name": "Team Source", "url": "https://team.example/index.json", "enabled": true },
+                { "id": "team-1", "name": "Dup ID", "url": "https://dup.example/index.json" },
+                { "id": "local-v4", "name": "Loopback v4", "url": "http://127.0.0.1:8080/index.json", "enabled": false }
+            ]
+        });
+        let (parsed, warnings) = Settings::from_value(&raw);
+        assert_eq!(warnings.len(), 1, "reserved official id should warn");
+        assert_eq!(parsed.store_sources.len(), 2);
+        assert_eq!(parsed.store_sources[0].id, "team-1");
+        assert!(parsed.store_sources[0].enabled);
+        assert_eq!(parsed.store_sources[1].id, "local-v4");
+        assert!(!parsed.store_sources[1].enabled);
+
+        let synced = parsed.sync_value();
+        let local = parsed.local_value();
+        assert_eq!(synced["store sources"].as_array().unwrap().len(), 2);
+        assert!(local.get("store sources").is_none());
+        assert!(local.get("local store sources").is_none());
+
+        let combined = Settings::combine(synced, local);
+        let (roundtrip, rt_warnings) = Settings::from_value(&combined);
+        assert!(rt_warnings.is_empty(), "warnings: {rt_warnings:?}");
+        assert_eq!(roundtrip.store_sources, parsed.store_sources);
     }
 }

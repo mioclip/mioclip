@@ -406,6 +406,28 @@ fn translate_en(key: &str) -> Option<&'static str> {
         "开启后记录 Info/Debug、console.log、脚本 stderr 与耗时；关闭时仅记录警告与错误" => {
             "Record Info/Debug, console.log, script stderr, and timings; otherwise warnings and errors only"
         }
+        "商店源" => "Sources",
+        "全部源" => "All sources",
+        "官方源" => "Official",
+        "管理扩展商店源" => "Manage Store Sources",
+        "官方源始终启用；自定义源支持 HTTPS 或本地 127.0.0.1 / localhost 调试地址。" => {
+            "Official source stays enabled. Custom sources allow HTTPS or local 127.0.0.1 / localhost."
+        }
+        "MioClip 官方源" => "MioClip Official",
+        "官方" => "Official",
+        "第三方" => "3rd party",
+        "个扩展" => "extensions",
+        "已停用" => "Disabled",
+        "加载失败" => "Failed",
+        "编辑" => "Edit",
+        "编辑自定义源" => "Edit custom source",
+        "添加自定义源" => "Add custom source",
+        "源名称，例如：团队扩展源" => "Source name, e.g. Team Store",
+        "https://example.com/index.json 或 http://127.0.0.1:8080/index.json" => {
+            "https://example.com/index.json or http://127.0.0.1:8080/index.json"
+        }
+        "测试中…" => "Testing…",
+        "取消编辑" => "Cancel",
         "查看日志" => "View log",
         "打开文件" => "Open file",
         "运行日志" => "Run logs",

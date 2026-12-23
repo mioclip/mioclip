@@ -349,6 +349,8 @@ pub struct AppSnapshot {
     pub can_undo_layout: bool,
     #[serde(default)]
     pub can_redo_layout: bool,
+    #[serde(default)]
+    pub store_sources: Vec<mioclip_runtime::settings::StoreSourceConfig>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -427,6 +429,7 @@ impl Default for AppSnapshot {
             today_stats: Some(TodayStats::default()),
             can_undo_layout: false,
             can_redo_layout: false,
+            store_sources: Vec::new(),
         }
     }
 }
@@ -682,7 +685,9 @@ pub struct CloudUploadReport {
 #[serde(rename_all = "camelCase")]
 pub struct StoreExtensionItem {
     pub id: String,
+    #[serde(default)]
     pub folder_name: String,
+    #[serde(default)]
     pub name: String,
     #[serde(default)]
     pub name_zh: String,
@@ -713,16 +718,46 @@ pub struct StoreExtensionItem {
     #[serde(default)]
     pub has_options: bool,
     pub download_url: String,
+    #[serde(default)]
+    pub source_id: String,
+    #[serde(default)]
+    pub source_name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoreSourceStatus {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    pub enabled: bool,
+    pub builtin: bool,
+    pub item_count: usize,
+    pub from_cache: bool,
+    pub stale: bool,
+    pub fetched_at_unix: u64,
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StoreCatalog {
     pub extensions: Vec<StoreExtensionItem>,
+    #[serde(default)]
+    pub sources: Vec<StoreSourceStatus>,
     pub from_cache: bool,
     #[serde(default)]
     pub stale: bool,
     pub fetched_at_unix: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoreSourceProbeResult {
+    pub item_count: usize,
+    #[serde(default)]
+    pub suggested_name: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -30,6 +30,7 @@ mod options;
 mod row;
 mod settings_modal;
 mod store;
+mod store_sources_modal;
 
 use row::{RowCtx, render_extension_row};
 use settings_modal::extension_settings_modal;
@@ -292,6 +293,7 @@ pub struct ExtensionListParams<F> {
     pub on_change: crate::ui::ChangeCallback,
     pub on_refresh_snapshot: Rc<dyn Fn()>,
     pub get_extensions: F,
+    pub get_store_sources: Rc<dyn Fn() -> Vec<mioclip_runtime::settings::StoreSourceConfig>>,
     pub open_settings_id: Signal<Option<String>>,
 }
 
@@ -306,6 +308,7 @@ where
     let backend_store_view = params.backend.clone();
     let inst_store_view = params.installer.clone();
     let refresh_store_view = params.on_refresh_snapshot.clone();
+    let store_sources_view = params.get_store_sources.clone();
 
     let search = signal(String::new());
     let debounced_search = signal(String::new());
@@ -947,12 +950,14 @@ where
                 let backend_store_view = backend_store_view.clone();
                 let inst_store_view = inst_store_view.clone();
                 let refresh_store_view = refresh_store_view.clone();
+                let store_sources_view = store_sources_view.clone();
                 move || {
                     store_view(StoreViewParams {
                         state: store_state,
                         backend: backend_store_view.clone(),
                         installer: inst_store_view.clone(),
                         on_refresh_snapshot: refresh_store_view.clone(),
+                        get_store_sources: store_sources_view.clone(),
                         ext_by_id,
                         settings_modal_id,
                     })

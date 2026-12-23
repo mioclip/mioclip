@@ -76,10 +76,7 @@ fn current_update_priority() -> String {
 fn download_with_mirrors(canonical_url: &str, update_priority: &str) -> Result<Vec<u8>> {
     let u = Url::parse(canonical_url)?;
     ensure!(
-        u.scheme() == "https"
-            && u.username().is_empty()
-            && u.password().is_none()
-            && u.fragment().is_none(),
+        crate::backend::store::is_allowed_store_url(&u),
         "请使用 HTTPS 扩展包直链 / HTTPS package URL required"
     );
     let agent = mioclip_exec::http::agent(Duration::from_secs(30), true);

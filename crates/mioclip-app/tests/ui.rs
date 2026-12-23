@@ -19,8 +19,9 @@ use mioclip_app::{
         CloudSyncPublicConfig, CloudTestReport, CloudUploadReport, ExtensionAppFilterView,
         ExtensionField, ExtensionItem, ExtensionSourceFile, ExtensionSourceView, InstallPreview,
         ListSubField, LocalBoxFuture, RuleItemView, RuleSubscriptionView, S3PublicConfig,
-        SaveCloudSyncInput, StoreCatalog, StoreExtensionItem, StoreInstallResult, SubProbePreview,
-        SyncResult, TodayStats, UsageBucket, UsageReport, UsageTriggers, WebDavPublicConfig,
+        SaveCloudSyncInput, StoreCatalog, StoreExtensionItem, StoreInstallResult,
+        StoreSourceProbeResult, SubProbePreview, SyncResult, TodayStats, UsageBucket, UsageReport,
+        UsageTriggers, WebDavPublicConfig,
     },
     build_app_with_backend, register_test_fixture,
     updater::{AppUpdateInfo, ShellInfo, UpdateDriver, UpdateFuture, UpdateProgress},
@@ -387,6 +388,7 @@ fn sample_snapshot() -> AppSnapshot {
         }),
         can_undo_layout: false,
         can_redo_layout: false,
+        store_sources: Vec::new(),
     }
 }
 
@@ -871,7 +873,6 @@ impl AppBackend for MockBackend {
     ) -> LocalBoxFuture<'static, Result<StoreCatalog, String>> {
         let mut st = self.state.lock().unwrap();
         st.store_fetch_calls.push(force);
-        let items = st.store_catalog.clone();
         let return_stale = !force && st.store_return_stale_once;
         if return_stale {
             st.store_return_stale_once = false;
@@ -880,14 +881,141 @@ impl AppBackend for MockBackend {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(1_700_000_000);
+        let mut items = st.store_catalog.clone();
+        let mut sources = vec![mioclip_app::backend::StoreSourceStatus {
+            id: mioclip_app::backend::store::OFFICIAL_SOURCE_ID.into(),
+            name: mioclip_app::backend::store::OFFICIAL_SOURCE_NAME.into(),
+            url: mioclip_app::backend::store::OFFICIAL_STORE_INDEX_URL.into(),
+            enabled: true,
+            builtin: true,
+            item_count: items.len(),
+            from_cache: return_stale,
+            stale: return_stale,
+            fetched_at_unix: if return_stale { 1 } else { now_unix },
+            error: None,
+        }];
+        for src in &st.snapshot.store_sources {
+            let count = items.iter().filter(|i| i.source_id == src.id).count();
+            sources.push(mioclip_app::backend::StoreSourceStatus {
+                id: src.id.clone(),
+                name: src.name.clone(),
+                url: src.url.clone(),
+                enabled: src.enabled,
+                builtin: false,
+                item_count: if src.enabled { count } else { 0 },
+                from_cache: false,
+                stale: false,
+                fetched_at_unix: now_unix,
+                error: None,
+            });
+            if !src.enabled {
+                items.retain(|i| i.source_id != src.id);
+            }
+        }
         Box::pin(async move {
             Ok(StoreCatalog {
                 extensions: items,
+                sources,
                 from_cache: return_stale,
                 stale: return_stale,
                 fetched_at_unix: if return_stale { 1 } else { now_unix },
             })
         })
+    }
+
+    fn save_store_source(
+        &self,
+        id: Option<String>,
+        name: String,
+        url: String,
+        enabled: Option<bool>,
+    ) -> Result<String, String> {
+        let norm_url = mioclip_app::backend::store::validate_store_url(&url)?;
+        let mut st = self.state.lock().unwrap();
+        let saved_id = if let Some(eid) = id.filter(|s| !s.is_empty()) {
+            let target = st
+                .snapshot
+                .store_sources
+                .iter_mut()
+                .find(|s| s.id == eid)
+                .ok_or_else(|| "not found".to_owned())?;
+            target.name = name.clone();
+            target.url = norm_url;
+            if let Some(en) = enabled {
+                target.enabled = en;
+            }
+            for item in &mut st.store_catalog {
+                if item.source_id == eid {
+                    item.source_name = name.clone();
+                }
+            }
+            eid
+        } else {
+            let new_id = format!("custom-{}", st.snapshot.store_sources.len() + 1);
+            st.snapshot
+                .store_sources
+                .push(mioclip_runtime::settings::StoreSourceConfig {
+                    id: new_id.clone(),
+                    name: name.clone(),
+                    url: norm_url,
+                    enabled: enabled.unwrap_or(true),
+                });
+            st.store_catalog.push(StoreExtensionItem {
+                id: format!("com.team.{new_id}"),
+                folder_name: "TeamHelper".into(),
+                name: "Team Helper".into(),
+                name_zh: "团队助手".into(),
+                name_en: "Team Helper".into(),
+                description: "Custom third-party extension".into(),
+                description_zh: "自定义第三方扩展".into(),
+                category: "developer".into(),
+                icon: "sparkles".into(),
+                version: Some("1.0.0".into()),
+                min_app_version: None,
+                author: None,
+                author_url: None,
+                featured: false,
+                featured_order: None,
+                r#type: "js".into(),
+                has_options: false,
+                download_url: "https://team.example.com/TeamHelper.mioclipextz".into(),
+                source_id: new_id.clone(),
+                source_name: name,
+            });
+            new_id
+        };
+        Ok(saved_id)
+    }
+
+    fn toggle_store_source(&self, id: String, enabled: bool) -> Result<(), String> {
+        let mut st = self.state.lock().unwrap();
+        let target = st
+            .snapshot
+            .store_sources
+            .iter_mut()
+            .find(|s| s.id == id)
+            .ok_or_else(|| "not found".to_owned())?;
+        target.enabled = enabled;
+        Ok(())
+    }
+
+    fn delete_store_source(&self, id: String) -> Result<(), String> {
+        let mut st = self.state.lock().unwrap();
+        st.snapshot.store_sources.retain(|s| s.id != id);
+        st.store_catalog.retain(|i| i.source_id != id);
+        Ok(())
+    }
+
+    fn probe_store_source(
+        &self,
+        url: String,
+    ) -> LocalBoxFuture<'static, Result<StoreSourceProbeResult, String>> {
+        let res =
+            mioclip_app::backend::store::validate_store_url(&url).map(|_| StoreSourceProbeResult {
+                item_count: 3,
+                suggested_name: Some("自动识别源".into()),
+            });
+        Box::pin(async move { res })
     }
 
     fn install_store_extension(
@@ -3394,6 +3522,8 @@ fn sample_store_catalog() -> Vec<StoreExtensionItem> {
             has_options: false,
             download_url: "https://mioclip.github.io/downloads/extensions/NewTool.mioclipextz"
                 .into(),
+            source_id: "official".into(),
+            source_name: "MioClip 官方源".into(),
         },
         StoreExtensionItem {
             id: "com.mioclip.extension.already".into(),
@@ -3415,6 +3545,8 @@ fn sample_store_catalog() -> Vec<StoreExtensionItem> {
             has_options: false,
             download_url: "https://mioclip.github.io/downloads/extensions/Already.mioclipextz"
                 .into(),
+            source_id: "official".into(),
+            source_name: "MioClip 官方源".into(),
         },
         StoreExtensionItem {
             id: "com.mioclip.extension.upgradable".into(),
@@ -3436,6 +3568,8 @@ fn sample_store_catalog() -> Vec<StoreExtensionItem> {
             has_options: false,
             download_url: "https://mioclip.github.io/downloads/extensions/Upgradable.mioclipextz"
                 .into(),
+            source_id: "official".into(),
+            source_name: "MioClip 官方源".into(),
         },
         StoreExtensionItem {
             id: "com.mioclip.extension.future".into(),
@@ -3457,6 +3591,8 @@ fn sample_store_catalog() -> Vec<StoreExtensionItem> {
             has_options: false,
             download_url: "https://mioclip.github.io/downloads/extensions/Future.mioclipextz"
                 .into(),
+            source_id: "official".into(),
+            source_name: "MioClip 官方源".into(),
         },
     ]
 }
@@ -3668,6 +3804,8 @@ fn load_real_or_synthetic_153_items() -> Vec<StoreExtensionItem> {
             download_url: format!(
                 "https://mioclip.github.io/downloads/extensions/Item{i}.mioclipextz"
             ),
+            source_id: "official".into(),
+            source_name: "MioClip 官方源".into(),
         })
         .collect()
 }
@@ -4754,5 +4892,73 @@ fn diagnostic_log_modal_filters_copies_clears_and_scopes_to_extension() -> Resul
     app.press("id:diag-log-close-btn")?;
 
     let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn extension_store_custom_sources_add_edit_filter_and_delete() -> Result<(), String> {
+    let state = MockBackend::with_sample_data();
+    state.lock().unwrap().store_catalog = sample_store_catalog();
+    let driver = Arc::new(MockUpdateDriver {
+        available: Mutex::new(None),
+        installed: AtomicBool::new(false),
+    });
+
+    let mut app = start_app_with(state.clone(), driver, 1);
+    app.wait_for("text:发现扩展")?;
+    app.press("text:发现扩展")?;
+    app.wait_for("id:store-manage-sources")?;
+    app.press("id:store-manage-sources")?;
+    app.wait_for("id:store-sources-modal")?;
+
+    // Test with empty name auto-fills suggested name, then save a custom HTTPS source
+    app.type_text(
+        "id:store-source-url-input",
+        "https://team.example.com/index.json",
+    )?;
+    app.press("id:store-source-test-btn")?;
+    app.wait_for("text:/连接成功，共 3 个扩展/")?;
+    app.wait_for("text:自动识别源")?;
+    app.press("id:store-source-save-btn")?;
+    app.wait_for("id:store-source-row-custom-1")?;
+
+    // Add a local loopback source and verify it appears and deletes cleanly
+    app.type_text("id:store-source-name-input", "本地调试")?;
+    app.type_text(
+        "id:store-source-url-input",
+        "http://127.0.0.1:18765/index.json",
+    )?;
+    app.press("id:store-source-save-btn")?;
+    app.wait_for("id:store-source-row-custom-2")?;
+    app.press("id:store-source-delete-custom-2")?;
+    app.settle();
+    app.press("id:store-sources-close")?;
+
+    // Third-party badge renders and source filter narrows catalog to custom source
+    app.wait_for("text:团队助手")?;
+    app.wait_for("id:store-item-source-badge")?;
+    app.press("label:商店源")?;
+    app.wait_for("text:自动识别源")?;
+    app.press("text:自动识别源")?;
+    app.wait_for("text:团队助手")?;
+
+    // Edit a disabled source preserves disabled state, then delete
+    state.lock().unwrap().snapshot.store_sources[0].enabled = false;
+    app.press("id:store-manage-sources")?;
+    app.wait_for("id:store-source-edit-custom-1")?;
+    app.press("id:store-source-edit-custom-1")?;
+    app.type_text("id:store-source-name-input", " v2")?;
+    app.press("id:store-source-save-btn")?;
+    app.wait_for("text:自动识别源 v2")?;
+    assert!(
+        !state.lock().unwrap().snapshot.store_sources[0].enabled,
+        "editing a disabled source must preserve disabled state"
+    );
+    app.press("id:store-source-delete-custom-1")?;
+    app.settle();
+    assert!(
+        state.lock().unwrap().snapshot.store_sources.is_empty(),
+        "expected custom source to be deleted"
+    );
     Ok(())
 }

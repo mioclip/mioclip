@@ -2,18 +2,20 @@
 
 use std::{collections::HashMap, rc::Rc, time::Duration};
 
-use nsh_base::{button, theme};
+use nsh_base::{SelectItem, button, theme};
 use nsh_core::{element::input, prelude::*};
+
+use mioclip_runtime::settings::StoreSourceConfig;
 
 use crate::{
     backend::{
-        AppBackend, ExtensionItem, StoreExtensionItem,
-        store::{StoreItemStatus, classify_store_item, is_catalog_expired},
+        AppBackend, ExtensionItem, StoreExtensionItem, StoreSourceStatus,
+        store::{OFFICIAL_SOURCE_ID, StoreItemStatus, classify_store_item, is_catalog_expired},
     },
     i18n::{english, t_owned, tr},
     ui::{
-        controls::{choice, style_toolbar_button, toolbar_icon_button},
-        extensions::render_icon_glyph,
+        controls::{apple_select, choice, style_toolbar_button, toolbar_icon_button},
+        extensions::{render_icon_glyph, store_sources_modal::store_sources_modal},
         icons::{IconName, icon},
         installer::{InstallerController, extract_required_app_version, format_bilingual_error},
         surface::{style_card_surface, text_muted, text_primary},
@@ -87,6 +89,9 @@ pub struct StoreViewState {
     refreshing: Signal<bool>,
     error: Signal<Option<String>>,
     items: Signal<Rc<Vec<IndexedStoreItem>>>,
+    pub(super) sources_status: Signal<Rc<Vec<StoreSourceStatus>>>,
+    pub(super) source_filter: Signal<SharedString>,
+    pub(super) sources_modal_open: Signal<bool>,
     from_cache: Signal<bool>,
     fetched_at_unix: Signal<u64>,
     category: Signal<String>,
@@ -105,6 +110,9 @@ impl StoreViewState {
             refreshing: signal(false),
             error: signal(None),
             items: signal(Rc::new(Vec::new())),
+            sources_status: signal(Rc::new(Vec::new())),
+            source_filter: signal(SharedString::from("all")),
+            sources_modal_open: signal(false),
             from_cache: signal(false),
             fetched_at_unix: signal(0),
             category: signal("all".to_owned()),
@@ -138,6 +146,7 @@ impl StoreViewState {
                 let _ = self.refreshing.try_set(false);
                 if let Ok(catalog) = res {
                     let _ = self.items.try_set(index_catalog(catalog.extensions));
+                    let _ = self.sources_status.try_set(Rc::new(catalog.sources));
                     let _ = self.from_cache.try_set(catalog.from_cache);
                     let _ = self.fetched_at_unix.try_set(catalog.fetched_at_unix);
                     let _ = self.loaded.try_set(true);
@@ -162,6 +171,7 @@ impl StoreViewState {
                     Ok(catalog) => {
                         let should_revalidate = !force && catalog.stale;
                         let _ = self.items.try_set(index_catalog(catalog.extensions));
+                        let _ = self.sources_status.try_set(Rc::new(catalog.sources));
                         let _ = self.from_cache.try_set(catalog.from_cache);
                         let _ = self.fetched_at_unix.try_set(catalog.fetched_at_unix);
                         let _ = self.loaded.try_set(true);
@@ -270,6 +280,7 @@ pub struct StoreViewParams {
     pub backend: Rc<dyn AppBackend>,
     pub installer: InstallerController,
     pub on_refresh_snapshot: Rc<dyn Fn()>,
+    pub get_store_sources: Rc<dyn Fn() -> Vec<StoreSourceConfig>>,
     pub ext_by_id: Memo<Rc<HashMap<String, Rc<ExtensionItem>>>>,
     pub settings_modal_id: Signal<Option<String>>,
 }
@@ -278,14 +289,19 @@ pub fn store_view(params: StoreViewParams) -> impl IntoElement {
     let state = params.state;
     let backend_refresh = params.backend.clone();
     let backend_retry = params.backend.clone();
+    let backend_modal = params.backend.clone();
     let backend_cards = params.backend;
     let inst_cards = params.installer;
+    let refresh_modal = params.on_refresh_snapshot.clone();
     let refresh_cards = params.on_refresh_snapshot;
+    let get_sources_filter = params.get_store_sources.clone();
+    let get_sources_modal = params.get_store_sources;
     let ext_by_id = params.ext_by_id;
     let settings_modal_id = params.settings_modal_id;
 
     let filtered_items: Memo<Rc<Vec<Rc<StoreExtensionItem>>>> = computed(move || {
         let cat = state.category.get();
+        let src_filter = state.source_filter.get();
         let q = state
             .debounced_search
             .with(|s| s.trim().to_ascii_lowercase());
@@ -294,12 +310,19 @@ pub fn store_view(params: StoreViewParams) -> impl IntoElement {
         let mut matched: Vec<&IndexedStoreItem> = all
             .iter()
             .filter(|entry| {
+                let src_ok = if src_filter == "all" {
+                    true
+                } else if src_filter == OFFICIAL_SOURCE_ID {
+                    entry.item.source_id.is_empty() || entry.item.source_id == OFFICIAL_SOURCE_ID
+                } else {
+                    entry.item.source_id == src_filter.as_ref()
+                };
                 let cat_ok = match cat.as_str() {
                     "all" => true,
                     "featured" => entry.item.featured,
                     other => entry.item.category == other,
                 };
-                cat_ok && (q.is_empty() || entry.haystack.contains(&q))
+                src_ok && cat_ok && (q.is_empty() || entry.haystack.contains(&q))
             })
             .collect();
 
@@ -371,6 +394,48 @@ pub fn store_view(params: StoreViewParams) -> impl IntoElement {
                         });
                     }
                 }),
+        )
+        .child(dynamic(move || {
+            let sources = get_sources_filter();
+            if sources.is_empty() {
+                return view().into_element();
+            }
+            let _ = crate::i18n::language();
+            let mut items = Vec::with_capacity(sources.len() + 2);
+            items.push(SelectItem::new("all", t_owned("全部源")));
+            items.push(SelectItem::new(OFFICIAL_SOURCE_ID, t_owned("官方源")));
+            for s in sources {
+                if s.enabled {
+                    items.push(SelectItem::new(s.id, s.name));
+                }
+            }
+            untracked(move || {
+                apple_select(
+                    items,
+                    move || state.source_filter.get(),
+                    move || t_owned("商店源"),
+                    false,
+                    Some(132.0),
+                    move |next| state.source_filter.set(SharedString::from(next.to_owned())),
+                )
+                .into_element()
+            })
+        }))
+        .child(
+            style_toolbar_button(button())
+                .test_id("store-manage-sources")
+                .flex_row()
+                .gap(px(5.0))
+                .px_2p5()
+                .accessibility_label(move || Some(t_owned("管理扩展商店源")))
+                .on_press(move || state.sources_modal_open.set(true))
+                .child(icon(IconName::Globe, 13.5, 2.0, move || theme().foreground))
+                .child(
+                    text(|| t_owned("商店源"))
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || theme().foreground),
+                ),
         )
         .child(toolbar_icon_button(
             IconName::RotateCcw,
@@ -497,11 +562,65 @@ pub fn store_view(params: StoreViewParams) -> impl IntoElement {
             ))
     };
 
+    let source_errors_banner = when(
+        move || {
+            state
+                .sources_status
+                .with(|sts| sts.iter().any(|s| s.enabled && s.error.is_some()))
+        },
+        move || {
+            view()
+                .test_id("store-source-errors-banner")
+                .px_3()
+                .py(px(7.0))
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(AdaptiveColor::new(
+                    rgb(0xF59E0B).opacity(0.35),
+                    rgb(0xF59E0B).opacity(0.45),
+                ))
+                .bg(AdaptiveColor::new(
+                    rgb(0xFEF3C7).opacity(0.85),
+                    rgb(0x78350F).opacity(0.30),
+                ))
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(icon(IconName::AlertCircle, 13.5, 2.0, || {
+                    AdaptiveColor::rgb(0xB45309, 0xFCD34D)
+                }))
+                .child(
+                    text(move || {
+                        let summary = state.sources_status.with(|sts| {
+                            sts.iter()
+                                .filter(|s| s.enabled && s.error.is_some())
+                                .map(|s| s.name.clone())
+                                .collect::<Vec<_>>()
+                                .join("、")
+                        });
+                        if english() {
+                            SharedString::from(format!("Failed to refresh source: {summary}"))
+                        } else {
+                            SharedString::from(format!("以下商店源同步失败：{summary}"))
+                        }
+                    })
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .text_size(px(11.5))
+                    .text_color(|| AdaptiveColor::rgb(0x92400E, 0xFDE68A))
+                    .truncate(),
+                )
+        },
+    );
+
+    let sources_modal = store_sources_modal(state, backend_modal, get_sources_modal, refresh_modal);
+
     view()
         .test_id("extension-store")
         .gap(px(12.0))
         .child(search_bar)
         .child(cat_row)
+        .child(source_errors_banner)
         .child(
             when(
                 move || state.loading.get() && !state.loaded.get(),
@@ -616,6 +735,7 @@ pub fn store_view(params: StoreViewParams) -> impl IntoElement {
                 })
             }),
         )
+        .child(sources_modal)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -798,6 +918,45 @@ fn render_store_cell(
         },
     );
 
+    let source_badge = when(
+        move || {
+            item.with(|opt| {
+                opt.as_ref()
+                    .is_some_and(|i| !i.source_id.is_empty() && i.source_id != OFFICIAL_SOURCE_ID)
+            })
+        },
+        move || {
+            view()
+                .test_id("store-item-source-badge")
+                .px(px(5.5))
+                .py(px(1.5))
+                .rounded_full()
+                .bg(AdaptiveColor::new(
+                    rgb(0x6366F1).opacity(0.10),
+                    rgb(0x818CF8).opacity(0.18),
+                ))
+                .child(
+                    text(move || {
+                        item.with(|opt| {
+                            opt.as_ref()
+                                .map(|i| {
+                                    if i.source_name.trim().is_empty() {
+                                        t_owned("第三方")
+                                    } else {
+                                        SharedString::from(i.source_name.clone())
+                                    }
+                                })
+                                .unwrap_or_default()
+                        })
+                    })
+                    .text_size(px(10.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(|| AdaptiveColor::rgb(0x4338CA, 0xC7D2FE))
+                    .number_of_lines(1),
+                )
+        },
+    );
+
     let meta_row = view()
         .flex_row()
         .flex_wrap()
@@ -819,6 +978,7 @@ fn render_store_cell(
         )
         .child(version_badge)
         .child(featured_badge)
+        .child(source_badge)
         .child(author_badge);
 
     let action_button = button()
@@ -910,22 +1070,30 @@ fn render_store_cell(
             };
             match status.get_untracked() {
                 StoreItemStatus::NotInstalled => {
-                    state.install_direct(
-                        backend.clone(),
-                        installer.clone(),
-                        on_refresh.clone(),
-                        cur,
-                        false,
-                    );
+                    if cur.source_id.is_empty() || cur.source_id == OFFICIAL_SOURCE_ID {
+                        state.install_direct(
+                            backend.clone(),
+                            installer.clone(),
+                            on_refresh.clone(),
+                            cur,
+                            false,
+                        );
+                    } else {
+                        installer.prepare_url(cur.download_url.clone());
+                    }
                 }
                 StoreItemStatus::UpdateAvailable { .. } => {
-                    state.install_direct(
-                        backend.clone(),
-                        installer.clone(),
-                        on_refresh.clone(),
-                        cur,
-                        true,
-                    );
+                    if cur.source_id.is_empty() || cur.source_id == OFFICIAL_SOURCE_ID {
+                        state.install_direct(
+                            backend.clone(),
+                            installer.clone(),
+                            on_refresh.clone(),
+                            cur,
+                            true,
+                        );
+                    } else {
+                        installer.prepare_url(cur.download_url.clone());
+                    }
                 }
                 StoreItemStatus::Installed => {
                     settings_modal_id.set(Some(cur.id.clone()));

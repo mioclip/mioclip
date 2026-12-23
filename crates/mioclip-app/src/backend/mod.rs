@@ -158,6 +158,32 @@ pub trait AppBackend: Send + Sync + 'static {
         let _ = force;
         Box::pin(async { Ok(StoreCatalog::default()) })
     }
+    fn save_store_source(
+        &self,
+        _id: Option<String>,
+        _name: String,
+        _url: String,
+        _enabled: Option<bool>,
+    ) -> Result<String, String> {
+        Err("不支持管理商店源".into())
+    }
+    fn toggle_store_source(&self, _id: String, _enabled: bool) -> Result<(), String> {
+        Ok(())
+    }
+    fn delete_store_source(&self, _id: String) -> Result<(), String> {
+        Ok(())
+    }
+    fn probe_store_source(
+        &self,
+        _url: String,
+    ) -> LocalBoxFuture<'static, Result<StoreSourceProbeResult, String>> {
+        Box::pin(async {
+            Ok(StoreSourceProbeResult {
+                item_count: 0,
+                suggested_name: None,
+            })
+        })
+    }
     fn install_store_extension(
         &self,
         download_url: String,
@@ -710,6 +736,7 @@ impl Model {
             today_stats: Some(today_stats),
             can_undo_layout: !self.undo_stack.is_empty(),
             can_redo_layout: !self.redo_stack.is_empty(),
+            store_sources: self.prefs.store_sources.clone(),
         }
     }
 
@@ -2991,6 +3018,128 @@ impl AppBackend for LiveBackend {
         &self,
         force: bool,
     ) -> LocalBoxFuture<'static, Result<StoreCatalog, String>> {
+        let (priority, custom_sources) = {
+            let m = MODEL.lock().unwrap();
+            let priority = m
+                .prefs
+                .extra
+                .get("update priority")
+                .and_then(|v| v.as_str())
+                .filter(|s| *s == "official")
+                .unwrap_or("mirror")
+                .to_owned();
+            (priority, m.prefs.store_sources.clone())
+        };
+        Box::pin(async move {
+            blocking(move || store::fetch_catalog(force, &priority, &custom_sources))
+                .await
+                .map_err(|e| e.to_string())?
+        })
+    }
+
+    fn save_store_source(
+        &self,
+        id: Option<String>,
+        name: String,
+        url: String,
+        enabled: Option<bool>,
+    ) -> Result<String, String> {
+        let name = name.trim().to_owned();
+        if name.is_empty() {
+            return Err("请输入源名称 / Please enter a source name".to_owned());
+        }
+        let normalized_url = store::validate_store_url(&url)?;
+        let mut m = MODEL.lock().unwrap();
+        let mut next = m.prefs.clone();
+        let editing_id = id.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+        if editing_id
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case(store::OFFICIAL_SOURCE_ID))
+        {
+            return Err("官方源不可修改 / Official source cannot be modified".to_owned());
+        }
+        if next
+            .store_sources
+            .iter()
+            .any(|s| s.url == normalized_url && editing_id.as_deref() != Some(&s.id))
+        {
+            return Err("该商店源 URL 已存在 / Source URL already exists".to_owned());
+        }
+        let saved_id = if let Some(eid) = editing_id {
+            let target = next
+                .store_sources
+                .iter_mut()
+                .find(|s| s.id == eid)
+                .ok_or_else(|| "找不到该商店源 / Store source not found".to_owned())?;
+            target.name = name;
+            if target.url != normalized_url {
+                store::delete_source_cache(&eid);
+            }
+            target.url = normalized_url;
+            if let Some(en) = enabled {
+                target.enabled = en;
+            }
+            eid
+        } else {
+            let base_id = store::make_source_id(&normalized_url);
+            let mut new_id = base_id.clone();
+            let mut suffix = 2u32;
+            while next.store_sources.iter().any(|s| s.id == new_id) {
+                new_id = format!("{base_id}-{suffix}");
+                suffix += 1;
+            }
+            next.store_sources
+                .push(mioclip_runtime::settings::StoreSourceConfig {
+                    id: new_id.clone(),
+                    name,
+                    url: normalized_url,
+                    enabled: enabled.unwrap_or(true),
+                });
+            new_id
+        };
+        next.save(&settings::config_path().ok_or("找不到配置目录")?)
+            .map_err(|e| e.to_string())?;
+        m.prefs = next;
+        store::invalidate_memory_cache();
+        Ok(saved_id)
+    }
+
+    fn toggle_store_source(&self, id: String, enabled: bool) -> Result<(), String> {
+        let mut m = MODEL.lock().unwrap();
+        let mut next = m.prefs.clone();
+        let target = next
+            .store_sources
+            .iter_mut()
+            .find(|s| s.id == id)
+            .ok_or_else(|| "找不到该商店源 / Store source not found".to_owned())?;
+        target.enabled = enabled;
+        next.save(&settings::config_path().ok_or("找不到配置目录")?)
+            .map_err(|e| e.to_string())?;
+        m.prefs = next;
+        store::invalidate_memory_cache();
+        Ok(())
+    }
+
+    fn delete_store_source(&self, id: String) -> Result<(), String> {
+        let mut m = MODEL.lock().unwrap();
+        let mut next = m.prefs.clone();
+        let before = next.store_sources.len();
+        next.store_sources.retain(|s| s.id != id);
+        if next.store_sources.len() == before {
+            return Err("找不到该商店源 / Store source not found".to_owned());
+        }
+        next.save(&settings::config_path().ok_or("找不到配置目录")?)
+            .map_err(|e| e.to_string())?;
+        m.prefs = next;
+        store::delete_source_cache(&id);
+        store::invalidate_memory_cache();
+        Ok(())
+    }
+
+    fn probe_store_source(
+        &self,
+        url: String,
+    ) -> LocalBoxFuture<'static, Result<StoreSourceProbeResult, String>> {
         let priority = MODEL
             .lock()
             .unwrap()
@@ -3002,7 +3151,7 @@ impl AppBackend for LiveBackend {
             .unwrap_or("mirror")
             .to_owned();
         Box::pin(async move {
-            blocking(move || store::fetch_catalog(force, &priority))
+            blocking(move || store::probe_source(&url, &priority))
                 .await
                 .map_err(|e| e.to_string())?
         })

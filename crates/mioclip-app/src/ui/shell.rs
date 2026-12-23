@@ -2094,6 +2094,9 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
                                             get_extensions: move || {
                                                 snapshot.with(|s| s.extensions.clone())
                                             },
+                                            get_store_sources: Rc::new(move || {
+                                                snapshot.with(|s| s.store_sources.clone())
+                                            }),
                                             open_settings_id: open_ext_settings,
                                         })
                                     }
