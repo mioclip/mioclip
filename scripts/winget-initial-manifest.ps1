@@ -12,7 +12,7 @@ $ErrorActionPreference = 'Stop'
 
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $packageId = 'Unifan.MioClip'
-$manifestVersion = '1.10.0'
+$manifestVersion = '1.28.0'
 
 if ([string]::IsNullOrWhiteSpace($Version)) {
     $nshConfig = Get-Content -Raw -LiteralPath (Join-Path $repoRoot 'nsh.json') | ConvertFrom-Json
