@@ -151,16 +151,15 @@ pub fn window_title(hwnd: HWND) -> String {
     }
 }
 
-/// Checks if a Win32 control's window class itself represents a non-readonly edit/editor surface.
+/// Checks if a Win32 control's window class itself represents a non-readonly, non-password
+/// edit/editor surface.
 pub fn is_win32_edit_class(hwnd: HWND) -> bool {
     let Some(class_lower) = window_class_name(hwnd) else {
         return false;
     };
-    let is_edit_class = match class_lower.as_str() {
-        "edit" => true,
-        s if s.starts_with("richedit") || s.contains("scintilla") || s.contains("editor") => true,
-        _ => false,
-    };
+    let is_edit_class = crate::capture::legacy::is_win32_text_control_class(&class_lower)
+        || class_lower.contains("scintilla")
+        || class_lower.contains("editor");
     if !is_edit_class {
         return false;
     }
@@ -170,16 +169,18 @@ pub fn is_win32_edit_class(hwnd: HWND) -> bool {
             windows::Win32::UI::WindowsAndMessaging::GWL_STYLE,
         )
     } as u32;
+    const ES_PASSWORD: u32 = 0x0020;
     const ES_READONLY: u32 = 0x0800;
-    (style & ES_READONLY) == 0
+    (style & (ES_READONLY | ES_PASSWORD)) == 0
 }
 
-/// Checks if a Win32 control is strictly an explicit `Edit` / `RichEdit` input field.
+/// Checks if a Win32 control is strictly an explicit non-readonly, non-password
+/// `Edit` / `RichEdit` (or WinForms/Delphi equivalent) input field.
 pub fn is_win32_edit_only(hwnd: HWND) -> bool {
     let Some(class_lower) = window_class_name(hwnd) else {
         return false;
     };
-    if !(class_lower == "edit" || class_lower.starts_with("richedit")) {
+    if !crate::capture::legacy::is_win32_text_control_class(&class_lower) {
         return false;
     }
     let style = unsafe {
@@ -188,8 +189,34 @@ pub fn is_win32_edit_only(hwnd: HWND) -> bool {
             windows::Win32::UI::WindowsAndMessaging::GWL_STYLE,
         )
     } as u32;
+    const ES_PASSWORD: u32 = 0x0020;
     const ES_READONLY: u32 = 0x0800;
-    (style & ES_READONLY) == 0
+    (style & (ES_READONLY | ES_PASSWORD)) == 0
+}
+
+/// Returns the focused child window inside `hwnd`'s owning GUI thread, if any.
+pub fn focused_window_in_thread(hwnd: HWND) -> Option<HWND> {
+    if hwnd.is_invalid() || hwnd.0.is_null() {
+        return None;
+    }
+    let thread_id =
+        unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(hwnd, None) };
+    if thread_id == 0 {
+        return None;
+    }
+    let mut thread_info = windows::Win32::UI::WindowsAndMessaging::GUITHREADINFO {
+        cbSize: std::mem::size_of::<windows::Win32::UI::WindowsAndMessaging::GUITHREADINFO>()
+            as u32,
+        ..Default::default()
+    };
+    let ok = unsafe {
+        windows::Win32::UI::WindowsAndMessaging::GetGUIThreadInfo(thread_id, &mut thread_info)
+    };
+    if ok.is_ok() && !thread_info.hwndFocus.is_invalid() && !thread_info.hwndFocus.0.is_null() {
+        Some(thread_info.hwndFocus)
+    } else {
+        None
+    }
 }
 
 /// Checks if a window or its focused Win32 control is editable via generic Win32 class detection.
@@ -198,24 +225,7 @@ pub fn is_window_editable(hwnd: HWND, _process: &str) -> bool {
         return false;
     }
 
-    let thread_id =
-        unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(hwnd, None) };
-    let mut thread_info = windows::Win32::UI::WindowsAndMessaging::GUITHREADINFO {
-        cbSize: std::mem::size_of::<windows::Win32::UI::WindowsAndMessaging::GUITHREADINFO>()
-            as u32,
-        ..Default::default()
-    };
-    let target_hwnd = if thread_id != 0
-        && unsafe {
-            windows::Win32::UI::WindowsAndMessaging::GetGUIThreadInfo(thread_id, &mut thread_info)
-        }
-        .is_ok()
-        && !thread_info.hwndFocus.is_invalid()
-    {
-        thread_info.hwndFocus
-    } else {
-        hwnd
-    };
+    let target_hwnd = focused_window_in_thread(hwnd).unwrap_or(hwnd);
 
     if is_desktop_or_taskbar_window(target_hwnd) {
         return false;
