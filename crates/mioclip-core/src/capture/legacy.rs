@@ -1,8 +1,13 @@
 //! Legacy non-UIA Windows fallback: direct Win32 `Edit`/`RichEdit` selection read
-//! via bounded `SendMessageTimeoutW` (no `ReadProcessMemory`, no clipboard touch) and
-//! MSAA (`IAccessible`) role/state/password verification.
+//! via bounded `SendMessageTimeoutW` (no `ReadProcessMemory`, no clipboard touch),
+//! fail-closed 3-state password verification, explicit target ownership, and
+//! timeout-isolated MSAA (`IAccessible`) role/state/password verification.
+
+use std::sync::{OnceLock, mpsc};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
 use windows::Win32::System::Variant::{VARENUM, VARIANT, VT_I4};
 use windows::Win32::UI::Accessibility::{
     AccessibleObjectFromPoint, AccessibleObjectFromWindow, IAccessible,
@@ -13,10 +18,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::Interface;
 
+use crate::hook::gesture::TriggerKind;
 use crate::types::Point;
 use crate::win;
 
-const WIN32_MSG_TIMEOUT_MS: u32 = 50;
+pub const WIN32_MSG_TIMEOUT_MS: u32 = 50;
+pub const LEGACY_TOTAL_BUDGET_MS: u64 = 80;
+pub const MSAA_TIMEOUT_MS: u64 = 50;
 const MAX_WIN32_TEXT_UTF16: usize = 131_072;
 
 const EM_GETSEL: u32 = 0x00B0;
@@ -53,6 +61,45 @@ const ROLE_SYSTEM_PROGRESSBAR: u32 = 0x30;
 const ROLE_SYSTEM_SLIDER: u32 = 0x33;
 const ROLE_SYSTEM_SPINBUTTON: u32 = 0x34;
 
+/// Fail-closed tri-state password status for a Win32 text control.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PasswordState {
+    /// Confirmed neither `ES_PASSWORD` nor `EM_GETPASSWORDCHAR` is set.
+    Clear,
+    /// Confirmed password control (`ES_PASSWORD` or non-zero `EM_GETPASSWORDCHAR`).
+    Protected,
+    /// `EM_GETPASSWORDCHAR` timed out or failed; must NOT be treated as safe to read.
+    Unknown,
+}
+
+/// Pure classifier combining window style bits and the `EM_GETPASSWORDCHAR` result.
+pub fn classify_password_state(style: u32, pw_char_reply: Option<usize>) -> PasswordState {
+    if (style & ES_PASSWORD) != 0 {
+        return PasswordState::Protected;
+    }
+    match pw_char_reply {
+        Some(0) => PasswordState::Clear,
+        Some(_) => PasswordState::Protected,
+        None => PasswordState::Unknown,
+    }
+}
+
+/// Cached single-probe result for one Win32 text control inside a single capture call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Win32ControlProbe {
+    pub hwnd: HWND,
+    pub class: String,
+    pub is_readonly: bool,
+    pub password: PasswordState,
+}
+
+impl Win32ControlProbe {
+    /// Returns `true` only when the control is confirmed non-password and non-readonly.
+    pub fn is_editable(&self) -> bool {
+        self.password == PasswordState::Clear && !self.is_readonly
+    }
+}
+
 /// Result of attempting a direct Win32 `Edit`/`RichEdit` selection read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Win32EditRead {
@@ -79,6 +126,64 @@ pub enum MsaaVerdict {
     ReadOnly,
     NonTextChrome,
     Opaque,
+}
+
+/// Pure inputs describing which Win32 control (if any) owns the current trigger gesture.
+#[derive(Debug, Clone, Copy)]
+pub struct Win32TargetInputs<H: Copy + Eq> {
+    pub trigger_kind: TriggerKind,
+    pub triggered_by_user: bool,
+    pub drag_overshot_window: bool,
+    pub start_hwnd: Option<H>,
+    pub end_hwnd: Option<H>,
+    pub focused_hwnd: Option<H>,
+    pub start_is_text: bool,
+    pub end_is_text: bool,
+    pub start_is_ancestor_of_focused: bool,
+    pub end_is_ancestor_of_focused: bool,
+}
+
+/// Selects the single Win32 text control that owns the gesture.
+///
+/// Crucially, pointer gestures NEVER unconditionally fall back to an unrelated sibling
+/// `focused_hwnd` in the same top-level window — preventing stale selections in another
+/// input box from popping up when the user drags across a custom canvas or button.
+pub fn select_win32_target<H: Copy + Eq>(input: &Win32TargetInputs<H>) -> Option<H> {
+    if input.triggered_by_user {
+        return input
+            .focused_hwnd
+            .or_else(|| input.end_is_text.then_some(input.end_hwnd).flatten());
+    }
+    match input.trigger_kind {
+        TriggerKind::Drag => {
+            if input.drag_overshot_window {
+                if input.start_is_text {
+                    input.start_hwnd
+                } else if input.start_is_ancestor_of_focused {
+                    input.focused_hwnd
+                } else {
+                    None
+                }
+            } else if input.start_is_text {
+                input.start_hwnd
+            } else if input.end_is_text {
+                input.end_hwnd
+            } else if input.start_is_ancestor_of_focused || input.end_is_ancestor_of_focused {
+                input.focused_hwnd
+            } else {
+                None
+            }
+        }
+        TriggerKind::DoubleClick | TriggerKind::ShiftClick | TriggerKind::Hold => {
+            if input.end_is_text {
+                input.end_hwnd
+            } else if input.end_is_ancestor_of_focused {
+                input.focused_hwnd
+            } else {
+                None
+            }
+        }
+    }
 }
 
 /// Returns `true` for standard Win32, WinForms, and Delphi text control window classes
@@ -207,7 +312,16 @@ pub fn classify_msaa_role_state(role: Option<u32>, state: u32) -> MsaaVerdict {
     MsaaVerdict::Opaque
 }
 
-fn send_msg_timeout(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<usize> {
+fn send_msg_timeout(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    timeout_ms: u32,
+) -> Option<usize> {
+    if timeout_ms == 0 {
+        return None;
+    }
     let mut result = 0usize;
     let ok = unsafe {
         SendMessageTimeoutW(
@@ -216,17 +330,30 @@ fn send_msg_timeout(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Opt
             wparam,
             lparam,
             SMTO_ABORTIFHUNG | SMTO_BLOCK,
-            WIN32_MSG_TIMEOUT_MS,
+            timeout_ms,
             Some(&mut result),
         )
     };
     (ok.0 != 0).then_some(result)
 }
 
-/// Fast editability check for classic Win32/WinForms/Delphi text controls without touching UIA.
-/// Returns `Some(true)` for normal editable controls, `Some(false)` for read-only or password
-/// controls, and `None` for non-text window classes (zero Win32 messages sent).
-pub fn win32_text_control_editability(hwnd: HWND) -> Option<bool> {
+fn remaining_ms(deadline: Instant) -> Option<u32> {
+    let rem = deadline.saturating_duration_since(Instant::now());
+    if rem.is_zero() {
+        return None;
+    }
+    Some(rem.as_millis().clamp(1, u128::from(WIN32_MSG_TIMEOUT_MS)) as u32)
+}
+
+fn hwnd_is_text_control(hwnd: HWND) -> bool {
+    !hwnd.is_invalid()
+        && !hwnd.0.is_null()
+        && win::window_class_name(hwnd).is_some_and(|c| is_win32_text_control_class(&c))
+}
+
+/// Unified single-probe for a Win32/WinForms/Delphi text control.
+/// Returns `None` for non-text window classes (zero Win32 messages sent).
+pub fn probe_win32_control(hwnd: HWND, timeout_ms: u32) -> Option<Win32ControlProbe> {
     if hwnd.is_invalid() || hwnd.0.is_null() {
         return None;
     }
@@ -235,79 +362,105 @@ pub fn win32_text_control_editability(hwnd: HWND) -> Option<bool> {
         return None;
     }
     let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
-    if (style & ES_PASSWORD) != 0 {
-        return Some(false);
-    }
-    if let Some(pw_char) = send_msg_timeout(hwnd, EM_GETPASSWORDCHAR, WPARAM(0), LPARAM(0))
-        && pw_char != 0
-    {
-        return Some(false);
-    }
-    Some((style & ES_READONLY) == 0)
-}
-
-/// Fast password-box detector for Win32/WinForms/Delphi text controls.
-/// Returns `Some(class_name)` when any valid candidate has `ES_PASSWORD` or `EM_GETPASSWORDCHAR != 0`.
-pub fn is_win32_password_control(candidates: &[HWND]) -> Option<String> {
-    for (idx, &hwnd) in candidates.iter().enumerate() {
-        if hwnd.is_invalid() || hwnd.0.is_null() {
-            continue;
-        }
-        if candidates[..idx].contains(&hwnd) {
-            continue;
-        }
-        let Some(class) = win::window_class_name(hwnd) else {
-            continue;
-        };
-        if !is_win32_text_control_class(&class) {
-            continue;
-        }
-        let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
-        if (style & ES_PASSWORD) != 0 {
-            return Some(class);
-        }
-        if let Some(pw_char) = send_msg_timeout(hwnd, EM_GETPASSWORDCHAR, WPARAM(0), LPARAM(0))
-            && pw_char != 0
-        {
-            return Some(class);
-        }
-    }
-    None
-}
-
-/// Reads the selected text from a classic Win32 `Edit`/`RichEdit`/WinForms/Delphi text control
-/// using bounded `SendMessageTimeoutW`. Never touches the clipboard and never reads password fields.
-pub fn read_win32_edit_selection(hwnd: HWND) -> Win32EditRead {
-    if hwnd.is_invalid() || hwnd.0.is_null() {
-        return Win32EditRead::Unsupported;
-    }
-    let Some(class) = win::window_class_name(hwnd) else {
-        return Win32EditRead::Unsupported;
+    let pw_reply = if (style & ES_PASSWORD) != 0 {
+        None
+    } else {
+        send_msg_timeout(hwnd, EM_GETPASSWORDCHAR, WPARAM(0), LPARAM(0), timeout_ms)
     };
-    if !is_win32_text_control_class(&class) {
-        return Win32EditRead::Unsupported;
+    let password = classify_password_state(style, pw_reply);
+    Some(Win32ControlProbe {
+        hwnd,
+        class,
+        is_readonly: (style & ES_READONLY) != 0,
+        password,
+    })
+}
+
+/// Resolves the single owning Win32 text control for a gesture and probes it once.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_win32_target_probe(
+    root_hwnd: HWND,
+    trigger_kind: TriggerKind,
+    triggered_by_user: bool,
+    drag_overshot_window: bool,
+    start_hwnd: HWND,
+    end_hwnd: HWND,
+    focused_hwnd: Option<HWND>,
+    timeout_ms: u32,
+) -> Option<Win32ControlProbe> {
+    let valid_same_root = |h: HWND| {
+        (!h.is_invalid() && !h.0.is_null() && win::same_root_window(h, root_hwnd)).then_some(h)
+    };
+    let start = valid_same_root(start_hwnd);
+    let end = valid_same_root(end_hwnd);
+    let focused = focused_hwnd.and_then(valid_same_root);
+    let start_is_text = start.is_some_and(hwnd_is_text_control);
+    let end_is_text = end.is_some_and(hwnd_is_text_control);
+    let start_is_ancestor_of_focused = matches!(
+        (start, focused),
+        (Some(s), Some(f)) if s != f && win::is_child_window(s, f)
+    );
+    let end_is_ancestor_of_focused = matches!(
+        (end, focused),
+        (Some(e), Some(f)) if e != f && win::is_child_window(e, f)
+    );
+
+    let target = select_win32_target(&Win32TargetInputs {
+        trigger_kind,
+        triggered_by_user,
+        drag_overshot_window,
+        start_hwnd: start,
+        end_hwnd: end,
+        focused_hwnd: focused,
+        start_is_text,
+        end_is_text,
+        start_is_ancestor_of_focused,
+        end_is_ancestor_of_focused,
+    })?;
+    probe_win32_control(target, timeout_ms)
+}
+
+/// Fast fail-closed editability check for classic Win32/WinForms/Delphi text controls.
+/// Returns `Some(true)` only when confirmed non-password and non-readonly, `Some(false)` for
+/// read-only/password/timed-out text controls, and `None` for non-text window classes.
+pub fn win32_text_control_editability(hwnd: HWND) -> Option<bool> {
+    probe_win32_control(hwnd, WIN32_MSG_TIMEOUT_MS).map(|p| p.is_editable())
+}
+
+/// Reads the selected text using an already-completed [`Win32ControlProbe`] and a total
+/// time budget. Never touches the clipboard and fails closed when `password != Clear`.
+pub fn read_win32_edit_selection_from_probe(
+    probe: &Win32ControlProbe,
+    budget: Duration,
+) -> Win32EditRead {
+    match probe.password {
+        PasswordState::Protected => {
+            return Win32EditRead::Protected {
+                class: probe.class.clone(),
+            };
+        }
+        PasswordState::Unknown => {
+            return Win32EditRead::Unsupported;
+        }
+        PasswordState::Clear => {}
     }
 
-    let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
-    if (style & ES_PASSWORD) != 0 {
-        return Win32EditRead::Protected { class };
-    }
-
-    if let Some(pw_char) = send_msg_timeout(hwnd, EM_GETPASSWORDCHAR, WPARAM(0), LPARAM(0))
-        && pw_char != 0
-    {
-        return Win32EditRead::Protected { class };
-    }
-
-    let is_editable = (style & ES_READONLY) == 0;
-
+    let deadline = Instant::now() + budget;
+    let is_editable = !probe.is_readonly;
     let mut start: u32 = 0;
     let mut end: u32 = 0;
+    let Some(t_sel) = remaining_ms(deadline) else {
+        return Win32EditRead::NoSelection {
+            is_editable,
+            class: probe.class.clone(),
+        };
+    };
     let Some(packed) = send_msg_timeout(
-        hwnd,
+        probe.hwnd,
         EM_GETSEL,
         WPARAM((&mut start as *mut u32) as usize),
         LPARAM((&mut end as *mut u32) as isize),
+        t_sel,
     ) else {
         return Win32EditRead::Unsupported;
     };
@@ -316,56 +469,76 @@ pub fn read_win32_edit_selection(hwnd: HWND) -> Win32EditRead {
         end = ((packed >> 16) & 0xFFFF) as u32;
     }
     if start == end {
-        return Win32EditRead::NoSelection { is_editable, class };
+        return Win32EditRead::NoSelection {
+            is_editable,
+            class: probe.class.clone(),
+        };
     }
 
-    let Some(len) = send_msg_timeout(hwnd, WM_GETTEXTLENGTH, WPARAM(0), LPARAM(0)) else {
-        return Win32EditRead::NoSelection { is_editable, class };
+    let Some(t_len) = remaining_ms(deadline) else {
+        return Win32EditRead::NoSelection {
+            is_editable,
+            class: probe.class.clone(),
+        };
+    };
+    let Some(len) = send_msg_timeout(probe.hwnd, WM_GETTEXTLENGTH, WPARAM(0), LPARAM(0), t_len)
+    else {
+        return Win32EditRead::NoSelection {
+            is_editable,
+            class: probe.class.clone(),
+        };
     };
     if len == 0 || len > MAX_WIN32_TEXT_UTF16 {
-        return Win32EditRead::NoSelection { is_editable, class };
+        return Win32EditRead::NoSelection {
+            is_editable,
+            class: probe.class.clone(),
+        };
     }
 
+    let Some(t_get) = remaining_ms(deadline) else {
+        return Win32EditRead::NoSelection {
+            is_editable,
+            class: probe.class.clone(),
+        };
+    };
     let mut buf = vec![0u16; len + 1];
     let Some(copied) = send_msg_timeout(
-        hwnd,
+        probe.hwnd,
         WM_GETTEXT,
         WPARAM(buf.len()),
         LPARAM(buf.as_mut_ptr() as isize),
+        t_get,
     ) else {
-        return Win32EditRead::NoSelection { is_editable, class };
+        return Win32EditRead::NoSelection {
+            is_editable,
+            class: probe.class.clone(),
+        };
     };
     let slice_len = copied.min(buf.len());
-    match extract_utf16_selection(&buf[..slice_len], start, end, is_richedit_class(&class)) {
+    match extract_utf16_selection(
+        &buf[..slice_len],
+        start,
+        end,
+        is_richedit_class(&probe.class),
+    ) {
         Some(text) => Win32EditRead::Selected {
             text,
             is_editable,
-            class,
+            class: probe.class.clone(),
         },
-        None => Win32EditRead::NoSelection { is_editable, class },
+        None => Win32EditRead::NoSelection {
+            is_editable,
+            class: probe.class.clone(),
+        },
     }
 }
 
-/// Tries candidate HWNDs in priority order (deduplicating invalid/repeated handles).
-/// Returns immediately on `Protected` or `Selected`.
-pub fn try_capture_win32_edit(candidates: &[HWND]) -> Win32EditRead {
-    let mut first_no_sel: Option<Win32EditRead> = None;
-    for (idx, &hwnd) in candidates.iter().enumerate() {
-        if hwnd.is_invalid() || hwnd.0.is_null() {
-            continue;
-        }
-        if candidates[..idx].contains(&hwnd) {
-            continue;
-        }
-        match read_win32_edit_selection(hwnd) {
-            res @ (Win32EditRead::Protected { .. } | Win32EditRead::Selected { .. }) => return res,
-            res @ Win32EditRead::NoSelection { .. } if first_no_sel.is_none() => {
-                first_no_sel = Some(res);
-            }
-            _ => {}
-        }
-    }
-    first_no_sel.unwrap_or(Win32EditRead::Unsupported)
+/// Convenience helper probing and reading one Win32 text control with default budgets.
+pub fn read_win32_edit_selection(hwnd: HWND) -> Win32EditRead {
+    let Some(probe) = probe_win32_control(hwnd, WIN32_MSG_TIMEOUT_MS) else {
+        return Win32EditRead::Unsupported;
+    };
+    read_win32_edit_selection_from_probe(&probe, Duration::from_millis(LEGACY_TOTAL_BUDGET_MS))
 }
 
 fn variant_to_u32(v: &VARIANT) -> Option<u32> {
@@ -389,8 +562,7 @@ fn classify_accessible(acc: &IAccessible, child: &VARIANT) -> MsaaVerdict {
     classify_msaa_role_state(role, state)
 }
 
-/// Queries MSAA role/state at a screen point (`AccessibleObjectFromPoint`).
-pub fn probe_msaa_at(point: Point) -> MsaaVerdict {
+fn probe_msaa_at_raw(point: Point) -> MsaaVerdict {
     let mut acc: Option<IAccessible> = None;
     let mut child = VARIANT::default();
     let ok = unsafe {
@@ -409,6 +581,69 @@ pub fn probe_msaa_at(point: Point) -> MsaaVerdict {
     match acc {
         Some(acc) => classify_accessible(&acc, &child),
         None => MsaaVerdict::Opaque,
+    }
+}
+
+struct TimeoutWorker<Req: Send + 'static, Resp: Send + 'static> {
+    tx: mpsc::SyncSender<(Req, mpsc::SyncSender<Resp>)>,
+}
+
+impl<Req: Send + 'static, Resp: Send + 'static> TimeoutWorker<Req, Resp> {
+    fn spawn<F>(name: &str, mut init: impl FnMut() + Send + 'static, mut handler: F) -> Self
+    where
+        F: FnMut(Req) -> Resp + Send + 'static,
+    {
+        let (tx, rx) = mpsc::sync_channel::<(Req, mpsc::SyncSender<Resp>)>(1);
+        let _ = std::thread::Builder::new()
+            .name(name.to_owned())
+            .spawn(move || {
+                init();
+                while let Ok((req, reply_tx)) = rx.recv() {
+                    let resp = handler(req);
+                    let _ = reply_tx.send(resp);
+                }
+            });
+        Self { tx }
+    }
+
+    fn call(&self, req: Req, timeout: Duration) -> Option<Resp> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        if self.tx.try_send((req, reply_tx)).is_err() {
+            return None;
+        }
+        reply_rx.recv_timeout(timeout).ok()
+    }
+}
+
+fn msaa_worker() -> &'static TimeoutWorker<Point, MsaaVerdict> {
+    static WORKER: OnceLock<TimeoutWorker<Point, MsaaVerdict>> = OnceLock::new();
+    WORKER.get_or_init(|| {
+        TimeoutWorker::spawn(
+            "mioclip-msaa",
+            || {
+                let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+            },
+            probe_msaa_at_raw,
+        )
+    })
+}
+
+/// Queries MSAA role/state at `point` on a persistent STA worker with strict timeout isolation.
+/// Returns `(verdict, elapsed_ms)`. If the worker is still blocked on a hung provider, returns
+/// `(MsaaVerdict::Opaque, 0)` immediately so subsequent captures are never stalled.
+pub fn probe_msaa_at_timeout(point: Point, timeout: Duration) -> (MsaaVerdict, u64) {
+    let started = Instant::now();
+    match msaa_worker().call(point, timeout) {
+        Some(verdict) => (verdict, started.elapsed().as_millis() as u64),
+        None => {
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+            tracing::debug!(
+                elapsed_ms,
+                timeout_ms = timeout.as_millis() as u64,
+                "MSAA probe timed out or worker busy; degrading to Opaque"
+            );
+            (MsaaVerdict::Opaque, elapsed_ms)
+        }
     }
 }
 
@@ -439,11 +674,10 @@ pub fn probe_msaa_window(hwnd: HWND) -> MsaaVerdict {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Instant;
-    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
     use windows::Win32::System::LibraryLoader::{GetModuleHandleW, LoadLibraryW};
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WS_POPUP,
+        CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WS_CHILD, WS_POPUP,
+        WS_VISIBLE,
     };
     use windows::core::PCWSTR;
 
@@ -456,6 +690,10 @@ mod tests {
 
     impl HiddenWindow {
         fn new(class: &str, style: u32) -> Self {
+            Self::with_parent(None, class, WS_POPUP.0 | style)
+        }
+
+        fn with_parent(parent: Option<HWND>, class: &str, style: u32) -> Self {
             let class_w: Vec<u16> = class.encode_utf16().chain(Some(0)).collect();
             let title_w: [u16; 1] = [0];
             let hinst = unsafe { GetModuleHandleW(None) }.unwrap_or_default();
@@ -464,12 +702,12 @@ mod tests {
                     WINDOW_EX_STYLE(0),
                     PCWSTR(class_w.as_ptr()),
                     PCWSTR(title_w.as_ptr()),
-                    WINDOW_STYLE(WS_POPUP.0 | style),
+                    WINDOW_STYLE(style),
                     -2000,
                     -2000,
                     240,
                     48,
-                    None,
+                    parent,
                     None,
                     Some(hinst.into()),
                     None,
@@ -486,6 +724,7 @@ mod tests {
                 WM_SETTEXT,
                 WPARAM(0),
                 LPARAM(wide.as_ptr() as isize),
+                WIN32_MSG_TIMEOUT_MS,
             );
             assert!(ok.is_some(), "WM_SETTEXT timed out");
         }
@@ -496,6 +735,7 @@ mod tests {
                 EM_SETSEL,
                 WPARAM(start as usize),
                 LPARAM(end as isize),
+                WIN32_MSG_TIMEOUT_MS,
             );
             assert!(ok.is_some(), "EM_SETSEL timed out");
         }
@@ -539,34 +779,206 @@ mod tests {
     }
 
     #[test]
+    fn password_state_fails_closed_on_timeout() {
+        assert_eq!(
+            classify_password_state(ES_PASSWORD, Some(0)),
+            PasswordState::Protected
+        );
+        assert_eq!(
+            classify_password_state(ES_PASSWORD, None),
+            PasswordState::Protected
+        );
+        assert_eq!(
+            classify_password_state(0, Some('*' as usize)),
+            PasswordState::Protected
+        );
+        assert_eq!(classify_password_state(0, Some(0)), PasswordState::Clear);
+        assert_eq!(classify_password_state(0, None), PasswordState::Unknown);
+
+        let dummy = Win32ControlProbe {
+            hwnd: HWND::default(),
+            class: "edit".into(),
+            is_readonly: false,
+            password: PasswordState::Unknown,
+        };
+        assert!(!dummy.is_editable());
+        assert_eq!(
+            read_win32_edit_selection_from_probe(&dummy, Duration::from_millis(20)),
+            Win32EditRead::Unsupported
+        );
+    }
+
+    #[test]
+    fn win32_target_ownership_prevents_cross_control_stale_selection() {
+        // Sibling drag on non-text area B while Edit A holds focus: MUST return None.
+        let sibling_drag = Win32TargetInputs {
+            trigger_kind: TriggerKind::Drag,
+            triggered_by_user: false,
+            drag_overshot_window: false,
+            start_hwnd: Some(2),
+            end_hwnd: Some(2),
+            focused_hwnd: Some(1),
+            start_is_text: false,
+            end_is_text: false,
+            start_is_ancestor_of_focused: false,
+            end_is_ancestor_of_focused: false,
+        };
+        assert_eq!(select_win32_target(&sibling_drag), None);
+
+        // Double-click on non-text sibling B while Edit A holds focus: MUST return None.
+        let sibling_dbl = Win32TargetInputs {
+            trigger_kind: TriggerKind::DoubleClick,
+            ..sibling_drag
+        };
+        assert_eq!(select_win32_target(&sibling_dbl), None);
+
+        // Drag starting inside Edit A and ending on sibling B: picks Edit A.
+        let drag_from_a = Win32TargetInputs {
+            trigger_kind: TriggerKind::Drag,
+            triggered_by_user: false,
+            drag_overshot_window: false,
+            start_hwnd: Some(1),
+            end_hwnd: Some(2),
+            focused_hwnd: Some(1),
+            start_is_text: true,
+            end_is_text: false,
+            start_is_ancestor_of_focused: false,
+            end_is_ancestor_of_focused: false,
+        };
+        assert_eq!(select_win32_target(&drag_from_a), Some(1));
+
+        // Drag overshot outside window starting in Edit A: picks Edit A.
+        let overshoot = Win32TargetInputs {
+            drag_overshot_window: true,
+            end_hwnd: Some(99),
+            ..drag_from_a
+        };
+        assert_eq!(select_win32_target(&overshoot), Some(1));
+
+        // Hotkey while mouse hovers over sibling Edit B: prefers focused Edit A.
+        let hotkey = Win32TargetInputs {
+            trigger_kind: TriggerKind::Drag,
+            triggered_by_user: true,
+            drag_overshot_window: false,
+            start_hwnd: Some(2),
+            end_hwnd: Some(2),
+            focused_hwnd: Some(1),
+            start_is_text: true,
+            end_is_text: true,
+            start_is_ancestor_of_focused: false,
+            end_is_ancestor_of_focused: false,
+        };
+        assert_eq!(select_win32_target(&hotkey), Some(1));
+
+        // Pointer hits a wrapper container that is an ancestor of focused Edit A: picks Edit A.
+        let wrapper_hit = Win32TargetInputs {
+            trigger_kind: TriggerKind::Drag,
+            triggered_by_user: false,
+            drag_overshot_window: false,
+            start_hwnd: Some(10),
+            end_hwnd: Some(10),
+            focused_hwnd: Some(1),
+            start_is_text: false,
+            end_is_text: false,
+            start_is_ancestor_of_focused: true,
+            end_is_ancestor_of_focused: true,
+        };
+        assert_eq!(select_win32_target(&wrapper_hit), Some(1));
+    }
+
+    #[test]
+    fn real_sibling_controls_do_not_leak_stale_selection_across_boxes() {
+        let parent = HiddenWindow::new("STATIC", 0);
+        let edit_a = HiddenWindow::with_parent(Some(parent.0), "EDIT", WS_CHILD.0 | WS_VISIBLE.0);
+        let btn_b = HiddenWindow::with_parent(Some(parent.0), "BUTTON", WS_CHILD.0 | WS_VISIBLE.0);
+        edit_a.set_text("Old stale selection");
+        edit_a.set_sel(4, 9);
+
+        let probe = resolve_win32_target_probe(
+            parent.0,
+            TriggerKind::Drag,
+            false,
+            false,
+            btn_b.0,
+            btn_b.0,
+            Some(edit_a.0),
+            WIN32_MSG_TIMEOUT_MS,
+        );
+        assert!(
+            probe.is_none(),
+            "dragging sibling button must not read focused edit A: {probe:?}"
+        );
+
+        let hk_probe = resolve_win32_target_probe(
+            parent.0,
+            TriggerKind::Drag,
+            true,
+            false,
+            btn_b.0,
+            btn_b.0,
+            Some(edit_a.0),
+            WIN32_MSG_TIMEOUT_MS,
+        );
+        assert_eq!(hk_probe.as_ref().map(|p| p.hwnd), Some(edit_a.0));
+        assert!(matches!(
+            read_win32_edit_selection_from_probe(
+                hk_probe.as_ref().unwrap(),
+                Duration::from_millis(LEGACY_TOTAL_BUDGET_MS)
+            ),
+            Win32EditRead::Selected { text, .. } if text == "stale"
+        ));
+    }
+
+    #[test]
+    fn msaa_timeout_isolation_degrades_quickly_when_provider_stalls() {
+        let worker = TimeoutWorker::spawn(
+            "mioclip-msaa-test",
+            || {},
+            |delay_ms: u64| {
+                std::thread::sleep(Duration::from_millis(delay_ms));
+                MsaaVerdict::EditableText
+            },
+        );
+        let t0 = Instant::now();
+        assert_eq!(worker.call(300, Duration::from_millis(40)), None);
+        let first_ms = t0.elapsed().as_millis();
+        assert!(
+            first_ms < 100,
+            "stalled worker call took too long: {first_ms}ms"
+        );
+
+        // While the worker is still stalled, the next call fails fast instead of queueing.
+        let t1 = Instant::now();
+        assert_eq!(worker.call(10, Duration::from_millis(40)), None);
+        let second_ms = t1.elapsed().as_millis();
+        assert!(
+            second_ms < 80,
+            "queued call during stall took too long: {second_ms}ms"
+        );
+    }
+
+    #[test]
     fn utf16_selection_handles_unicode_emoji_reversed_bounds_and_richedit_crlf() {
         let sample: Vec<u16> = "Hello 世界 🚀 MioClip".encode_utf16().collect();
-        // "Hello " = 6 units; "世界 🚀" = 2 + 1 + 2 = 5 units (end = 11)
         assert_eq!(
             extract_utf16_selection(&sample, 6, 11, false).as_deref(),
             Some("世界 🚀")
         );
-        // Reversed bounds
         assert_eq!(
             extract_utf16_selection(&sample, 11, 6, false).as_deref(),
             Some("世界 🚀")
         );
-        // Empty selection
         assert_eq!(extract_utf16_selection(&sample, 4, 4, false), None);
-        // Out-of-bounds clamp
         assert_eq!(
             extract_utf16_selection(&sample, 12, 999, false).as_deref(),
             Some("MioClip")
         );
 
-        // RichEdit CRLF offset alignment: "Line1\r\n第二行 🚀\r\nLine3"
-        // Internal RichEdit offsets: "Line1\r" = 6, "第二行 🚀" = 6 (3 CJK + space + 2-unit emoji) => [6..12]
         let re_units: Vec<u16> = "Line1\r\n第二行 🚀\r\nLine3".encode_utf16().collect();
         assert_eq!(
             extract_utf16_selection(&re_units, 6, 12, true).as_deref(),
             Some("第二行 🚀")
         );
-        // Multi-line RichEdit selection preserves \n
         assert_eq!(
             extract_utf16_selection(&re_units, 0, 12, true).as_deref(),
             Some("Line1\n第二行 🚀")
@@ -621,7 +1033,6 @@ mod tests {
         );
         assert!(win::is_win32_edit_class(edit.0));
 
-        // No selection fast path
         edit.set_sel(2, 2);
         assert_eq!(
             read_win32_edit_selection(edit.0),
@@ -631,7 +1042,6 @@ mod tests {
             }
         );
 
-        // Read-only Edit
         let ro = HiddenWindow::new("EDIT", ES_READONLY);
         ro.set_text("ReadOnly 只读文本");
         ro.set_sel(9, 13);
@@ -645,7 +1055,6 @@ mod tests {
         );
         assert!(!win::is_win32_edit_class(ro.0));
 
-        // Password Edit via ES_PASSWORD style
         let pw = HiddenWindow::new("EDIT", ES_PASSWORD);
         pw.set_text("super-secret");
         pw.set_sel(0, 12);
@@ -657,7 +1066,6 @@ mod tests {
         );
         assert!(!win::is_win32_edit_class(pw.0));
 
-        // Dynamic password char via EM_SETPASSWORDCHAR
         let dyn_pw = HiddenWindow::new("EDIT", 0);
         dyn_pw.set_text("hidden-token");
         let _ = send_msg_timeout(
@@ -665,6 +1073,7 @@ mod tests {
             EM_SETPASSWORDCHAR,
             WPARAM('*' as usize),
             LPARAM(0),
+            WIN32_MSG_TIMEOUT_MS,
         );
         dyn_pw.set_sel(0, 12);
         assert_eq!(
@@ -673,6 +1082,8 @@ mod tests {
                 class: "edit".into(),
             }
         );
+        assert!(!win::is_win32_edit_class(dyn_pw.0));
+        assert!(!win::is_win32_edit_only(dyn_pw.0));
     }
 
     #[test]
@@ -726,14 +1137,33 @@ mod tests {
 
         let iters = 500u32;
 
-        // 1. Non-Edit class fast reject (BUTTON)
+        // Measure actual pre-UIA non-Edit check overhead (GetClassNameW fast-reject).
+        let t_pre = Instant::now();
+        for _ in 0..iters {
+            assert!(
+                resolve_win32_target_probe(
+                    btn.0,
+                    TriggerKind::Drag,
+                    false,
+                    false,
+                    btn.0,
+                    btn.0,
+                    None,
+                    WIN32_MSG_TIMEOUT_MS
+                )
+                .is_none()
+            );
+        }
+        let pre_uia_non_edit_us = t_pre.elapsed().as_secs_f64() * 1_000_000.0 / f64::from(iters);
+
+        // Non-Edit class fast reject
         let t0 = Instant::now();
         for _ in 0..iters {
             assert_eq!(read_win32_edit_selection(btn.0), Win32EditRead::Unsupported);
         }
         let non_edit_us = t0.elapsed().as_secs_f64() * 1_000_000.0 / f64::from(iters);
 
-        // 2. Win32 Edit no-selection fast path
+        // Win32 Edit no-selection fast path
         edit.set_sel(2, 2);
         let t1 = Instant::now();
         for _ in 0..iters {
@@ -744,7 +1174,7 @@ mod tests {
         }
         let no_sel_us = t1.elapsed().as_secs_f64() * 1_000_000.0 / f64::from(iters);
 
-        // 3. Win32 Edit active selection read
+        // Win32 Edit active selection read
         edit.set_sel(6, 11);
         let t2 = Instant::now();
         for _ in 0..iters {
@@ -755,46 +1185,28 @@ mod tests {
         }
         let sel_us = t2.elapsed().as_secs_f64() * 1_000_000.0 / f64::from(iters);
 
-        // 4. MSAA window verdict probe
+        // MSAA window verdict probe
         let t3 = Instant::now();
         for _ in 0..iters {
             assert_eq!(probe_msaa_window(edit.0), MsaaVerdict::EditableText);
         }
         let msaa_us = t3.elapsed().as_secs_f64() * 1_000_000.0 / f64::from(iters);
 
-        println!("\n=== Item 8 A/B Comparison (Before vs After) ===");
-        println!(
-            "| Scenario                  | Before (A)                   | After (B)                                |"
-        );
-        println!(
-            "|---------------------------|------------------------------|------------------------------------------|"
-        );
-        println!(
-            "| Non-UIA Edit selection    | Falls back to Ctrl+C (~60ms) | Direct read, 0 clipboard ({sel_us:.1} us)      |"
-        );
-        println!(
-            "| ReadOnly Edit selection   | Falls back to Ctrl+C (~60ms) | Direct read, editable=false              |"
-        );
-        println!(
-            "| Password Edit (ES_PW)     | No ES_PASSWORD block         | Blocked immediately (Protected)          |"
-        );
-        println!(
-            "| Button/ScrollBar (MSAA)   | Heuristic fallback           | Blocked as NonTextChrome ({msaa_us:.1} us)     |"
-        );
-        println!(
-            "| Non-Edit fast reject      | N/A                          | {non_edit_us:.1} us avg (0 messages)               |"
-        );
-        println!(
-            "| Edit no-selection path    | N/A                          | {no_sel_us:.1} us avg (skips WM_GETTEXT)          |"
-        );
-        println!(
-            "| Modern UIA hit path       | UIA direct                   | UIA direct (+0.0 us, legacy not called)  |"
-        );
+        println!("\n=== Item 8 Latency Measurements (500 iters avg) ===");
+        println!("Pre-UIA non-Edit target check : {pre_uia_non_edit_us:.1} us");
+        println!("Non-Edit fast reject          : {non_edit_us:.1} us");
+        println!("Edit no-selection path        : {no_sel_us:.1} us");
+        println!("Edit active selection read    : {sel_us:.1} us");
+        println!("MSAA window verdict probe     : {msaa_us:.1} us");
         assert_eq!(probe_msaa_window(ro.0), MsaaVerdict::ReadOnly);
         assert_eq!(probe_msaa_window(pw.0), MsaaVerdict::Protected);
         assert_eq!(probe_msaa_window(btn.0), MsaaVerdict::NonTextChrome);
         assert_eq!(probe_msaa_window(sb.0), MsaaVerdict::NonTextChrome);
 
+        assert!(
+            pre_uia_non_edit_us < 80.0,
+            "pre-UIA non-edit check too slow: {pre_uia_non_edit_us:.2} us"
+        );
         assert!(
             non_edit_us < 50.0,
             "non-edit fast reject too slow: {non_edit_us:.2} us"
@@ -814,8 +1226,12 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "live WinForms A/B E2E test driven by MIOCLIP_AB_CONTROLS_JSON"]
+    #[ignore = "live WinForms Engine::capture A/B E2E test driven by MIOCLIP_AB_CONTROLS_JSON"]
     fn live_winforms_ab_e2e() {
+        use crate::capture::Engine;
+        use crate::hook::gesture::Trigger;
+        use crate::types::PosLevel;
+
         let json_path = std::env::var("MIOCLIP_AB_CONTROLS_JSON")
             .expect("set MIOCLIP_AB_CONTROLS_JSON to ab-controls.json");
         let raw = std::fs::read_to_string(&json_path).expect("read ab-controls.json");
@@ -823,16 +1239,11 @@ mod tests {
         let controls: Vec<serde_json::Value> =
             serde_json::from_str(raw).expect("parse ab-controls.json");
 
+        let mut engine = Engine::new();
+        engine.set_clipboard_enabled(false);
         let uia = crate::capture::uia::UiaCapture::new().expect("init UIA");
 
-        println!("\n=== LIVE WinForms A/B E2E (Clipboard Fallback OFF) ===");
-        println!(
-            "| Control            | Class | A (Before: UIA only)                          | B (After: UIA + Win32/MSAA)                              |"
-        );
-        println!(
-            "|--------------------|-------|-----------------------------------------------|----------------------------------------------------------|"
-        );
-
+        println!("\n=== LIVE WinForms Real Engine::capture A/B E2E (Clipboard OFF) ===");
         for c in &controls {
             let name = c["name"].as_str().unwrap_or("");
             let hwnd = win::to_hwnd(c["hwnd"].as_i64().unwrap_or(0) as isize);
@@ -840,109 +1251,67 @@ mod tests {
             let y = c["y"].as_i64().unwrap_or(0) as i32;
             let expected = c["expectedText"].as_str().unwrap_or("");
             let pt = Point::new(x, y);
-            let cls = win::window_class_name(hwnd).unwrap_or_default();
 
-            // Pipeline A (Before): UIA capture + old class check (no WinForms prefix, no ES_PASSWORD)
-            let ta = Instant::now();
+            // Split baseline UIA timings (capture vs point_editability).
+            let t_cap = Instant::now();
             let uia_att = uia.capture(pt);
-            let uia_text = uia_att
-                .outcome
-                .as_ref()
-                .map(|o| o.text.clone())
-                .or_else(|| uia_att.text_only.clone());
-            let old_class_edit = (cls == "edit" || cls.starts_with("richedit"))
-                && ((unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32) & ES_READONLY) == 0;
-            let a_ed = uia.point_editability(pt, true);
-            let a_us = ta.elapsed().as_secs_f64() * 1_000_000.0;
-            let a_summary = format!(
-                "text={} oldEdit={} uiaEd={a_ed:?} ({a_us:.0}us)",
-                uia_text
-                    .as_deref()
-                    .map(|t| format!("{t:?}"))
-                    .unwrap_or_else(|| "NONE".into()),
-                old_class_edit
+            let uia_cap_ms = t_cap.elapsed().as_secs_f64() * 1000.0;
+            let t_ed = Instant::now();
+            let uia_ed = uia.point_editability(pt, true);
+            let uia_ed_ms = t_ed.elapsed().as_secs_f64() * 1000.0;
+
+            let trigger = Trigger {
+                kind: TriggerKind::Drag,
+                hwnd: hwnd.0 as isize,
+                mouse_start: pt,
+                mouse_end: pt,
+                fallback_pos_level: PosLevel::MouseSingle,
+                down_cursor: 0,
+                up_cursor: 0,
+                saw_ibeam: false,
+                release_ms: 0,
+                clipboard_sequence: 0,
+            };
+            let t_eng = Instant::now();
+            let eng_res = engine.capture(&trigger, false);
+            let eng_ms = t_eng.elapsed().as_secs_f64() * 1000.0;
+
+            println!(
+                "[{name:<18}] UIA(cap={uia_cap_ms:.1}ms, ed={uia_ed_ms:.1}ms -> {uia_ed:?}, pw={}) | Engine::capture({eng_ms:.1}ms) -> {:?}",
+                uia_att.is_password,
+                eng_res.as_ref().map(|s| (&s.text, s.is_editable, s.method))
             );
 
-            // Pipeline B (After): matches real Engine::capture flow:
-            //   1. Pre-UIA Win32 password check (never leaks "●●●●●●●●●●●"!)
-            //   2. UIA capture (if hit, editability checks win32_text_control_editability before point_editability)
-            //   3. Post-UIA Win32 direct read + MSAA role/state/password fallback
-            let tb = Instant::now();
-            let b_summary;
-            let b_pw = is_win32_password_control(&[hwnd]);
-            let b_win32 = if b_pw.is_none() {
-                try_capture_win32_edit(&[hwnd])
-            } else {
-                Win32EditRead::Protected { class: cls.clone() }
-            };
-            let b_msaa_pt = probe_msaa_at(pt);
-            let b_new_edit = win::is_win32_edit_class(hwnd);
-            if let Some(pw_cls) = b_pw {
-                let b_us = tb.elapsed().as_secs_f64() * 1_000_000.0;
-                b_summary =
-                    format!("BLOCKED(password:{pw_cls}) newEdit={b_new_edit} ({b_us:.0}us)");
-                assert_eq!(name, "password_edit", "unexpected password block on {name}");
-                assert!(
-                    b_us < 50_000.0,
-                    "password check too slow on {name}: {b_us:.0}us"
-                );
-            } else {
-                let b_fast_ed = win32_text_control_editability(hwnd);
-                let b_ed = match b_fast_ed {
-                    Some(v) => v,
-                    None => match b_msaa_pt {
-                        MsaaVerdict::EditableText => true,
-                        MsaaVerdict::ReadOnly
-                        | MsaaVerdict::Protected
-                        | MsaaVerdict::NonTextChrome => false,
-                        MsaaVerdict::Opaque => false,
-                    },
-                };
-                let b_us = tb.elapsed().as_secs_f64() * 1_000_000.0;
-                b_summary = format!(
-                    "win32={b_win32:?} fastEd={b_ed} msaaPt={b_msaa_pt:?} newEdit={b_new_edit} ({b_us:.0}us)"
-                );
-                match name {
-                    "normal_edit" => {
-                        assert!(
-                            matches!(&b_win32, Win32EditRead::Selected { text, is_editable: true, .. } if text == expected),
-                            "normal_edit mismatch: {b_win32:?}"
-                        );
-                        assert!(b_ed && b_new_edit, "normal_edit must be editable");
-                    }
-                    "readonly_edit" => {
-                        assert!(
-                            matches!(&b_win32, Win32EditRead::Selected { text, is_editable: false, .. } if text == expected),
-                            "readonly_edit mismatch: {b_win32:?}"
-                        );
-                        assert!(!b_ed && !b_new_edit, "readonly_edit must not be editable");
-                        assert!(
-                            b_us < 500_000.0,
-                            "readonly_edit must not stall in UIA: {b_us:.0}us"
-                        );
-                    }
-                    "password_edit" => panic!("password_edit must be blocked before UIA!"),
-                    "richedit_multiline" => {
-                        assert!(
-                            matches!(&b_win32, Win32EditRead::Selected { text, is_editable: true, .. } if text == expected),
-                            "richedit_multiline mismatch: {b_win32:?}"
-                        );
-                        assert!(b_ed, "richedit_multiline must be editable");
-                    }
-                    "button" | "scrollbar" => {
-                        assert_eq!(
-                            b_win32,
-                            Win32EditRead::Unsupported,
-                            "{name} must be Unsupported by Win32 reader"
-                        );
-                        assert!(!b_ed && b_msaa_pt == MsaaVerdict::NonTextChrome);
-                    }
-                    _ => {}
+            match name {
+                "normal_edit" => {
+                    let s = eng_res.expect("normal_edit must capture");
+                    assert_eq!(s.text, expected);
+                    assert!(s.is_editable);
                 }
+                "readonly_edit" => {
+                    let s = eng_res.expect("readonly_edit must capture");
+                    assert_eq!(s.text, expected);
+                    assert!(!s.is_editable);
+                }
+                "password_edit" => {
+                    assert!(
+                        eng_res.is_none(),
+                        "password_edit must be blocked in Engine::capture: {eng_res:?}"
+                    );
+                }
+                "richedit_multiline" => {
+                    let s = eng_res.expect("richedit_multiline must capture");
+                    assert_eq!(s.text, expected);
+                    assert!(s.is_editable);
+                }
+                "button" | "scrollbar" => {
+                    assert!(
+                        eng_res.is_none(),
+                        "{name} must not capture stale focus selection: {eng_res:?}"
+                    );
+                }
+                _ => {}
             }
-
-            let cls_short = cls.split('.').nth(1).unwrap_or(&cls);
-            println!("| {name:<18} | {cls_short:<5} | {a_summary:<45} | {b_summary:<56} |");
         }
     }
 }

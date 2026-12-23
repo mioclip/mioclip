@@ -68,6 +68,9 @@ pub enum PointEditability {
     /// `Text` / OCR overlay, `Button`, or web `RootWebArea` `Document`) and
     /// confirmed it is NOT editable. Overrides `IDC_IBEAM` cursor heuristics.
     ReadOnly,
+    /// UIA positively identified a password control (`IsPassword == true`).
+    /// Must abort capture rather than returning bullets or falling back to Ctrl+C.
+    Protected,
     /// The window is opaque to UIA (e.g. WeChat DirectUI `Pane`/`Window`).
     /// The caller should fall back to cursor/Win32 heuristics.
     Opaque,
@@ -117,6 +120,9 @@ pub struct UiaAttempt {
     /// Whether the focused element (or its non-Document/Window ancestors) was already
     /// observed as editable during the UIA capture pass, avoiding redundant COM walks.
     pub focused_editable: Option<bool>,
+    /// Whether UIA reported `IsPassword == true` on the target or its control ancestors.
+    /// Must abort the entire capture pipeline without returning bullets or falling back.
+    pub is_password: bool,
 }
 
 /// What one text range yielded.
@@ -125,6 +131,8 @@ pub(super) enum RangeRead {
     Located(Box<UiaOutcome>),
     /// Text, but nowhere to put the bar.
     TextOnly(String),
+    /// Target element is a password control (`IsPassword == true`).
+    Protected,
     /// The element has no `TextPattern` at all. Distinct from `Nothing`: it
     /// means the app is opaque to this whole approach, not that the selection
     /// happened to be empty.
@@ -213,6 +221,10 @@ impl UiaCapture {
             return PointEditability::Opaque;
         };
 
+        if is_password_element(&element) {
+            return PointEditability::Protected;
+        }
+
         // 1. Explicitly non-editable visual / UI chrome controls (images, buttons, scrollbars, etc.)
         if is_non_editable_chrome(Some(leaf_ct)) {
             return PointEditability::ReadOnly;
@@ -255,6 +267,9 @@ impl UiaCapture {
                         doc_element = Some(parent);
                     }
                     break;
+                }
+                if is_password_element(&parent) {
+                    return PointEditability::Protected;
                 }
                 if is_element_editable(&parent) {
                     return PointEditability::Editable;
@@ -327,6 +342,9 @@ impl UiaCapture {
         ) {
             return false;
         }
+        if is_password_element(&focused) {
+            return false;
+        }
         if !is_element_editable(&focused) {
             return false;
         }
@@ -371,6 +389,15 @@ impl UiaCapture {
         let mut without_pattern = 0usize;
 
         if let Some(el) = focused.as_ref() {
+            if is_password_element(el) {
+                return UiaAttempt {
+                    control_type: focused_ct,
+                    focused_editable: Some(false),
+                    outcome: None,
+                    text_only: None,
+                    is_password: true,
+                };
+            }
             tracing::debug!(control_type = ?focused_ct, "focused element (hotkey leaf probe)");
             let probe = try_text_pattern(el, true, chain_editable);
             merge_range_editable(&mut focused_range_editable, probe.range_editable);
@@ -381,6 +408,16 @@ impl UiaCapture {
                         focused_editable: Some(outcome.is_editable),
                         outcome: Some(*outcome),
                         text_only: None,
+                        is_password: false,
+                    };
+                }
+                RangeRead::Protected => {
+                    return UiaAttempt {
+                        control_type: focused_ct,
+                        focused_editable: Some(false),
+                        outcome: None,
+                        text_only: None,
+                        is_password: true,
                     };
                 }
                 RangeRead::TextOnly(text) => focused_text_only = Some(text),
@@ -402,6 +439,16 @@ impl UiaCapture {
                         focused_editable: Some(outcome.is_editable),
                         outcome: Some(*outcome),
                         text_only: None,
+                        is_password: false,
+                    };
+                }
+                RangeRead::Protected => {
+                    return UiaAttempt {
+                        control_type: c_ct,
+                        focused_editable: Some(false),
+                        outcome: None,
+                        text_only: None,
+                        is_password: true,
                     };
                 }
                 RangeRead::TextOnly(text) => cursor_text_only = Some(text),
@@ -424,6 +471,15 @@ impl UiaCapture {
                 current = parent;
                 let ct = current.get_control_type().ok();
                 let is_doc_or_win = matches!(ct, Some(ControlType::Document | ControlType::Window));
+                if !is_doc_or_win && is_password_element(&current) {
+                    return UiaAttempt {
+                        control_type: focused_ct,
+                        focused_editable: Some(false),
+                        outcome: None,
+                        text_only: None,
+                        is_password: true,
+                    };
+                }
                 if should_probe_ancestor(is_web, ct) {
                     if !is_doc_or_win && allow_focused_edit {
                         chain_editable = chain_editable || is_element_editable(&current);
@@ -438,6 +494,16 @@ impl UiaCapture {
                                 focused_editable: Some(outcome.is_editable),
                                 outcome: Some(*outcome),
                                 text_only: None,
+                                is_password: false,
+                            };
+                        }
+                        RangeRead::Protected => {
+                            return UiaAttempt {
+                                control_type: focused_ct,
+                                focused_editable: Some(false),
+                                outcome: None,
+                                text_only: None,
+                                is_password: true,
                             };
                         }
                         RangeRead::TextOnly(text) if focused_text_only.is_none() => {
@@ -482,6 +548,7 @@ impl UiaCapture {
             outcome: None,
             text_only: focused_text_only.or(cursor_text_only),
             focused_editable,
+            is_password: false,
         }
     }
 
@@ -498,10 +565,23 @@ impl UiaCapture {
                     outcome: Some(*outcome),
                     text_only: None,
                     focused_editable: None,
+                    is_password: false,
+                };
+            }
+            RangeRead::Protected => {
+                return UiaAttempt {
+                    control_type: cursor_ct,
+                    outcome: None,
+                    text_only: None,
+                    focused_editable: Some(false),
+                    is_password: true,
                 };
             }
             RangeRead::TextOnly(text) => {
                 let mut attempt = self.at_focus();
+                if attempt.is_password {
+                    return attempt;
+                }
                 // If focus element provided geometry-located outcome, prefer it
                 if attempt.outcome.is_some() {
                     return attempt;
@@ -511,6 +591,13 @@ impl UiaCapture {
                 return attempt;
             }
             RangeRead::NoPattern | RangeRead::Nothing => {}
+        }
+
+        if should_skip_focus_fallback(cursor_ct) {
+            return UiaAttempt {
+                control_type: cursor_ct,
+                ..UiaAttempt::default()
+            };
         }
 
         let mut attempt = self.at_focus();
@@ -533,6 +620,16 @@ impl UiaCapture {
         };
         let leaf_ct = element.get_control_type().ok();
         tracing::debug!(control_type = ?leaf_ct, "element under the cursor");
+
+        if is_password_element(&element) {
+            return (
+                leaf_ct,
+                PatternProbe {
+                    read: RangeRead::Protected,
+                    range_editable: Some(false),
+                },
+            );
+        }
 
         let is_web = is_web_element(&element);
         let mut chain_editable = is_element_editable(&element);
@@ -572,6 +669,15 @@ impl UiaCapture {
             current = parent;
             let ct = current.get_control_type().ok();
             let is_doc_or_win = matches!(ct, Some(ControlType::Document | ControlType::Window));
+            if !is_doc_or_win && is_password_element(&current) {
+                return (
+                    leaf_ct,
+                    PatternProbe {
+                        read: RangeRead::Protected,
+                        range_editable: Some(false),
+                    },
+                );
+            }
             if should_probe_ancestor(is_web, ct) {
                 if !is_doc_or_win {
                     chain_editable = chain_editable || is_element_editable(&current);
@@ -625,6 +731,12 @@ impl UiaCapture {
 
         tracing::debug!(?control_type, "focused element");
 
+        if is_password_element(&focused) {
+            attempt.focused_editable = Some(false);
+            attempt.is_password = true;
+            return attempt;
+        }
+
         let allow_focused_edit = !is_non_editable_chrome(control_type);
         let mut chain_editable = allow_focused_edit && is_element_editable(&focused);
         let mut range_editable = None;
@@ -635,6 +747,11 @@ impl UiaCapture {
             RangeRead::Located(outcome) => {
                 attempt.focused_editable = Some(outcome.is_editable);
                 attempt.outcome = Some(*outcome);
+                return attempt;
+            }
+            RangeRead::Protected => {
+                attempt.focused_editable = Some(false);
+                attempt.is_password = true;
                 return attempt;
             }
             RangeRead::TextOnly(text) => attempt.text_only = Some(text),
@@ -657,6 +774,12 @@ impl UiaCapture {
             current = parent;
             let ct = current.get_control_type().ok();
             let is_doc_or_win = matches!(ct, Some(ControlType::Document | ControlType::Window));
+            if !is_doc_or_win && is_password_element(&current) {
+                attempt.focused_editable = Some(false);
+                attempt.is_password = true;
+                attempt.text_only = None;
+                return attempt;
+            }
             if should_probe_ancestor(is_web, ct) {
                 if !is_doc_or_win && allow_focused_edit {
                     chain_editable = chain_editable || is_element_editable(&current);
@@ -694,6 +817,41 @@ impl UiaCapture {
             resolve_focused_editable(!allow_focused_edit, chain_editable, range_editable);
         attempt
     }
+}
+
+fn should_skip_focus_fallback(cursor_ct: Option<ControlType>) -> bool {
+    matches!(
+        cursor_ct,
+        Some(
+            ControlType::Button
+                | ControlType::SplitButton
+                | ControlType::ScrollBar
+                | ControlType::Slider
+                | ControlType::ProgressBar
+                | ControlType::Thumb
+                | ControlType::ToolBar
+                | ControlType::Menu
+                | ControlType::MenuBar
+                | ControlType::MenuItem
+                | ControlType::Tab
+                | ControlType::TabItem
+                | ControlType::CheckBox
+                | ControlType::RadioButton
+                | ControlType::StatusBar
+                | ControlType::TitleBar
+                | ControlType::Separator
+                | ControlType::Header
+                | ControlType::HeaderItem
+        )
+    )
+}
+
+fn is_password_element(element: &UIElement) -> bool {
+    let raw: &IUIAutomationElement = element.as_ref();
+    // SAFETY: documented UIA property getter returning a BOOL.
+    unsafe { raw.CurrentIsPassword() }
+        .map(|b| b.as_bool())
+        .unwrap_or(false)
 }
 
 fn ancestor_walk_limit(is_web: bool) -> usize {
@@ -978,5 +1136,39 @@ mod tests {
         assert!(!should_probe_ancestor(true, None));
         assert!(should_probe_ancestor(true, Some(ControlType::Edit)));
         assert!(should_probe_ancestor(true, Some(ControlType::Document)));
+    }
+
+    #[test]
+    fn focus_fallback_skips_chrome_controls_but_allows_text_containers() {
+        for chrome in [
+            ControlType::Button,
+            ControlType::ScrollBar,
+            ControlType::Slider,
+            ControlType::TabItem,
+            ControlType::MenuItem,
+            ControlType::CheckBox,
+            ControlType::RadioButton,
+            ControlType::TitleBar,
+        ] {
+            assert!(
+                should_skip_focus_fallback(Some(chrome)),
+                "should skip focus fallback on {chrome:?}"
+            );
+        }
+        for allowed in [
+            ControlType::Text,
+            ControlType::Edit,
+            ControlType::Document,
+            ControlType::Pane,
+            ControlType::Window,
+            ControlType::Group,
+            ControlType::Hyperlink,
+        ] {
+            assert!(
+                !should_skip_focus_fallback(Some(allowed)),
+                "should allow focus fallback on {allowed:?}"
+            );
+        }
+        assert!(!should_skip_focus_fallback(None));
     }
 }

@@ -183,17 +183,22 @@ impl Engine {
             _ => None,
         };
 
-        let win32_candidates = win32_edit_candidates(
+        let win32_probe = legacy::resolve_win32_target_probe(
             hwnd,
-            point_hwnd,
-            start_hwnd,
-            drag_overshot_window,
+            trigger.kind,
             triggered_by_user,
+            drag_overshot_window,
+            start_hwnd,
+            point_hwnd,
+            win::focused_window_in_thread(hwnd),
+            legacy::WIN32_MSG_TIMEOUT_MS,
         );
         // Block classic Win32/WinForms/Delphi password boxes before UIA or Hold can touch them.
-        if !profile.is_browser
-            && let Some(class) = legacy::is_win32_password_control(&win32_candidates)
+        if win32_probe
+            .as_ref()
+            .is_some_and(|p| p.password == legacy::PasswordState::Protected)
         {
+            let class = win32_probe.as_ref().map(|p| p.class.as_str()).unwrap_or("");
             tracing::debug!(
                 process = %process,
                 class = %class,
@@ -209,16 +214,23 @@ impl Engine {
             return None;
         }
 
+        let effective_point_hwnd = if drag_overshot_window {
+            start_hwnd
+        } else {
+            point_hwnd
+        };
+
         // Fast path for Hold gestures: no selected text to extract.
         if trigger.kind == crate::hook::gesture::TriggerKind::Hold {
             let (is_editable, is_uia) = self.resolve_editability(
                 hwnd,
                 trigger,
                 trigger_hwnd,
-                point_hwnd,
+                effective_point_hwnd,
                 &process,
                 &profile,
                 is_ibeam,
+                win32_probe.as_ref(),
             );
 
             if !is_editable {
@@ -271,10 +283,11 @@ impl Engine {
                 hwnd,
                 trigger,
                 trigger_hwnd,
-                point_hwnd,
+                effective_point_hwnd,
                 &process,
                 &profile,
                 is_ibeam,
+                win32_probe.as_ref(),
             );
             tracing::debug!(
                 process = %process,
@@ -316,6 +329,24 @@ impl Engine {
         };
         let uia_ms = uia_started.elapsed().as_millis() as u64;
 
+        // Abort entire capture immediately if UIA reported IsPassword == true.
+        if attempt.is_password {
+            tracing::debug!(
+                process = %process,
+                triggered_by_user,
+                uia_ms,
+                "UIA reported IsPassword=true; aborting capture"
+            );
+            if crate::diag_log::is_verbose() {
+                crate::diag_log::log_entry(
+                    "DEBUG",
+                    "capture",
+                    &format!("blocked UIA password control in {uia_ms}ms"),
+                );
+            }
+            return None;
+        }
+
         let mut cached_editable: Option<(bool, u64)> = None;
         let focused_editable_hint = attempt.focused_editable;
         let mut resolve_editable = || -> (bool, u64) {
@@ -334,10 +365,11 @@ impl Engine {
                             hwnd,
                             trigger,
                             trigger_hwnd,
-                            point_hwnd,
+                            effective_point_hwnd,
                             &process,
                             &profile,
                             is_ibeam,
+                            win32_probe.as_ref(),
                         )
                         .0
                     }
@@ -347,10 +379,11 @@ impl Engine {
                     hwnd,
                     trigger,
                     trigger_hwnd,
-                    point_hwnd,
+                    effective_point_hwnd,
                     &process,
                     &profile,
                     is_ibeam,
+                    win32_probe.as_ref(),
                 )
                 .0
             };
@@ -420,10 +453,86 @@ impl Engine {
             "UIA yielded no selection; falling through"
         );
 
-        // Legacy non-UIA Win32 Edit/RichEdit direct read (zero clipboard touch, zero UIA-hit cost).
-        if !profile.uia_skip && !profile.is_browser {
+        // MSAA Protected / NonTextChrome guard runs before Win32 read, auto-copy, and clipboard fallback
+        // (including ControlType::Edit for custom non-Win32 password boxes).
+        let win32_clear = win32_probe
+            .as_ref()
+            .is_some_and(|p| p.password == legacy::PasswordState::Clear);
+        let mut msaa_blocks_fallback = false;
+        if should_probe_msaa_fallback(
+            profile.is_browser,
+            profile.uia_skip,
+            attempt.control_type,
+            win32_clear,
+        ) {
+            let probe_point = if drag_overshot_window {
+                trigger.mouse_start
+            } else {
+                trigger.mouse_end
+            };
+            let (msaa_verdict, msaa_ms) = legacy::probe_msaa_at_timeout(
+                probe_point,
+                std::time::Duration::from_millis(legacy::MSAA_TIMEOUT_MS),
+            );
+            if crate::diag_log::is_verbose() && msaa_ms >= 5 {
+                crate::diag_log::log_entry(
+                    "DEBUG",
+                    "capture",
+                    &format!("MSAA probe verdict={msaa_verdict:?} took={msaa_ms}ms"),
+                );
+            }
+            match msaa_verdict {
+                legacy::MsaaVerdict::Protected => {
+                    tracing::debug!(
+                        process = %process,
+                        msaa_ms,
+                        "MSAA reported STATE_SYSTEM_PROTECTED; aborting capture"
+                    );
+                    if crate::diag_log::is_verbose() {
+                        crate::diag_log::log_entry(
+                            "DEBUG",
+                            "capture",
+                            &format!(
+                                "blocked protected MSAA control (STATE_SYSTEM_PROTECTED) in {msaa_ms}ms"
+                            ),
+                        );
+                    }
+                    return None;
+                }
+                legacy::MsaaVerdict::NonTextChrome
+                    if !triggered_by_user
+                        && attempt.control_type
+                            != Some(uiautomation::controls::ControlType::Edit) =>
+                {
+                    tracing::debug!(
+                        process = %process,
+                        msaa_ms,
+                        "MSAA reported non-text chrome control; suppressing fallback"
+                    );
+                    if crate::diag_log::is_verbose() {
+                        crate::diag_log::log_entry(
+                            "DEBUG",
+                            "capture",
+                            &format!("suppressed fallback on MSAA NonTextChrome in {msaa_ms}ms"),
+                        );
+                    }
+                    msaa_blocks_fallback = true;
+                }
+                _ => {}
+            }
+        }
+
+        // Legacy non-UIA Win32 Edit/RichEdit direct read (reuses win32_probe; zero duplicate messages).
+        if !profile.uia_skip
+            && !profile.is_browser
+            && !msaa_blocks_fallback
+            && let Some(probe) = win32_probe.as_ref()
+        {
             let legacy_started = std::time::Instant::now();
-            let legacy_res = legacy::try_capture_win32_edit(&win32_candidates);
+            let legacy_res = legacy::read_win32_edit_selection_from_probe(
+                probe,
+                std::time::Duration::from_millis(legacy::LEGACY_TOTAL_BUDGET_MS),
+            );
             let legacy_ms = legacy_started.elapsed().as_millis() as u64;
             match legacy_res {
                 legacy::Win32EditRead::Protected { class } => {
@@ -447,11 +556,10 @@ impl Engine {
                     is_editable: ctrl_editable,
                     class,
                 } => {
-                    let is_editable = match profile.editable {
-                        EditablePolicy::Never => false,
-                        EditablePolicy::Always => true,
-                        _ => ctrl_editable,
-                    };
+                    let is_editable =
+                        resolve_win32_selected_editability(profile.editable, ctrl_editable, || {
+                            resolve_editable().0
+                        });
                     let chars = text.chars().count();
                     tracing::debug!(
                         process = %process,
@@ -489,6 +597,7 @@ impl Engine {
         // or copyOnSelect), check auto-copy only after UIA returns empty so normal UIA
         // selections pay zero wait penalty.
         if !profile.uia_skip
+            && !msaa_blocks_fallback
             && auto_copy_eligible
             && let Some(auto_ms) = profile.auto_copy_ms
             && let Some(text) = clipboard::read_auto_copy(trigger, auto_ms)
@@ -512,7 +621,7 @@ impl Engine {
             });
         }
 
-        let mut allow_synthetic_keys = if !profile.allow_ctrl_c {
+        let mut allow_synthetic_keys = if !profile.allow_ctrl_c || msaa_blocks_fallback {
             false
         } else {
             match profile.mode {
@@ -599,57 +708,6 @@ impl Engine {
                         break;
                     }
                 }
-            }
-        }
-
-        let mut msaa_blocks_deferred = false;
-        if !profile.is_browser
-            && !profile.uia_skip
-            && matches!(
-                attempt.control_type,
-                None | Some(
-                    uiautomation::controls::ControlType::Pane
-                        | uiautomation::controls::ControlType::Window
-                        | uiautomation::controls::ControlType::Custom
-                )
-            )
-        {
-            let probe_point = if drag_overshot_window {
-                trigger.mouse_start
-            } else {
-                trigger.mouse_end
-            };
-            match legacy::probe_msaa_at(probe_point) {
-                legacy::MsaaVerdict::Protected => {
-                    tracing::debug!(
-                        process = %process,
-                        "MSAA reported STATE_SYSTEM_PROTECTED; aborting capture"
-                    );
-                    if crate::diag_log::is_verbose() {
-                        crate::diag_log::log_entry(
-                            "DEBUG",
-                            "capture",
-                            "blocked protected MSAA control (STATE_SYSTEM_PROTECTED)",
-                        );
-                    }
-                    return None;
-                }
-                legacy::MsaaVerdict::NonTextChrome if !triggered_by_user => {
-                    tracing::debug!(
-                        process = %process,
-                        "MSAA reported non-text chrome control; suppressing fallback"
-                    );
-                    if crate::diag_log::is_verbose() {
-                        crate::diag_log::log_entry(
-                            "DEBUG",
-                            "capture",
-                            "suppressed fallback on MSAA NonTextChrome",
-                        );
-                    }
-                    allow_synthetic_keys = false;
-                    msaa_blocks_deferred = true;
-                }
-                _ => {}
             }
         }
 
@@ -777,7 +835,7 @@ impl Engine {
 
         if profile.allow_deferred
             && !allow_synthetic_keys
-            && !msaa_blocks_deferred
+            && !msaa_blocks_fallback
             && deferred_trigger_ok
             && !is_drag_on_scrollbar_or_control
         {
@@ -835,6 +893,7 @@ impl Engine {
         process: &str,
         profile: &EffectiveWindowProfile,
         is_ibeam: bool,
+        win32_probe: Option<&legacy::Win32ControlProbe>,
     ) -> (bool, bool) {
         match profile.editable {
             EditablePolicy::Never => (false, false),
@@ -850,6 +909,13 @@ impl Engine {
                 (matched, false)
             }
             EditablePolicy::Default | EditablePolicy::Unknown => {
+                if !profile.is_browser
+                    && let Some(probe) = win32_probe
+                    && (probe.hwnd == point_hwnd
+                        || trigger.kind == crate::hook::gesture::TriggerKind::Hold)
+                {
+                    return (probe.is_editable(), false);
+                }
                 if !profile.is_browser
                     && win::same_root_window(point_hwnd, hwnd)
                     && let Some(ed) = legacy::win32_text_control_editability(point_hwnd)
@@ -868,9 +934,15 @@ impl Engine {
                 if let Some(uia) = self.uia.as_ref() {
                     match uia.point_editability(trigger.mouse_end, is_ibeam) {
                         uia::PointEditability::Editable => (true, true),
-                        uia::PointEditability::ReadOnly => (false, false),
+                        uia::PointEditability::ReadOnly | uia::PointEditability::Protected => {
+                            (false, false)
+                        }
                         uia::PointEditability::Opaque if !profile.is_browser => {
-                            match legacy::probe_msaa_at(trigger.mouse_end) {
+                            let (verdict, _) = legacy::probe_msaa_at_timeout(
+                                trigger.mouse_end,
+                                std::time::Duration::from_millis(legacy::MSAA_TIMEOUT_MS),
+                            );
+                            match verdict {
                                 legacy::MsaaVerdict::EditableText => (true, false),
                                 legacy::MsaaVerdict::ReadOnly
                                 | legacy::MsaaVerdict::Protected
@@ -881,7 +953,11 @@ impl Engine {
                         uia::PointEditability::Opaque => (is_ibeam, false),
                     }
                 } else if !profile.is_browser {
-                    match legacy::probe_msaa_at(trigger.mouse_end) {
+                    let (verdict, _) = legacy::probe_msaa_at_timeout(
+                        trigger.mouse_end,
+                        std::time::Duration::from_millis(legacy::MSAA_TIMEOUT_MS),
+                    );
+                    match verdict {
                         legacy::MsaaVerdict::EditableText => (true, false),
                         legacy::MsaaVerdict::ReadOnly
                         | legacy::MsaaVerdict::Protected
@@ -937,30 +1013,36 @@ impl Default for Engine {
 
 const MIN_INTERIOR_PROBE_DISTANCE_SQ: i64 = 16 * 16;
 
-fn win32_edit_candidates(
-    hwnd: windows::Win32::Foundation::HWND,
-    point_hwnd: windows::Win32::Foundation::HWND,
-    start_hwnd: windows::Win32::Foundation::HWND,
-    drag_overshot_window: bool,
-    triggered_by_user: bool,
-) -> [windows::Win32::Foundation::HWND; 2] {
-    let focused_cand =
-        win::focused_window_in_thread(hwnd).filter(|&h| win::same_root_window(h, hwnd));
-    let point_cand = if drag_overshot_window {
-        (!start_hwnd.is_invalid() && win::same_root_window(start_hwnd, hwnd)).then_some(start_hwnd)
-    } else {
-        (!point_hwnd.is_invalid() && win::same_root_window(point_hwnd, hwnd)).then_some(point_hwnd)
-    };
-    if triggered_by_user {
-        [
-            focused_cand.unwrap_or_default(),
-            point_cand.unwrap_or_default(),
-        ]
-    } else {
-        [
-            point_cand.unwrap_or_default(),
-            focused_cand.unwrap_or_default(),
-        ]
+pub(crate) fn should_probe_msaa_fallback(
+    is_browser: bool,
+    uia_skip: bool,
+    control_type: Option<uiautomation::controls::ControlType>,
+    win32_clear: bool,
+) -> bool {
+    !is_browser
+        && !uia_skip
+        && !win32_clear
+        && matches!(
+            control_type,
+            None | Some(
+                uiautomation::controls::ControlType::Edit
+                    | uiautomation::controls::ControlType::Pane
+                    | uiautomation::controls::ControlType::Window
+                    | uiautomation::controls::ControlType::Custom
+            )
+        )
+}
+
+pub(crate) fn resolve_win32_selected_editability(
+    policy: EditablePolicy,
+    ctrl_editable: bool,
+    fallback: impl FnOnce() -> bool,
+) -> bool {
+    match policy {
+        EditablePolicy::Never => false,
+        EditablePolicy::Always => true,
+        EditablePolicy::Default | EditablePolicy::Unknown => ctrl_editable,
+        EditablePolicy::Win32EditOnly | EditablePolicy::ClientCursors => fallback(),
     }
 }
 
@@ -1086,6 +1168,74 @@ mod tests {
             Some(ControlType::Pane),
             false,
             false,
+        ));
+    }
+
+    #[test]
+    fn msaa_fallback_guard_covers_custom_edit_password_controls() {
+        assert!(should_probe_msaa_fallback(
+            false,
+            false,
+            Some(ControlType::Edit),
+            false
+        ));
+        assert!(should_probe_msaa_fallback(
+            false,
+            false,
+            Some(ControlType::Pane),
+            false
+        ));
+        assert!(!should_probe_msaa_fallback(
+            false,
+            false,
+            Some(ControlType::Edit),
+            true
+        ));
+        assert!(!should_probe_msaa_fallback(
+            true,
+            false,
+            Some(ControlType::Edit),
+            false
+        ));
+        assert!(!should_probe_msaa_fallback(
+            false,
+            true,
+            Some(ControlType::Edit),
+            false
+        ));
+    }
+
+    #[test]
+    fn win32_selected_editability_respects_client_cursors_and_win32_edit_only() {
+        assert!(!resolve_win32_selected_editability(
+            EditablePolicy::Never,
+            true,
+            || true
+        ));
+        assert!(resolve_win32_selected_editability(
+            EditablePolicy::Always,
+            false,
+            || false
+        ));
+        assert!(resolve_win32_selected_editability(
+            EditablePolicy::Default,
+            true,
+            || false
+        ));
+        assert!(!resolve_win32_selected_editability(
+            EditablePolicy::Unknown,
+            false,
+            || true
+        ));
+        assert!(!resolve_win32_selected_editability(
+            EditablePolicy::ClientCursors,
+            true,
+            || false
+        ));
+        assert!(!resolve_win32_selected_editability(
+            EditablePolicy::Win32EditOnly,
+            true,
+            || false
         ));
     }
 }

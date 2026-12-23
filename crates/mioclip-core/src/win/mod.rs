@@ -152,15 +152,16 @@ pub fn window_title(hwnd: HWND) -> String {
 }
 
 /// Checks if a Win32 control's window class itself represents a non-readonly, non-password
-/// edit/editor surface.
+/// edit/editor surface (using 3-state fail-closed password detection for standard text controls).
 pub fn is_win32_edit_class(hwnd: HWND) -> bool {
     let Some(class_lower) = window_class_name(hwnd) else {
         return false;
     };
-    let is_edit_class = crate::capture::legacy::is_win32_text_control_class(&class_lower)
-        || class_lower.contains("scintilla")
-        || class_lower.contains("editor");
-    if !is_edit_class {
+    if crate::capture::legacy::is_win32_text_control_class(&class_lower) {
+        return crate::capture::legacy::win32_text_control_editability(hwnd).unwrap_or(false);
+    }
+    let is_editor_class = class_lower.contains("scintilla") || class_lower.contains("editor");
+    if !is_editor_class {
         return false;
     }
     let style = unsafe {
@@ -177,21 +178,15 @@ pub fn is_win32_edit_class(hwnd: HWND) -> bool {
 /// Checks if a Win32 control is strictly an explicit non-readonly, non-password
 /// `Edit` / `RichEdit` (or WinForms/Delphi equivalent) input field.
 pub fn is_win32_edit_only(hwnd: HWND) -> bool {
-    let Some(class_lower) = window_class_name(hwnd) else {
-        return false;
-    };
-    if !crate::capture::legacy::is_win32_text_control_class(&class_lower) {
+    crate::capture::legacy::win32_text_control_editability(hwnd).unwrap_or(false)
+}
+
+/// Returns `true` when `child` is a descendant window of `parent`.
+pub fn is_child_window(parent: HWND, child: HWND) -> bool {
+    if parent.is_invalid() || parent.0.is_null() || child.is_invalid() || child.0.is_null() {
         return false;
     }
-    let style = unsafe {
-        windows::Win32::UI::WindowsAndMessaging::GetWindowLongW(
-            hwnd,
-            windows::Win32::UI::WindowsAndMessaging::GWL_STYLE,
-        )
-    } as u32;
-    const ES_PASSWORD: u32 = 0x0020;
-    const ES_READONLY: u32 = 0x0800;
-    (style & (ES_READONLY | ES_PASSWORD)) == 0
+    unsafe { windows::Win32::UI::WindowsAndMessaging::IsChild(parent, child) }.as_bool()
 }
 
 /// Returns the focused child window inside `hwnd`'s owning GUI thread, if any.
