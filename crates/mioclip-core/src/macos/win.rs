@@ -311,20 +311,20 @@ pub fn active_browser_url_with(
 
 /// Enable `AXEnhancedUserInterface` and `AXManualAccessibility` once per Chromium/Electron/Firefox PID
 /// so accessibility text attributes populate reliably (same strategy used by PopClip/selection-hook).
-pub fn wake_chromium_uia(hwnd: NativeWindow) {
+pub fn wake_chromium_uia(hwnd: NativeWindow) -> bool {
     let pid = hwnd.0 as i32;
     if pid <= 0 || !accessibility_trusted() {
-        return;
+        return false;
     }
     static WOKEN: OnceLock<Mutex<HashSet<i32>>> = OnceLock::new();
     let set = WOKEN.get_or_init(|| Mutex::new(HashSet::new()));
     if let Ok(mut guard) = set.lock()
         && !guard.insert(pid)
     {
-        return;
+        return false;
     }
     let Some(app_el) = CfGuard::new(unsafe { AXUIElementCreateApplication(pid) }) else {
-        return;
+        return false;
     };
     for attr_name in ["AXEnhancedUserInterface", "AXManualAccessibility"] {
         if let Some(attr) = cf_string(attr_name) {
@@ -338,6 +338,7 @@ pub fn wake_chromium_uia(hwnd: NativeWindow) {
         }
     }
     let _ = K_AX_ERROR_SUCCESS;
+    true
 }
 
 /// Standard Edit menu item queried from the foreground app's `AXMenuBar`.

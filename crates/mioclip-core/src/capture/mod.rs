@@ -636,6 +636,7 @@ impl Engine {
                             profile.suppress_non_ibeam,
                             profile.cursor_exempt,
                             profile.is_browser,
+                            attempt.chromium_cold_woke,
                         )
                 }
             }

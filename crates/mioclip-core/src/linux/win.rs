@@ -346,7 +346,9 @@ pub fn active_browser_url_with(
     None
 }
 
-pub fn wake_chromium_uia(_hwnd: NativeWindow) {}
+pub fn wake_chromium_uia(_hwnd: NativeWindow) -> bool {
+    false
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RunningApp {

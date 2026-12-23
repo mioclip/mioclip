@@ -173,6 +173,7 @@ impl ClipboardTier {
         suppress_non_ibeam: bool,
         cursor_exempt: bool,
         is_browser: bool,
+        chromium_cold_woke: bool,
     ) -> bool {
         if stood_down() {
             return false;
@@ -200,13 +201,19 @@ impl ClipboardTier {
             return cursor_exempt;
         }
 
-        // Arrow or hand: allow Chromium document/text/group controls, plus dragged links in browsers.
+        // Arrow or hand: allow Chromium document/text/group controls, dragged links in browsers,
+        // and a single cold-start browser drag fallback while Chromium's AXTree is warming up.
         matches!(
             control_type,
             Some(ControlType::Group | ControlType::Document | ControlType::Text)
         ) || (is_browser
             && trigger.kind == crate::hook::gesture::TriggerKind::Drag
-            && control_type == Some(ControlType::Hyperlink))
+            && (control_type == Some(ControlType::Hyperlink)
+                || (chromium_cold_woke
+                    && matches!(
+                        control_type,
+                        None | Some(ControlType::Pane | ControlType::Window)
+                    ))))
     }
 
     /// Make the foreground app copy its selection using the default `Ctrl+C`, and read it back.
@@ -708,10 +715,12 @@ fn should_attempt_does_not_bypass_suppress_non_ibeam_via_saw_ibeam() {
         true,
         false,
         false,
+        false,
     ));
     assert!(!ClipboardTier.should_attempt(
         &trigger,
         Some(ControlType::Button),
+        false,
         false,
         false,
         false,
@@ -749,10 +758,12 @@ fn should_attempt_allows_hyperlink_only_for_browser_drags() {
         false,
         false,
         true,
+        false,
     ));
     assert!(!ClipboardTier.should_attempt(
         &drag,
         Some(ControlType::Hyperlink),
+        false,
         false,
         false,
         false,
@@ -765,6 +776,7 @@ fn should_attempt_allows_hyperlink_only_for_browser_drags() {
         false,
         false,
         true,
+        false,
     ));
     assert!(!ClipboardTier.should_attempt(
         &drag,
@@ -773,7 +785,62 @@ fn should_attempt_allows_hyperlink_only_for_browser_drags() {
         true,
         false,
         true,
+        false,
     ));
+}
+
+#[test]
+fn should_attempt_allows_cold_chromium_browser_drag_only() {
+    use crate::hook::gesture::TriggerKind;
+    use crate::types::{Point, PosLevel};
+
+    let arrow = load_cursor(IDC_ARROW);
+    let drag = Trigger {
+        kind: TriggerKind::Drag,
+        mouse_start: Point::new(10, 10),
+        mouse_end: Point::new(220, 40),
+        fallback_pos_level: PosLevel::MouseDual,
+        hwnd: 0,
+        down_cursor: arrow,
+        up_cursor: arrow,
+        saw_ibeam: false,
+        release_ms: 0,
+        clipboard_sequence: 0,
+    };
+    let dbl = Trigger {
+        kind: TriggerKind::DoubleClick,
+        ..drag
+    };
+
+    for ct in [None, Some(ControlType::Pane), Some(ControlType::Window)] {
+        assert!(
+            ClipboardTier.should_attempt(&drag, ct, false, false, false, true, true),
+            "expected cold browser drag allowed for {ct:?}"
+        );
+        assert!(
+            !ClipboardTier.should_attempt(&drag, ct, false, false, false, true, false),
+            "expected warm browser drag blocked for {ct:?}"
+        );
+        assert!(
+            !ClipboardTier.should_attempt(&dbl, ct, false, false, false, true, true),
+            "expected double-click blocked for {ct:?}"
+        );
+        assert!(
+            !ClipboardTier.should_attempt(&drag, ct, false, false, false, false, true),
+            "expected non-browser blocked for {ct:?}"
+        );
+        assert!(
+            !ClipboardTier.should_attempt(&drag, ct, false, true, false, true, true),
+            "expected suppress_non_ibeam blocked for {ct:?}"
+        );
+    }
+
+    for chrome in [ControlType::Button, ControlType::ScrollBar] {
+        assert!(
+            !ClipboardTier.should_attempt(&drag, Some(chrome), false, false, false, true, true),
+            "expected chrome control {chrome:?} blocked even on cold wake"
+        );
+    }
 }
 
 fn sequence_number() -> u32 {

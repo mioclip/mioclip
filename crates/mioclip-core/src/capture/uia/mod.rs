@@ -123,6 +123,27 @@ pub struct UiaAttempt {
     /// Whether UIA reported `IsPassword == true` on the target or its control ancestors.
     /// Must abort the entire capture pipeline without returning bullets or falling back.
     pub is_password: bool,
+    /// Whether this capture freshly woke a previously dormant Chromium accessibility tree
+    /// and UIA still returned no selection/text after the bounded cold-start retry.
+    pub chromium_cold_woke: bool,
+}
+
+const CHROMIUM_WAKE_RETRIES: usize = 3;
+const CHROMIUM_WAKE_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(25);
+
+pub(crate) fn is_chromium_cold_miss(attempt: &UiaAttempt) -> bool {
+    attempt.outcome.is_none()
+        && attempt.text_only.is_none()
+        && !attempt.is_password
+        && matches!(
+            attempt.control_type,
+            None | Some(
+                ControlType::Pane
+                    | ControlType::Window
+                    | ControlType::Document
+                    | ControlType::Custom
+            )
+        )
 }
 
 /// What one text range yielded.
@@ -374,6 +395,41 @@ impl UiaCapture {
     ///    the mouse-drag fast path on Chromium/Electron apps without walking huge focus subtrees).
     /// 3. Otherwise (or if still unlocated), walk ancestors of the already-fetched focused element.
     pub fn capture_for_hotkey(&self, mouse: crate::types::Point, cursor_in_fg: bool) -> UiaAttempt {
+        let target_hwnd = if cursor_in_fg {
+            Some(crate::win::window_from_point(mouse))
+        } else {
+            crate::win::foreground_window()
+        };
+        let woken_now = target_hwnd.is_some_and(crate::win::wake_chromium_uia);
+        let mut attempt = self.capture_for_hotkey_once(mouse, cursor_in_fg);
+        if woken_now && is_chromium_cold_miss(&attempt) {
+            for retry in 0..CHROMIUM_WAKE_RETRIES {
+                std::thread::sleep(CHROMIUM_WAKE_RETRY_DELAY);
+                attempt = self.capture_for_hotkey_once(mouse, cursor_in_fg);
+                if !is_chromium_cold_miss(&attempt) {
+                    tracing::debug!(
+                        retry = retry + 1,
+                        "Chromium UIA hotkey retry succeeded after cold wake"
+                    );
+                    break;
+                }
+            }
+            if is_chromium_cold_miss(&attempt) {
+                attempt.chromium_cold_woke = true;
+                tracing::debug!(
+                    control_type = ?attempt.control_type,
+                    "Chromium UIA still warming up after cold wake hotkey retries"
+                );
+            }
+        }
+        attempt
+    }
+
+    fn capture_for_hotkey_once(
+        &self,
+        mouse: crate::types::Point,
+        cursor_in_fg: bool,
+    ) -> UiaAttempt {
         let focused = self
             .automation
             .get_focused_element()
@@ -396,6 +452,7 @@ impl UiaCapture {
                     outcome: None,
                     text_only: None,
                     is_password: true,
+                    chromium_cold_woke: false,
                 };
             }
             tracing::debug!(control_type = ?focused_ct, "focused element (hotkey leaf probe)");
@@ -409,6 +466,7 @@ impl UiaCapture {
                         outcome: Some(*outcome),
                         text_only: None,
                         is_password: false,
+                        chromium_cold_woke: false,
                     };
                 }
                 RangeRead::Protected => {
@@ -418,6 +476,7 @@ impl UiaCapture {
                         outcome: None,
                         text_only: None,
                         is_password: true,
+                        chromium_cold_woke: false,
                     };
                 }
                 RangeRead::TextOnly(text) => focused_text_only = Some(text),
@@ -440,6 +499,7 @@ impl UiaCapture {
                         outcome: Some(*outcome),
                         text_only: None,
                         is_password: false,
+                        chromium_cold_woke: false,
                     };
                 }
                 RangeRead::Protected => {
@@ -449,6 +509,7 @@ impl UiaCapture {
                         outcome: None,
                         text_only: None,
                         is_password: true,
+                        chromium_cold_woke: false,
                     };
                 }
                 RangeRead::TextOnly(text) => cursor_text_only = Some(text),
@@ -478,6 +539,7 @@ impl UiaCapture {
                         outcome: None,
                         text_only: None,
                         is_password: true,
+                        chromium_cold_woke: false,
                     };
                 }
                 if should_probe_ancestor(is_web, ct) {
@@ -495,6 +557,7 @@ impl UiaCapture {
                                 outcome: Some(*outcome),
                                 text_only: None,
                                 is_password: false,
+                                chromium_cold_woke: false,
                             };
                         }
                         RangeRead::Protected => {
@@ -504,6 +567,7 @@ impl UiaCapture {
                                 outcome: None,
                                 text_only: None,
                                 is_password: true,
+                                chromium_cold_woke: false,
                             };
                         }
                         RangeRead::TextOnly(text) if focused_text_only.is_none() => {
@@ -549,6 +613,7 @@ impl UiaCapture {
             text_only: focused_text_only.or(cursor_text_only),
             focused_editable,
             is_password: false,
+            chromium_cold_woke: false,
         }
     }
 
@@ -557,6 +622,53 @@ impl UiaCapture {
     ///
     /// `mouse` is where the gesture ended.
     pub fn capture(&self, mouse: crate::types::Point) -> UiaAttempt {
+        let woken_now = crate::win::wake_chromium_uia(crate::win::window_from_point(mouse));
+        let mut attempt = self.capture_once(mouse);
+        if woken_now && is_chromium_cold_miss(&attempt) {
+            for retry in 0..CHROMIUM_WAKE_RETRIES {
+                std::thread::sleep(CHROMIUM_WAKE_RETRY_DELAY);
+                attempt = self.capture_once(mouse);
+                if !is_chromium_cold_miss(&attempt) {
+                    tracing::debug!(
+                        retry = retry + 1,
+                        "Chromium UIA retry succeeded after cold wake"
+                    );
+                    if crate::diag_log::is_verbose() {
+                        crate::diag_log::log_entry(
+                            "DEBUG",
+                            "capture",
+                            &format!(
+                                "Chromium UIA cold-wake retry #{} resolved ({:?})",
+                                retry + 1,
+                                attempt.control_type
+                            ),
+                        );
+                    }
+                    break;
+                }
+            }
+            if is_chromium_cold_miss(&attempt) {
+                attempt.chromium_cold_woke = true;
+                tracing::debug!(
+                    control_type = ?attempt.control_type,
+                    "Chromium UIA still warming up after cold wake retries"
+                );
+                if crate::diag_log::is_verbose() {
+                    crate::diag_log::log_entry(
+                        "DEBUG",
+                        "capture",
+                        &format!(
+                            "Chromium UIA still cold after {CHROMIUM_WAKE_RETRIES} retries ({:?})",
+                            attempt.control_type
+                        ),
+                    );
+                }
+            }
+        }
+        attempt
+    }
+
+    fn capture_once(&self, mouse: crate::types::Point) -> UiaAttempt {
         let (cursor_ct, cursor_probe) = self.under_cursor(mouse);
         match cursor_probe.read {
             RangeRead::Located(outcome) => {
@@ -566,6 +678,7 @@ impl UiaCapture {
                     text_only: None,
                     focused_editable: None,
                     is_password: false,
+                    chromium_cold_woke: false,
                 };
             }
             RangeRead::Protected => {
@@ -575,6 +688,7 @@ impl UiaCapture {
                     text_only: None,
                     focused_editable: Some(false),
                     is_password: true,
+                    chromium_cold_woke: false,
                 };
             }
             RangeRead::TextOnly(text) => {
@@ -1170,5 +1284,56 @@ mod tests {
             );
         }
         assert!(!should_skip_focus_fallback(None));
+    }
+
+    #[test]
+    fn chromium_cold_miss_matches_only_empty_non_password_containers() {
+        for ct in [
+            None,
+            Some(ControlType::Pane),
+            Some(ControlType::Window),
+            Some(ControlType::Document),
+            Some(ControlType::Custom),
+        ] {
+            let attempt = UiaAttempt {
+                control_type: ct,
+                ..UiaAttempt::default()
+            };
+            assert!(
+                is_chromium_cold_miss(&attempt),
+                "expected cold miss for {ct:?}"
+            );
+        }
+
+        for chrome in [
+            ControlType::Button,
+            ControlType::TabItem,
+            ControlType::ScrollBar,
+            ControlType::Text,
+            ControlType::Edit,
+        ] {
+            let attempt = UiaAttempt {
+                control_type: Some(chrome),
+                ..UiaAttempt::default()
+            };
+            assert!(
+                !is_chromium_cold_miss(&attempt),
+                "expected non-cold-miss for {chrome:?}"
+            );
+        }
+
+        let with_text = UiaAttempt {
+            control_type: Some(ControlType::Pane),
+            text_only: Some("hello".into()),
+            ..UiaAttempt::default()
+        };
+        assert!(!is_chromium_cold_miss(&with_text));
+
+        let with_password = UiaAttempt {
+            control_type: Some(ControlType::Pane),
+            is_password: true,
+            ..UiaAttempt::default()
+        };
+        assert!(!is_chromium_cold_miss(&with_password));
     }
 }

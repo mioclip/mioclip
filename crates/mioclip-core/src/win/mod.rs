@@ -238,42 +238,87 @@ pub fn window_from_point(point: crate::types::Point) -> HWND {
     unsafe { windows::Win32::UI::WindowsAndMessaging::WindowFromPoint(pt) }
 }
 
+const WOKEN_CACHE_CAP: usize = 64;
+
+fn remember_woken_hwnd(
+    cache: &mut std::collections::VecDeque<isize>,
+    key: isize,
+    cap: usize,
+) -> bool {
+    if key == 0 || cap == 0 || cache.contains(&key) {
+        return false;
+    }
+    if cache.len() >= cap {
+        cache.pop_front();
+    }
+    cache.push_back(key);
+    true
+}
+
 /// Awakens a dormant Chromium/Electron accessibility provider on a window if needed.
 ///
-/// Chromium and Electron windows (such as newly opened popup windows like Feishu's
-/// Image Viewer) keep their accessibility tree dormant until a client sends
-/// `WM_GETOBJECT` (`OBJID_CLIENT`). Guarded by `LAST_WOKEN_HWND` so repeated
-/// queries against the same window cost nothing.
-pub fn wake_chromium_uia(hwnd: HWND) {
-    use std::sync::atomic::AtomicIsize;
+/// Chromium and Electron windows keep their accessibility tree dormant until a client
+/// sends `WM_GETOBJECT` (`OBJID_CLIENT`). Tracks recently woken HWNDs in a bounded FIFO
+/// cache so repeated queries against already-woken windows cost nothing. Returns `true`
+/// only when at least one previously unseen Chromium window was woken by this call.
+pub fn wake_chromium_uia(hwnd: HWND) -> bool {
+    use std::collections::VecDeque;
+    use std::sync::{Mutex, OnceLock};
     use windows::core::Interface;
 
-    static LAST_WOKEN_HWND: AtomicIsize = AtomicIsize::new(0);
+    static WOKEN_HWNDS: OnceLock<Mutex<VecDeque<isize>>> = OnceLock::new();
 
     if hwnd.is_invalid() || hwnd.0.is_null() {
-        return;
-    }
-    let key = hwnd.0 as isize;
-    if LAST_WOKEN_HWND.load(Ordering::Relaxed) == key {
-        return;
+        return false;
     }
 
-    let is_chromium = window_class_name(hwnd).is_some_and(|c| c.starts_with("chrome_"));
-    if !is_chromium {
-        return;
-    }
-
-    LAST_WOKEN_HWND.store(key, Ordering::Relaxed);
-    const OBJID_CLIENT: u32 = 0xFFFFFFFC;
-    let mut _acc: Option<windows::Win32::UI::Accessibility::IAccessible> = None;
-    let _ = unsafe {
-        windows::Win32::UI::Accessibility::AccessibleObjectFromWindow(
+    let root = unsafe {
+        windows::Win32::UI::WindowsAndMessaging::GetAncestor(
             hwnd,
-            OBJID_CLIENT,
-            &windows::Win32::UI::Accessibility::IAccessible::IID,
-            &mut _acc as *mut _ as *mut _,
+            windows::Win32::UI::WindowsAndMessaging::GA_ROOT,
         )
     };
+    let mut candidates = [Some(hwnd), None];
+    if !root.is_invalid() && !root.0.is_null() && root != hwnd {
+        candidates[1] = Some(root);
+    }
+
+    let mut to_wake = [None, None];
+    let mut wake_count = 0usize;
+    for candidate in candidates.into_iter().flatten() {
+        let is_chromium = window_class_name(candidate).is_some_and(|c| c.starts_with("chrome_"));
+        if !is_chromium {
+            continue;
+        }
+        let key = candidate.0 as isize;
+        let is_new = WOKEN_HWNDS
+            .get_or_init(|| Mutex::new(VecDeque::with_capacity(WOKEN_CACHE_CAP)))
+            .lock()
+            .map(|mut cache| remember_woken_hwnd(&mut cache, key, WOKEN_CACHE_CAP))
+            .unwrap_or(false);
+        if is_new {
+            to_wake[wake_count] = Some(candidate);
+            wake_count += 1;
+        }
+    }
+
+    if wake_count == 0 {
+        return false;
+    }
+
+    const OBJID_CLIENT: u32 = 0xFFFFFFFC;
+    for candidate in to_wake.into_iter().flatten() {
+        let mut _acc: Option<windows::Win32::UI::Accessibility::IAccessible> = None;
+        let _ = unsafe {
+            windows::Win32::UI::Accessibility::AccessibleObjectFromWindow(
+                candidate,
+                OBJID_CLIENT,
+                &windows::Win32::UI::Accessibility::IAccessible::IID,
+                &mut _acc as *mut _ as *mut _,
+            )
+        };
+    }
+    true
 }
 
 /// Converts a raw isize pointer handle to a Win32 HWND.
@@ -643,5 +688,21 @@ mod tests {
             HWND::default(),
             crate::types::Point::new(0, 0)
         ));
+    }
+
+    #[test]
+    fn test_remember_woken_hwnd_dedups_and_evicts_fifo() {
+        let mut cache = std::collections::VecDeque::new();
+        assert!(!remember_woken_hwnd(&mut cache, 0, 3));
+        assert!(remember_woken_hwnd(&mut cache, 10, 3));
+        assert!(!remember_woken_hwnd(&mut cache, 10, 3));
+        assert!(remember_woken_hwnd(&mut cache, 20, 3));
+        assert!(remember_woken_hwnd(&mut cache, 30, 3));
+        assert_eq!(cache.len(), 3);
+        assert!(!remember_woken_hwnd(&mut cache, 20, 3));
+        assert!(remember_woken_hwnd(&mut cache, 40, 3));
+        assert_eq!(cache.iter().copied().collect::<Vec<_>>(), vec![20, 30, 40]);
+        assert!(remember_woken_hwnd(&mut cache, 10, 3));
+        assert_eq!(cache.iter().copied().collect::<Vec<_>>(), vec![30, 40, 10]);
     }
 }
