@@ -18,6 +18,8 @@ use crate::{
     },
 };
 
+const SEARCH_DEBOUNCE_MS: u64 = 150;
+
 /// Shared reactive controller opening the diagnostic log modal.
 #[derive(Clone, Copy)]
 pub struct DiagnosticLogController {
@@ -415,6 +417,7 @@ where
     let min_level = signal(SharedString::from("all"));
     let scope_filter = signal(SharedString::from("all"));
     let query = signal(String::new());
+    let debounced_query = signal(String::new());
     let page = signal(DiagnosticLogPage {
         path: String::new(),
         total_bytes: 0,
@@ -428,10 +431,12 @@ where
     let copied = signal(false);
     let copy_gen = stored(0_u64);
     let poll_gen = stored(0_u64);
+    let search_gen = stored(0_u64);
     let owner = Owner::current();
 
     cleanup(move || {
         let _ = poll_gen.try_with(|g| *g += 1);
+        let _ = search_gen.try_with(|g| *g += 1);
     });
 
     let lines_memo: Memo<Rc<Vec<DiagnosticLogLine>>> =
@@ -447,7 +452,22 @@ where
             })
             .unwrap_or(0);
         if !is_open {
+            let _ = search_gen.try_with(|g| *g += 1);
+            let _ = load_err.try_set(None);
+            let _ = page.try_set(DiagnosticLogPage {
+                path: String::new(),
+                total_bytes: 0,
+                loaded_bytes: 0,
+                start_offset: 0,
+                has_more: false,
+                truncated_by_line_cap: false,
+                lines: Vec::new(),
+            });
             return;
+        }
+        let cur_query = untracked(|| query.try_get()).unwrap_or_default();
+        if untracked(|| debounced_query.try_get()).as_deref() != Some(cur_query.as_str()) {
+            let _ = debounced_query.try_set(cur_query);
         }
         let b_loop = b_poll.clone();
         let mut last_rev = b_loop.diagnostic_log_revision();
@@ -479,7 +499,7 @@ where
         let _tick = ctrl.reload_tick.get();
         let scope = scope_filter.get();
         let level = min_level.get();
-        let q = query.get();
+        let q = debounced_query.get();
         let window = max_bytes.get();
         if !is_open {
             return;
@@ -754,7 +774,36 @@ where
                         .placeholder(t_owned("搜索关键词…").to_string())
                         .value(move || query.get())
                         .on_change(move |v: &str| {
-                            query.set(v.to_owned());
+                            let next = v.to_owned();
+                            query.set(next.clone());
+                            let seq = search_gen
+                                .try_with(|g| {
+                                    *g = g.wrapping_add(1);
+                                    *g
+                                })
+                                .unwrap_or(0);
+                            if next.trim().is_empty() {
+                                debounced_query.set(String::new());
+                            } else {
+                                owner.run(|| {
+                                    spawn(async move {
+                                        timer(Duration::from_millis(SEARCH_DEBOUNCE_MS)).await;
+                                        let still_current = search_gen
+                                            .try_with(|g| *g == seq)
+                                            .unwrap_or(false)
+                                            && untracked(|| ctrl.open.try_get()).unwrap_or(false);
+                                        if still_current {
+                                            let _ = debounced_query.try_set(next);
+                                        }
+                                    });
+                                });
+                            }
+                        })
+                        .on_submit(move |v: &str| {
+                            let next = v.to_owned();
+                            let _ = search_gen.try_with(|g| *g = g.wrapping_add(1));
+                            query.set(next.clone());
+                            debounced_query.set(next);
                         }),
                 );
 

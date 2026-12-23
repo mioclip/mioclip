@@ -414,8 +414,38 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
         }
     });
 
+    let idle_trim_gen: Stored<u64> = stored(0);
+    let b_idle_trim = backend.clone();
+    let schedule_idle_trim: Rc<dyn Fn()> = Rc::new(move || {
+        if headless {
+            return;
+        }
+        let tok = idle_trim_gen
+            .try_with(|g| {
+                *g = g.wrapping_add(1);
+                *g
+            })
+            .unwrap_or(0);
+        let b_trim = b_idle_trim.clone();
+        owner.run(|| {
+            spawn(async move {
+                timer(Duration::from_millis(2500)).await;
+                let still_current = idle_trim_gen.try_with(|g| *g == tok).unwrap_or(false);
+                let idle = !untracked(|| bar_open.try_get()).unwrap_or(false)
+                    && !untracked(|| main_open.try_get()).unwrap_or(false)
+                    && pinned_windows
+                        .try_with(|wins| wins.is_empty())
+                        .unwrap_or(false);
+                if still_current && idle {
+                    b_trim.trim_memory();
+                }
+            });
+        });
+    });
+
     let refresh_show = refresh_snapshot.clone();
     let show_main: Rc<dyn Fn()> = Rc::new(move || {
+        let _ = idle_trim_gen.try_with(|g| *g = g.wrapping_add(1));
         hud.dismiss();
         refresh_show();
         if !headless && os().is_desktop() {
@@ -437,6 +467,7 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
     let close_selection_bar_immediate: Rc<dyn Fn()> = {
         let ctrl = bar_ctrl.clone();
         let stop = stop_active_bar_guard.clone();
+        let trim_after_close = schedule_idle_trim.clone();
         Rc::new(move || {
             stop();
             let _ = exiting_confirm_rev.try_with(|r| *r = None);
@@ -444,11 +475,15 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
             let _ = loading_pill_active.try_set(false);
             ctrl.cancel_exit();
             let existing = bar_win.try_with(|slot| slot.take()).flatten();
+            let had_open = existing.is_some() || untracked(|| bar_open.try_get()).unwrap_or(false);
             if let Some(wr) = existing {
                 wr.close();
             }
             let _ = result_state.try_set(None);
             let _ = bar_open.try_set(false);
+            if had_open {
+                trim_after_close();
+            }
         })
     };
 
@@ -996,6 +1031,7 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
 
                 let b_copy = b_pin.clone();
                 let b_paste = b_pin.clone();
+                let trim_pin_close = schedule_idle_trim.clone();
                 let opened = owner_pin.run(|| {
                     open_window(
                         app_window()
@@ -1007,9 +1043,15 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
                             .attributes(pin_attrs)
                             .on_open_change(move |ev| {
                                 if !ev.open {
-                                    let _ = pinned_windows.try_with(|wins| {
-                                        wins.retain(|e| e.pin_id != pin_id);
-                                    });
+                                    let became_empty = pinned_windows
+                                        .try_with(|wins| {
+                                            wins.retain(|e| e.pin_id != pin_id);
+                                            wins.is_empty()
+                                        })
+                                        .unwrap_or(false);
+                                    if became_empty {
+                                        trim_pin_close();
+                                    }
                                 }
                             })
                             .content(move || {

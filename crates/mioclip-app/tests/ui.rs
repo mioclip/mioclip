@@ -66,6 +66,7 @@ struct MockState {
     source_views: HashMap<String, ExtensionSourceView>,
     opened_extension_folders: Vec<String>,
     diag_log_path: Option<std::path::PathBuf>,
+    diag_read_count: usize,
     copied_texts: Vec<String>,
 }
 
@@ -1453,7 +1454,11 @@ impl AppBackend for MockBackend {
                 lines: Vec::new(),
             });
         };
-        mioclip_core::diag_log::read_log_tail(&path, max_bytes, min_level, scope, query)
+        mioclip_core::diag_log::read_log_tail(&path, max_bytes, min_level, scope, query).inspect(
+            |_| {
+                self.state.lock().unwrap().diag_read_count += 1;
+            },
+        )
     }
 
     fn clear_diagnostic_log(&self) -> Result<(), String> {
@@ -4960,5 +4965,56 @@ fn extension_store_custom_sources_add_edit_filter_and_delete() -> Result<(), Str
         state.lock().unwrap().snapshot.store_sources.is_empty(),
         "expected custom source to be deleted"
     );
+    Ok(())
+}
+
+#[test]
+fn diagnostic_log_modal_debounces_search_and_resets_on_close() -> Result<(), String> {
+    use mioclip_core::diag_log::{DiagLogWriter, MAX_DIAGNOSTIC_LOG_BYTES};
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("mioclip_ui_diag_debounce_{nanos}"));
+    let log_path = dir.join("diagnostic.log");
+    let mut writer = DiagLogWriter::new(log_path.clone(), MAX_DIAGNOSTIC_LOG_BYTES);
+    writer.open_fresh().unwrap();
+    writer.write_entry("INFO", "ext:cloud.translate", "normal baseline entry");
+    writer.write_entry("WARN", "ext:cloud.translate", "needle hit target entry");
+    writer.flush();
+
+    let state = MockBackend::with_sample_data();
+    state.lock().unwrap().diag_log_path = Some(log_path);
+    let driver = Arc::new(MockUpdateDriver {
+        available: Mutex::new(None),
+        installed: AtomicBool::new(false),
+    });
+
+    let mut app = start_app_with(state.clone(), driver, 4);
+    app.wait_for("id:prefs-view-diag-log")?;
+    app.press("id:prefs-view-diag-log")?;
+    app.wait_for("id:diag-log-modal")?;
+    app.wait_for("text:/normal baseline entry/")?;
+
+    // Reset counter right before typing a 6-character query.
+    state.lock().unwrap().diag_read_count = 0;
+    app.type_text("id:diag-log-search-input", "needle")?;
+    app.wait_for_gone("text:/normal baseline entry/", Duration::from_secs(2))?;
+    app.wait_for("text:/needle hit target entry/")?;
+    let reads = state.lock().unwrap().diag_read_count;
+    assert!(
+        (1..=2).contains(&reads),
+        "expected debounced search to trigger 1..=2 reads for 6 chars, got {reads}"
+    );
+
+    // Close modal (triggers cleanup of cached page) and reopen cleanly.
+    app.press("id:diag-log-close-btn")?;
+    app.wait_for_gone("id:diag-log-modal", Duration::from_secs(1))?;
+    app.press("id:prefs-view-diag-log")?;
+    app.wait_for("id:diag-log-modal")?;
+    app.wait_for("text:/needle hit target entry/")?;
+
+    let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
