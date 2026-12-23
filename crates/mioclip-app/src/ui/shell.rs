@@ -1430,7 +1430,32 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
                     bar_attrs.frame = Some(WindowFrameStyle::None);
                     bar_attrs.backdrop = Some(Backdrop::None);
                     bar_attrs.level = Some(WindowLevel::Floating);
-                    bar_attrs.pointer_events = Some(WindowPointerEvents::BoxNone);
+                    // On macOS (`nsh-platform-macos 0.11.0`), `WindowPointerEvents::BoxNone` on a
+                    // non-activating `WindowKind::Overlay` (`NshPanel`) registers global/local
+                    // `NSEventMask::MouseMoved` monitors (`box_none.rs`) that dynamically toggle
+                    // `NSWindow.setIgnoresMouseEvents(!takes)`. That toggling stalls/throttles
+                    // AppKit `NSTrackingArea` mouseMoved delivery across the overlay, causing
+                    // severe hover-highlight and tooltip-switch lag (verified via A/B tests:
+                    // inactive `WindowKind::Normal` is smooth, lag persisted with tooltips off,
+                    // and switching to `Auto` alone—without `setAcceptsMouseMovedEvents(true)`—
+                    // immediately restored smooth hover; upstream `longbridge/nsh#7360` also noted
+                    // `WindowKind::Overlay` + `BoxNone` was unverified).
+                    //
+                    // With `transparent = true` (`isOpaque = false`, `clearColor`), macOS
+                    // WindowServer natively passes clicks/hovers through fully transparent pixels
+                    // (`alpha < 0.05`), so the `BAR_PAD_*` margins stay click-through under `Auto`.
+                    // Note: do NOT omit `pointer_events` here—`WindowAttributes::for_kind(Overlay)`
+                    // defaults to `WindowPointerEvents::None` (completely unclickable).
+                    // Keep `BoxNone` on Windows/Linux where transparent margin pass-through relies
+                    // on NSH's hit-testing.
+                    #[cfg(target_os = "macos")]
+                    {
+                        bar_attrs.pointer_events = Some(WindowPointerEvents::Auto);
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        bar_attrs.pointer_events = Some(WindowPointerEvents::BoxNone);
+                    }
 
                     let stop_oc = stop_guard.clone();
                     let b_oc = b_show.clone();

@@ -560,6 +560,9 @@ mod tests {
         };
         assert!(allowed.check_window(WindowKind::Overlay, &attrs, 1).is_ok());
 
+        attrs.pointer_events = Some(WindowPointerEvents::Auto);
+        assert!(allowed.check_window(WindowKind::Overlay, &attrs, 1).is_ok());
+
         let mut pin_attrs = WindowAttributes::for_kind(WindowKind::Panel);
         pin_attrs.transparent = Some(true);
         pin_attrs.shadow = Some(false);

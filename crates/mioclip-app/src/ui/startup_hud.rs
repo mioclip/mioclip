@@ -173,7 +173,19 @@ pub fn startup_hud_window(
     attrs.frame = Some(WindowFrameStyle::None);
     attrs.backdrop = Some(Backdrop::None);
     attrs.level = Some(WindowLevel::Floating);
-    attrs.pointer_events = Some(WindowPointerEvents::BoxNone);
+    // Avoid `BoxNone` on macOS transparent `WindowKind::Overlay` (`NshPanel`) to
+    // bypass `nsh-platform-macos`'s `box_none.rs` global `MouseMoved` monitor /
+    // `ignoresMouseEvents` toggling (see `ui::shell` selection overlay note);
+    // macOS WindowServer natively passes through fully transparent pixels, while
+    // omitting `pointer_events` would fall back to `Overlay`'s `None` default.
+    #[cfg(target_os = "macos")]
+    {
+        attrs.pointer_events = Some(WindowPointerEvents::Auto);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        attrs.pointer_events = Some(WindowPointerEvents::BoxNone);
+    }
 
     app_window()
         .id("startup-hud")
