@@ -749,6 +749,48 @@ where
                         .justify_between()
                         .py_3()
                         .child(
+                            text(|| t_owned("最大显示数量"))
+                                .text_size(px(13.0))
+                                .text_color(move || theme().foreground),
+                        )
+                        .child(dynamic({
+                            let gs_mx = gs_cfb.clone();
+                            let ch_mx = ch_cfb.clone();
+                            move || {
+                                let _ = crate::i18n::language();
+                                let gs_m = gs_mx.clone();
+                                let ch_m = ch_mx.clone();
+                                untracked(move || {
+                                    apple_select(
+                                        vec![
+                                            SelectItem::new("0", t_owned("不限制")),
+                                            SelectItem::new("6", t_owned("6 个")),
+                                            SelectItem::new("8", t_owned("8 个")),
+                                            SelectItem::new("10", t_owned("10 个")),
+                                            SelectItem::new("12", t_owned("12 个")),
+                                            SelectItem::new("15", t_owned("15 个")),
+                                            SelectItem::new("20", t_owned("20 个")),
+                                        ],
+                                        move || {
+                                            SharedString::from(gs_m().bar_max_items.to_string())
+                                        },
+                                        move || t_owned("最大显示数量"),
+                                        false,
+                                        Some(140.0),
+                                        move |next| ch_m("barMaxItems", next, true),
+                                    )
+                                })
+                            }
+                        })),
+                )
+                .child(pref_divider())
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .py_3()
+                        .child(
                             text(|| t_owned("点击反馈"))
                                 .text_size(px(13.0))
                                 .text_color(move || theme().foreground),

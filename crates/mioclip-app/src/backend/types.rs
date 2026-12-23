@@ -291,6 +291,8 @@ pub struct AppSnapshot {
     #[serde(default = "default_bar_size")]
     pub bar_size: u8,
     #[serde(default)]
+    pub bar_max_items: u32,
+    #[serde(default)]
     pub ui_scale: u8,
     #[serde(default)]
     pub cloud_provider: u8,
@@ -389,6 +391,7 @@ impl Default for AppSnapshot {
             click_feedback: 1,
             tooltip_speed: 3,
             bar_size: 1,
+            bar_max_items: 0,
             ui_scale: 0,
             cloud_provider: 0,
             offset: 0,

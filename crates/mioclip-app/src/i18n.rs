@@ -363,6 +363,15 @@ fn translate_en(key: &str) -> Option<&'static str> {
         "安装中…" => "Installing…",
         "正在加载扩展商店…" => "Loading extension store…",
         "没有匹配的商店扩展" => "No matching store extensions",
+        "最大显示数量" => "Max toolbar items",
+        "不限制" => "Unlimited",
+        "6 个" => "6",
+        "8 个" => "8",
+        "10 个" => "10",
+        "12 个" => "12",
+        "15 个" => "15",
+        "20 个" => "20",
+        "更多" => "More",
         _ => return None,
     })
 }

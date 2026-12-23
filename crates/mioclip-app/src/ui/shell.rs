@@ -31,8 +31,9 @@ use crate::{
             ActionBarState, BAR_AWAY_DISMISS_DISTANCE_DIP, BAR_AWAY_DISMISS_MS, BAR_PAD_BOTTOM,
             BAR_PAD_TOP, BAR_PAD_X, BarMetrics, BarPlace, CONFIRM_PILL_MIN_WIDTH, ExitRequest,
             ExitVariant, ResultBubbleState, SelectionBarController, aabb_distance_dip,
-            compute_overlay_layout_scaled, confirm_label_for, find_menu_action,
-            overlay_visual_aabb, result_bubble_size, selection_bar_overlay,
+            collapse_overflow_actions, compute_overlay_layout_scaled, confirm_label_for,
+            find_menu_action, overlay_visual_aabb, result_bubble_size, selection_bar_overlay,
+            work_area_max_bar_width,
         },
         extensions::{ExtensionListParams, extensions_page},
         installer::InstallerController,
@@ -891,12 +892,24 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
                                 localize_menu_entries(&mut label.submenu);
                             }
                             let _ = pending_action_exit_rev.try_with(|r| *r = None);
-                            let (cur_bar_size, cur_ui_scale) = snapshot.with_untracked(|s| {
-                                (
-                                    s.bar_size,
-                                    mioclip_runtime::settings::UiScale::factor_for_u8(s.ui_scale),
-                                )
-                            });
+                            let (cur_bar_size, cur_bar_max_items, cur_ui_scale) = snapshot
+                                .with_untracked(|s| {
+                                    (
+                                        s.bar_size,
+                                        s.bar_max_items,
+                                        mioclip_runtime::settings::UiScale::factor_for_u8(
+                                            s.ui_scale,
+                                        ),
+                                    )
+                                });
+                            let metrics = BarMetrics::for_size_scaled(cur_bar_size, cur_ui_scale);
+                            let max_w = work_area_max_bar_width(next_st.work_area);
+                            next_st.labels = collapse_overflow_actions(
+                                &next_st.labels,
+                                cur_bar_max_items,
+                                max_w,
+                                metrics,
+                            );
                             let layout = compute_overlay_layout_scaled(
                                 &next_st,
                                 &[],

@@ -611,6 +611,7 @@ impl Model {
             click_feedback: self.prefs.click_feedback.as_u8(),
             tooltip_speed: self.prefs.tooltip_speed.as_u8(),
             bar_size: self.prefs.bar_size.as_u8(),
+            bar_max_items: self.prefs.bar_max_items,
             ui_scale: self.prefs.ui_scale.as_u8(),
             cloud_provider: self.prefs.cloud_provider.as_u8(),
             offset: self.prefs.bar_offset,
@@ -806,6 +807,13 @@ impl Model {
                     .and_then(mioclip_runtime::settings::BarSize::from_u8)
                     .ok_or("Invalid preference")?;
                 next.bar_size = size;
+            }
+            "barMaxItems" => {
+                let limit = value.parse::<u32>().map_err(|_| "Invalid preference")?;
+                if !mioclip_runtime::settings::is_valid_bar_max_items(limit) {
+                    return Err("Invalid preference".into());
+                }
+                next.bar_max_items = limit;
             }
             "uiScale" => {
                 let scale = value

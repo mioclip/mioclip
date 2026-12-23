@@ -603,7 +603,9 @@ fn find_in_entries(entries: &[MenuEntry], id: u32) -> Option<(String, Option<Str
 
 /// Resolves `(title, icon, deferred_wait)` for any top-level button or nested/dynamic menu entry.
 pub fn find_menu_action(state: &ActionBarState, id: u32) -> Option<(String, Option<String>, bool)> {
-    if let Some(top) = state.labels.get(id as usize) {
+    if let Some(top) = state.labels.get(id as usize)
+        && (!top.has_submenu || top.primary_action)
+    {
         return Some((top.title.clone(), top.icon.clone(), top.deferred_wait));
     }
     for top in &state.labels {
@@ -612,6 +614,121 @@ pub fn find_menu_action(state: &ActionBarState, id: u32) -> Option<(String, Opti
         }
     }
     None
+}
+
+/// Returns the maximum safe toolbar width inside `work_area` after screen margins.
+pub fn work_area_max_bar_width(work_area: Option<[f32; 4]>) -> Option<f32> {
+    work_area.map(|[wl, _, wr, _]| (wr - wl - 2.0 * SCREEN_MARGIN).max(160.0))
+}
+
+fn chunk_overflow_entries(
+    entries: Vec<MenuEntry>,
+    max_width: f32,
+    metrics: BarMetrics,
+    depth: usize,
+    more_label: &str,
+) -> Vec<MenuEntry> {
+    if depth >= 2 || entries.len() <= 2 || menu_bar_width_for(&entries, metrics) <= max_width {
+        return entries;
+    }
+    let more_w = metrics.icon_btn_w;
+    let mut keep = entries.len() - 1;
+    while keep > 1 && menu_bar_width_for(&entries[..keep], metrics) + more_w > max_width {
+        keep -= 1;
+    }
+    let mut head = entries[..keep].to_vec();
+    let mut tail = entries[keep..].to_vec();
+    if let Some(first) = tail.first_mut() {
+        first.separator = false;
+    }
+    let nested = chunk_overflow_entries(tail, max_width, metrics, depth + 1, more_label);
+    head.push(MenuEntry {
+        id: u32::MAX,
+        title: more_label.to_owned(),
+        icon: Some("more-horizontal".to_owned()),
+        separator: false,
+        deferred_wait: false,
+        primary_action: false,
+        children: nested,
+    });
+    head
+}
+
+/// Pure overflow folding helper accepting an explicit localized label for `...`.
+pub fn collapse_overflow_actions_with_label(
+    labels: &[ActionOffer],
+    max_items: u32,
+    max_width: Option<f32>,
+    metrics: BarMetrics,
+    more_label: &str,
+) -> Vec<ActionOffer> {
+    if labels.len() <= 1 {
+        return labels.to_vec();
+    }
+    let exceeds_count = max_items > 0 && labels.len() > max_items as usize;
+    let exceeds_width = max_width.is_some_and(|mw| bar_width_for(labels, metrics) > mw);
+    if !exceeds_count && !exceeds_width {
+        return labels.to_vec();
+    }
+    let mut keep = if max_items > 0 {
+        (max_items as usize).saturating_sub(1).min(labels.len() - 1)
+    } else {
+        labels.len() - 1
+    };
+    if let Some(mw) = max_width {
+        while keep > 1 && bar_width_for(&labels[..keep], metrics) + metrics.icon_btn_w > mw {
+            keep -= 1;
+        }
+    }
+    keep = keep.max(1);
+
+    let overflow_entries: Vec<MenuEntry> = labels[keep..]
+        .iter()
+        .enumerate()
+        .map(|(rel_idx, offer)| MenuEntry {
+            id: (keep + rel_idx) as u32,
+            title: offer.title.clone(),
+            icon: offer.icon.clone(),
+            separator: rel_idx > 0 && offer.separator,
+            deferred_wait: offer.deferred_wait,
+            primary_action: offer.primary_action,
+            children: offer.submenu.clone(),
+        })
+        .collect();
+    let submenu = if let Some(mw) = max_width {
+        chunk_overflow_entries(overflow_entries, mw, metrics, 0, more_label)
+    } else {
+        overflow_entries
+    };
+
+    let mut out = labels[..keep].to_vec();
+    out.push(ActionOffer {
+        title: more_label.to_owned(),
+        icon: Some("more-horizontal".to_owned()),
+        separator: false,
+        deferred_wait: false,
+        has_submenu: true,
+        primary_action: false,
+        submenu,
+    });
+    out
+}
+
+/// Folds overflowing toolbar items into a trailing `...` horizontal submenu when
+/// `max_items` or `max_width` is exceeded, preserving original action IDs.
+pub fn collapse_overflow_actions(
+    labels: &[ActionOffer],
+    max_items: u32,
+    max_width: Option<f32>,
+    metrics: BarMetrics,
+) -> Vec<ActionOffer> {
+    collapse_overflow_actions_with_label(
+        labels,
+        max_items,
+        max_width,
+        metrics,
+        crate::i18n::tr("更多", "More"),
+    )
 }
 
 pub fn confirm_label_for(action: Option<&ActionOffer>) -> String {
@@ -3207,5 +3324,82 @@ mod tests {
             let lo = compute_overlay_layout_scaled(&state, &[1], 1, factor);
             assert!((lo.panels[0].h - expected_h).abs() < 0.01);
         }
+    }
+
+    fn mk_offer(title: &str, icon: &str, separator: bool) -> ActionOffer {
+        ActionOffer {
+            title: title.into(),
+            icon: Some(icon.into()),
+            separator,
+            deferred_wait: false,
+            has_submenu: false,
+            primary_action: false,
+            submenu: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn overflow_collapse_count_width_and_action_lookup() {
+        let m = BarMetrics::for_size(1);
+        let six: Vec<ActionOffer> = (0..6)
+            .map(|i| mk_offer(&format!("A{i}"), "copy", false))
+            .collect();
+        // Unlimited and within width: untouched.
+        assert_eq!(
+            collapse_overflow_actions_with_label(&six, 0, Some(1000.0), m, "更多").len(),
+            6
+        );
+        // Exactly at max_items: untouched.
+        assert_eq!(
+            collapse_overflow_actions_with_label(&six, 6, Some(1000.0), m, "更多").len(),
+            6
+        );
+
+        // 7 items with max_items=6: 5 real buttons + `...` containing IDs 5 and 6.
+        let mut seven = six.clone();
+        seven.push(mk_offer("A6", "paste", false));
+        seven[5].separator = true;
+        seven[5].submenu.push(MenuEntry {
+            id: 99,
+            title: "Child".into(),
+            icon: Some("code".into()),
+            separator: false,
+            deferred_wait: false,
+            primary_action: false,
+            children: Vec::new(),
+        });
+        let collapsed = collapse_overflow_actions_with_label(&seven, 6, Some(1000.0), m, "更多");
+        assert_eq!(collapsed.len(), 6);
+        let more = &collapsed[5];
+        assert!(more.has_submenu && !more.primary_action);
+        assert_eq!(more.submenu.len(), 2);
+        assert_eq!(more.submenu[0].id, 5);
+        assert!(!more.submenu[0].separator);
+        assert_eq!(more.submenu[0].children.len(), 1);
+        assert_eq!(more.submenu[1].id, 6);
+
+        // find_menu_action must resolve ID 5 to real item "A5", not synthetic "更多".
+        let st = ActionBarState {
+            x: 0.0,
+            y: 0.0,
+            rev: 1,
+            place: BarPlace::Below,
+            labels: collapsed,
+            work_area: Some([0.0, 0.0, 1280.0, 720.0]),
+        };
+        assert_eq!(find_menu_action(&st, 5).unwrap().0, "A5");
+        assert_eq!(find_menu_action(&st, 6).unwrap().0, "A6");
+
+        // Screen-width fallback when max_items = 0.
+        let sixteen: Vec<ActionOffer> = (0..16)
+            .map(|i| mk_offer(&format!("A{i}"), "copy", false))
+            .collect();
+        let narrow = collapse_overflow_actions_with_label(&sixteen, 0, Some(220.0), m, "更多");
+        assert!(bar_width_for(&narrow, m) <= 220.0);
+        let last = narrow.last().unwrap();
+        assert!(last.has_submenu);
+        // Overflow dropdown itself chunks cleanly when wider than narrow max_width.
+        assert!(menu_bar_width_for(&last.submenu, m) <= 220.0);
+        assert!(last.submenu.last().unwrap().id == u32::MAX);
     }
 }

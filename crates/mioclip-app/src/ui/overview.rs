@@ -9,7 +9,7 @@ use crate::{
     backend::{ActionOffer, AppSnapshot, ExtensionItem},
     i18n::{english, t_owned},
     ui::{
-        action_bar::action_toolbar_preview,
+        action_bar::{BarMetrics, action_toolbar_preview, collapse_overflow_actions},
         controls::choice,
         extensions::extension_glyph,
         icons::IconName,
@@ -172,6 +172,13 @@ where
                             let cf = snap.click_feedback;
                             let ts = snap.tooltip_speed;
                             let bs = snap.bar_size;
+                            let max_items = snap.bar_max_items;
+                            let actions = collapse_overflow_actions(
+                                &actions,
+                                max_items,
+                                Some(620.0),
+                                BarMetrics::for_size(bs),
+                            );
                             if actions.is_empty() {
                                 return view()
                                     .items_center()

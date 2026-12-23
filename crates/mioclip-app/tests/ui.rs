@@ -95,6 +95,7 @@ fn sample_snapshot() -> AppSnapshot {
         click_feedback: 1,
         tooltip_speed: 2,
         bar_size: 1,
+        bar_max_items: 0,
         ui_scale: 0,
         cloud_provider: 0,
         offset: 8,
@@ -397,6 +398,7 @@ impl AppBackend for MockBackend {
             "clickFeedback" => st.snapshot.click_feedback = value.parse().unwrap_or(1),
             "tooltipSpeed" => st.snapshot.tooltip_speed = value.parse().unwrap_or(3),
             "barSize" => st.snapshot.bar_size = value.parse().unwrap_or(1),
+            "barMaxItems" => st.snapshot.bar_max_items = value.parse().unwrap_or(0),
             "uiScale" => st.snapshot.ui_scale = value.parse().unwrap_or(0),
             "cloudProvider" => st.snapshot.cloud_provider = value.parse().unwrap_or(0),
             "language" => st.snapshot.language = value.parse().unwrap_or(0),
@@ -3615,6 +3617,119 @@ fn extension_store_virtualization_and_performance_153_items() -> Result<(), Stri
     assert!(
         scrolled_cells > 0 && scrolled_cells < 40,
         "expected virtualized cell count < 40 while scrolling, got {scrolled_cells}"
+    );
+    Ok(())
+}
+
+#[test]
+fn toolbar_overflow_setting_and_dispatch() -> Result<(), String> {
+    use mioclip_app::ui::action_bar::{
+        ActionBarState, BarMetrics, BarPlace, ResultBubbleState, SelectionBarController,
+        collapse_overflow_actions_with_label, selection_bar_overlay,
+    };
+    use nsh_core::prelude::*;
+
+    // 1. Preferences dropdown updates barMaxItems cleanly.
+    let state = MockBackend::with_sample_data();
+    let driver = Arc::new(MockUpdateDriver {
+        available: Mutex::new(None),
+        installed: AtomicBool::new(false),
+    });
+    let mut prefs_app = start_app_with(state.clone(), driver, 4);
+    prefs_app.wait_for("触发与位置")?;
+    prefs_app.press("触发与位置")?;
+    prefs_app.wait_for("text:/最大显示数量/")?;
+    prefs_app.press("最大显示数量")?;
+    prefs_app.wait_for("text:/6 个/")?;
+    prefs_app.press("6 个")?;
+    prefs_app.settle();
+    {
+        let st = state.lock().unwrap();
+        assert_eq!(st.snapshot.bar_max_items, 6);
+        assert!(
+            st.changes
+                .iter()
+                .any(|(k, v, en)| k == "barMaxItems" && v == "6" && *en),
+            "expected barMaxItems change, got {:?}",
+            st.changes
+        );
+    }
+
+    // 2. Overlay collapses 8 actions into 5 + `...` and dispatches original ID 5.
+    let dispatched = Arc::new(Mutex::new(Vec::<u32>::new()));
+    let dispatched_ui = Arc::clone(&dispatched);
+    let raw_labels: Vec<ActionOffer> = (0..8)
+        .map(|i| ActionOffer {
+            title: format!("Action{i}"),
+            icon: Some("copy".into()),
+            separator: false,
+            deferred_wait: false,
+            has_submenu: false,
+            primary_action: false,
+            submenu: Vec::new(),
+        })
+        .collect();
+    let collapsed = collapse_overflow_actions_with_label(
+        &raw_labels,
+        6,
+        Some(800.0),
+        BarMetrics::for_size(1),
+        "更多",
+    );
+    assert_eq!(collapsed.len(), 6);
+    assert!(collapsed[5].has_submenu);
+
+    let fixture_id = register_test_fixture(move || {
+        mioclip_app::i18n::set_language(1);
+        let actions = signal(ActionBarState {
+            x: 320.0,
+            y: 120.0,
+            rev: 1,
+            place: BarPlace::Below,
+            labels: collapsed.clone(),
+            work_area: Some([0.0, 0.0, 1280.0, 720.0]),
+        });
+        let result: Signal<Option<ResultBubbleState>> = signal(None);
+        let open_path: Signal<Vec<usize>> = signal(Vec::new());
+        let ctrl = SelectionBarController::new();
+        let disp = Arc::clone(&dispatched_ui);
+        view()
+            .w(px(640.0))
+            .h(px(400.0))
+            .child(selection_bar_overlay(
+                actions,
+                result,
+                open_path,
+                ctrl,
+                || 0,
+                || 2,
+                || 1,
+                || 1.0,
+                move |idx| disp.lock().unwrap().push(idx),
+                || {},
+                |_| {},
+                |_| {},
+                || {},
+            ))
+            .into_element()
+    });
+
+    let mut overlay_app =
+        Headless::start(desktop_config(windowed_root_with::<TestHost>(move || {
+            TestHostProps { id: fixture_id }
+        })))
+        .expect("start overflow overlay fixture");
+    overlay_app.wait_for("label:更多")?;
+    overlay_app.hover("label:更多")?;
+    overlay_app.wait_for("id:dropdown-panel-0")?;
+    overlay_app.wait_for("id:menu-item-5")?;
+    overlay_app.press("id:menu-item-5")?;
+    overlay_app.settle();
+
+    assert_eq!(
+        *dispatched.lock().unwrap(),
+        vec![5],
+        "clicking first overflow item should dispatch original action ID 5"
     );
     Ok(())
 }

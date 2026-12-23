@@ -893,20 +893,30 @@ mod tests {
     #[test]
     fn negative_cache_records_miss_then_upgrades_on_store() {
         let prefix = "lucide";
-        let name = "missing-unit-test-icon-xyz";
-        assert!(get_cached_svg(prefix, name).is_none());
-        let key = cache_key_pair(prefix, name);
+        let name = format!("missing-unit-test-{}", std::process::id());
+        let key = cache_key_pair(prefix, &name);
+        if let Some(dir) = icon_cache_dir() {
+            let _ = std::fs::remove_file(cache_file_path_in(&dir, prefix, &name));
+        }
+        resolved_svgs().lock().unwrap().remove(&key);
+
+        assert!(get_cached_svg(prefix, &name).is_none());
         assert_eq!(
             resolved_svgs().lock().unwrap().get(&key),
             Some(&None),
             "missing icon should be negative-cached as None"
         );
         let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M0 0h24v24H0z"/></svg>"#;
-        store_cached_svg(prefix, name, svg);
+        store_cached_svg(prefix, &name, svg);
         assert!(
-            get_cached_svg(prefix, name).is_some(),
+            get_cached_svg(prefix, &name).is_some(),
             "storing an icon should overwrite prior negative cache entry"
         );
+
+        resolved_svgs().lock().unwrap().remove(&key);
+        if let Some(dir) = icon_cache_dir() {
+            let _ = std::fs::remove_file(cache_file_path_in(&dir, prefix, &name));
+        }
     }
 
     #[test]

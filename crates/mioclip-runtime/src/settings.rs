@@ -329,6 +329,8 @@ pub struct Settings {
     pub tooltip_speed: TooltipSpeed,
     /// Toolbar display size preset: 0 = Compact (36px), 1 = Standard (40px, default), 2 = Large (44px), 3 = Extra Large (48px).
     pub bar_size: BarSize,
+    /// Maximum visible toolbar items before collapsing overflow into `...` (0 = unlimited, or 4..=30; stored in `local/locals.json`).
+    pub bar_max_items: u32,
     /// Overall UI display scale multiplier: 0 = 100% (default), 1 = 110%, 2 = 120%, 3 = 130%, 4 = 140%, 5 = 150% (stored in `local/locals.json`).
     pub ui_scale: UiScale,
     /// Selected cloud sync provider tab: 0 = WebDAV (default), 1 = S3 (stored in `local/locals.json`).
@@ -377,6 +379,7 @@ impl Default for Settings {
             click_feedback: ClickFeedback::default(),
             tooltip_speed: TooltipSpeed::default(),
             bar_size: BarSize::default(),
+            bar_max_items: 0,
             ui_scale: UiScale::default(),
             cloud_provider: CloudProvider::default(),
             extra: Map::new(),
@@ -410,6 +413,7 @@ const KNOWN: &[&str] = &[
     "click feedback",
     "tooltip speed",
     "bar size",
+    "bar max items",
     "ui scale",
     "cloud provider",
 ];
@@ -420,6 +424,15 @@ const MAX_BAR_OFFSET: i64 = 200;
 /// ordinary pauses, above 2 s nobody would wait for it.
 const MIN_HOLD_MS: u32 = 150;
 const MAX_HOLD_MS: u32 = 2_000;
+
+/// Minimum and maximum finite limits for `bar max items` (`0` means unlimited).
+pub const BAR_MAX_ITEMS_MIN: u32 = 4;
+pub const BAR_MAX_ITEMS_MAX: u32 = 30;
+
+/// Returns whether `v` is a valid `bar max items` value (`0` = unlimited, or `4..=30`).
+pub fn is_valid_bar_max_items(v: u32) -> bool {
+    v == 0 || (BAR_MAX_ITEMS_MIN..=BAR_MAX_ITEMS_MAX).contains(&v)
+}
 
 /// Special value indicating an extension should force-display its text title.
 pub const CUSTOM_ICON_TEXT: &str = "text";
@@ -802,6 +815,23 @@ impl Settings {
             )),
         }
 
+        match map.get("bar max items") {
+            None => {}
+            Some(Value::Number(n)) => match n
+                .as_u64()
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|&v| is_valid_bar_max_items(v))
+            {
+                Some(limit) => settings.bar_max_items = limit,
+                None => warnings.push(format!(
+                    "\"bar max items\" should be 0 (unlimited) or {BAR_MAX_ITEMS_MIN}..={BAR_MAX_ITEMS_MAX}, found {n}; using 0"
+                )),
+            },
+            Some(other) => warnings.push(format!(
+                "\"bar max items\" should be an integer, found {other}; using 0"
+            )),
+        }
+
         match map.get("ui scale") {
             None => {}
             Some(Value::Number(n)) => match n
@@ -931,6 +961,7 @@ impl Settings {
             "click feedback": self.click_feedback.as_u8(),
             "tooltip speed": self.tooltip_speed.as_u8(),
             "bar size": self.bar_size.as_u8(),
+            "bar max items": self.bar_max_items,
             "ui scale": self.ui_scale.as_u8(),
             "cloud provider": self.cloud_provider.as_u8(),
         }) {
@@ -1559,6 +1590,7 @@ mod tests {
             "window material",
             "ui scale",
             "bar size",
+            "bar max items",
             "bar offset",
             "bar offset x",
             "hotkey",
@@ -1672,6 +1704,7 @@ mod tests {
             click_feedback: ClickFeedback::Off,
             tooltip_speed: TooltipSpeed::Fast,
             bar_size: BarSize::Large,
+            bar_max_items: 10,
             ui_scale: UiScale::Scale120,
             cloud_provider: CloudProvider::S3,
             extra: Map::new(),
@@ -2267,5 +2300,31 @@ mod legacy_migration_tests {
         assert_eq!(std::fs::read_to_string(&secrets_path).unwrap(), secrets_raw);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bar_max_items_serializes_in_locals_and_validates() {
+        let def = Settings::default();
+        assert_eq!(def.bar_max_items, 0);
+        assert_eq!(def.to_value()["bar max items"], json!(0));
+        assert!(def.sync_value().get("bar max items").is_none());
+        assert_eq!(def.local_value()["bar max items"], json!(0));
+
+        for valid in [0u32, 6, 8, 10, 12, 15, 20, 30] {
+            let (s, w) = Settings::from_value(&json!({ "bar max items": valid }));
+            assert!(w.is_empty(), "unexpected warning for {valid}: {w:?}");
+            assert_eq!(s.bar_max_items, valid);
+            assert_eq!(s.local_value()["bar max items"], json!(valid));
+            assert!(s.sync_value().get("bar max items").is_none());
+        }
+
+        for invalid in [json!(1), json!(3), json!(31), json!(99), json!("10")] {
+            let (s, w) = Settings::from_value(&json!({ "bar max items": invalid }));
+            assert_eq!(s.bar_max_items, 0);
+            assert!(
+                !w.is_empty(),
+                "expected warning for invalid bar max items: {invalid}"
+            );
+        }
     }
 }
