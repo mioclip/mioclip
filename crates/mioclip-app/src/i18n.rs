@@ -344,6 +344,25 @@ fn translate_en(key: &str) -> Option<&'static str> {
         "区域" => "Region",
         "存储桶" => "Bucket",
         "配置已保存" => "Configuration saved",
+        "已安装" => "Installed",
+        "发现扩展" => "Discover",
+        "搜索商店扩展、简介或作者" => {
+            "Search store extensions, descriptions, or authors"
+        }
+        "刷新商店索引" => "Refresh store index",
+        "在网页浏览" => "Open in browser",
+        "网页版" => "Web",
+        "作者精选" => "Editor's Picks",
+        "翻译与词典" => "Translation",
+        "搜索与 AI" => "Search & AI",
+        "文本处理" => "Text Tools",
+        "开发工具" => "Developer",
+        "购物与生活" => "Lifestyle",
+        "精选" => "Featured",
+        "安装" => "Install",
+        "安装中…" => "Installing…",
+        "正在加载扩展商店…" => "Loading extension store…",
+        "没有匹配的商店扩展" => "No matching store extensions",
         _ => return None,
     })
 }

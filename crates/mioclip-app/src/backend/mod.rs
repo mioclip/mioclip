@@ -6,6 +6,7 @@ pub mod iconify;
 pub mod install;
 pub mod protocol;
 pub mod stats;
+pub mod store;
 pub mod sub_bridge;
 
 mod types;
@@ -112,6 +113,21 @@ pub trait AppBackend: Send + Sync + 'static {
         confirm: bool,
     ) -> LocalBoxFuture<'static, Result<BatchUpdateResult, String>>;
     fn uninstall_extension(&self, id: String) -> LocalBoxFuture<'static, Result<(), String>>;
+    fn fetch_store_catalog(
+        &self,
+        force: bool,
+    ) -> LocalBoxFuture<'static, Result<StoreCatalog, String>> {
+        let _ = force;
+        Box::pin(async { Ok(StoreCatalog::default()) })
+    }
+    fn install_store_extension(
+        &self,
+        download_url: String,
+        expected_id: String,
+    ) -> LocalBoxFuture<'static, Result<StoreInstallResult, String>> {
+        let _ = (download_url, expected_id);
+        Box::pin(async { Err("Not supported".into()) })
+    }
     fn probe_subscription(
         &self,
         kind: String,
@@ -2808,6 +2824,42 @@ impl AppBackend for LiveBackend {
             blocking(move || install::uninstall(&id).map_err(|e| format!("{e:#}")))
                 .await
                 .map_err(|e| e.to_string())?
+        })
+    }
+
+    fn fetch_store_catalog(
+        &self,
+        force: bool,
+    ) -> LocalBoxFuture<'static, Result<StoreCatalog, String>> {
+        let priority = MODEL
+            .lock()
+            .unwrap()
+            .prefs
+            .extra
+            .get("update priority")
+            .and_then(|v| v.as_str())
+            .filter(|s| *s == "official")
+            .unwrap_or("mirror")
+            .to_owned();
+        Box::pin(async move {
+            blocking(move || store::fetch_catalog(force, &priority))
+                .await
+                .map_err(|e| e.to_string())?
+        })
+    }
+
+    fn install_store_extension(
+        &self,
+        download_url: String,
+        expected_id: String,
+    ) -> LocalBoxFuture<'static, Result<StoreInstallResult, String>> {
+        Box::pin(async move {
+            blocking(move || {
+                install::install_from_store(download_url, Some(expected_id))
+                    .map_err(|e| format!("{e:#}"))
+            })
+            .await
+            .map_err(|e| e.to_string())?
         })
     }
 

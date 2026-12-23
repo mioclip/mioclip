@@ -18,8 +18,9 @@ use mioclip_app::{
         BackupSummary, BatchUpdateItem, BatchUpdatePreview, BatchUpdateResult, ChoiceItem,
         CloudSyncPublicConfig, CloudTestReport, CloudUploadReport, ExtensionField, ExtensionItem,
         InstallPreview, ListSubField, LocalBoxFuture, RuleItemView, RuleSubscriptionView,
-        S3PublicConfig, SaveCloudSyncInput, SubProbePreview, SyncResult, TodayStats, UsageBucket,
-        UsageReport, UsageTriggers, WebDavPublicConfig,
+        S3PublicConfig, SaveCloudSyncInput, StoreCatalog, StoreExtensionItem, StoreInstallResult,
+        SubProbePreview, SyncResult, TodayStats, UsageBucket, UsageReport, UsageTriggers,
+        WebDavPublicConfig,
     },
     build_app_with_backend, register_test_fixture,
     updater::{AppUpdateInfo, ShellInfo, UpdateDriver, UpdateFuture, UpdateProgress},
@@ -57,6 +58,10 @@ struct MockState {
     running_all: Vec<String>,
     cloud_config: Option<CloudSyncPublicConfig>,
     cloud_ops: Vec<String>,
+    store_catalog: Vec<StoreExtensionItem>,
+    store_installed: Vec<(String, String)>,
+    store_fetch_calls: Vec<bool>,
+    store_return_stale_once: bool,
 }
 
 struct MockBackend {
@@ -832,6 +837,95 @@ impl AppBackend for MockBackend {
         st.uninstalled.push(id.clone());
         st.snapshot.extensions.retain(|e| e.id != id);
         Box::pin(async { Ok(()) })
+    }
+
+    fn fetch_store_catalog(
+        &self,
+        force: bool,
+    ) -> LocalBoxFuture<'static, Result<StoreCatalog, String>> {
+        let mut st = self.state.lock().unwrap();
+        st.store_fetch_calls.push(force);
+        let items = st.store_catalog.clone();
+        let return_stale = !force && st.store_return_stale_once;
+        if return_stale {
+            st.store_return_stale_once = false;
+        }
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(1_700_000_000);
+        Box::pin(async move {
+            Ok(StoreCatalog {
+                extensions: items,
+                from_cache: return_stale,
+                stale: return_stale,
+                fetched_at_unix: if return_stale { 1 } else { now_unix },
+            })
+        })
+    }
+
+    fn install_store_extension(
+        &self,
+        download_url: String,
+        expected_id: String,
+    ) -> LocalBoxFuture<'static, Result<StoreInstallResult, String>> {
+        let mut st = self.state.lock().unwrap();
+        st.store_installed
+            .push((download_url.clone(), expected_id.clone()));
+        let item = st
+            .store_catalog
+            .iter()
+            .find(|e| e.id == expected_id)
+            .cloned();
+        let (name, version) = match item {
+            Some(ref it) => (
+                if it.name_zh.is_empty() {
+                    it.name.clone()
+                } else {
+                    it.name_zh.clone()
+                },
+                it.version.clone(),
+            ),
+            None => (expected_id.clone(), None),
+        };
+        let updated = if let Some(ext) = st
+            .snapshot
+            .extensions
+            .iter_mut()
+            .find(|e| e.id == expected_id)
+        {
+            ext.version = version.clone();
+            ext.online = true;
+            true
+        } else {
+            st.snapshot.extensions.push(ExtensionItem {
+                version: version.clone(),
+                online: true,
+                id: expected_id.clone(),
+                name: name.clone(),
+                separator: false,
+                folder: false,
+                folder_items: Vec::new(),
+                parent_folder: None,
+                enabled: true,
+                builtin: false,
+                error: None,
+                icon: item.as_ref().map(|i| i.icon.clone()),
+                custom_icon: None,
+                default_icon: item.as_ref().map(|i| i.icon.clone()),
+                description: item.as_ref().map(|i| i.description_zh.clone()),
+                fields: Vec::new(),
+            });
+            false
+        };
+        Box::pin(async move {
+            Ok(StoreInstallResult {
+                id: expected_id,
+                name,
+                version,
+                updated,
+            })
+        })
     }
 
     fn probe_subscription(
@@ -3163,5 +3257,364 @@ fn online_icon_picker_selected_choice_hover_keeps_primary_background() -> Result
         "expected selected hovered Tabler to be blue primary, got ({r:.3}, {g:.3}, {b:.3}, {a:.3})"
     );
 
+    Ok(())
+}
+
+fn sample_store_catalog() -> Vec<StoreExtensionItem> {
+    vec![
+        StoreExtensionItem {
+            id: "com.mioclip.extension.new-tool".into(),
+            folder_name: "NewTool".into(),
+            name: "New Tool".into(),
+            name_zh: "全新工具".into(),
+            name_en: "New Tool".into(),
+            description: "Brand new featured helper".into(),
+            description_zh: "精选新工具".into(),
+            category: "text_tools".into(),
+            icon: "sparkles".into(),
+            version: Some("1.0.0".into()),
+            min_app_version: Some("0.4.0".into()),
+            author: Some("alice".into()),
+            author_url: Some("https://github.com/alice".into()),
+            featured: true,
+            featured_order: Some(0),
+            r#type: "js".into(),
+            has_options: false,
+            download_url: "https://mioclip.github.io/downloads/extensions/NewTool.mioclipextz"
+                .into(),
+        },
+        StoreExtensionItem {
+            id: "com.mioclip.extension.already".into(),
+            folder_name: "Already".into(),
+            name: "Already Installed".into(),
+            name_zh: "已装扩展".into(),
+            name_en: "Already Installed".into(),
+            description: "Already present".into(),
+            description_zh: "本地已存在".into(),
+            category: "developer".into(),
+            icon: "code".into(),
+            version: Some("1.0.0".into()),
+            min_app_version: None,
+            author: None,
+            author_url: None,
+            featured: false,
+            featured_order: None,
+            r#type: "url".into(),
+            has_options: false,
+            download_url: "https://mioclip.github.io/downloads/extensions/Already.mioclipextz"
+                .into(),
+        },
+        StoreExtensionItem {
+            id: "com.mioclip.extension.upgradable".into(),
+            folder_name: "Upgradable".into(),
+            name: "Upgradable Ext".into(),
+            name_zh: "可更新扩展".into(),
+            name_en: "Upgradable Ext".into(),
+            description: "Has a newer version".into(),
+            description_zh: "有新版本可更新".into(),
+            category: "developer".into(),
+            icon: "terminal".into(),
+            version: Some("2.0.0".into()),
+            min_app_version: None,
+            author: None,
+            author_url: None,
+            featured: false,
+            featured_order: None,
+            r#type: "js".into(),
+            has_options: false,
+            download_url: "https://mioclip.github.io/downloads/extensions/Upgradable.mioclipextz"
+                .into(),
+        },
+        StoreExtensionItem {
+            id: "com.mioclip.extension.future".into(),
+            folder_name: "Future".into(),
+            name: "Future Ext".into(),
+            name_zh: "未来版本扩展".into(),
+            name_en: "Future Ext".into(),
+            description: "Requires newer MioClip".into(),
+            description_zh: "需要更高版本主程序".into(),
+            category: "search_ai".into(),
+            icon: "globe".into(),
+            version: Some("1.0.0".into()),
+            min_app_version: Some("9.9.0".into()),
+            author: None,
+            author_url: None,
+            featured: false,
+            featured_order: None,
+            r#type: "js".into(),
+            has_options: false,
+            download_url: "https://mioclip.github.io/downloads/extensions/Future.mioclipextz"
+                .into(),
+        },
+    ]
+}
+
+fn push_installed_ext(state: &Arc<Mutex<MockState>>, id: &str, name: &str, version: &str) {
+    state
+        .lock()
+        .unwrap()
+        .snapshot
+        .extensions
+        .push(ExtensionItem {
+            version: Some(version.into()),
+            online: true,
+            id: id.into(),
+            name: name.into(),
+            separator: false,
+            folder: false,
+            folder_items: Vec::new(),
+            parent_folder: None,
+            enabled: true,
+            builtin: false,
+            error: None,
+            icon: Some("code".into()),
+            custom_icon: None,
+            default_icon: Some("code".into()),
+            description: None,
+            fields: Vec::new(),
+        });
+}
+
+#[test]
+fn extension_store_browse_filter_and_direct_install() -> Result<(), String> {
+    let state = MockBackend::with_sample_data();
+    state.lock().unwrap().store_catalog = sample_store_catalog();
+    push_installed_ext(&state, "com.mioclip.extension.already", "已装扩展", "1.0.0");
+    push_installed_ext(
+        &state,
+        "com.mioclip.extension.upgradable",
+        "可更新扩展",
+        "1.0.0",
+    );
+    let driver = Arc::new(MockUpdateDriver {
+        available: Mutex::new(None),
+        installed: AtomicBool::new(false),
+    });
+
+    let mut app = start_app_with(state.clone(), driver, 1);
+    app.wait_for("id:ext-open-store-btn")?;
+    app.press("id:ext-open-store-btn")?;
+    app.wait_for("id:extension-store")?;
+
+    app.wait_for("text:/全新工具/")?;
+    app.wait_for("text:/已装扩展/")?;
+    app.wait_for("text:/可更新扩展/")?;
+    app.wait_for("text:/未来版本扩展/")?;
+    assert!(
+        app.wait_for_gone("id:store-load-more", Duration::from_millis(200))
+            .is_ok(),
+        "virtualized store list should not render a manual Load More button"
+    );
+
+    // Filter to featured only.
+    app.press("id:store-cat-featured")?;
+    app.wait_for("text:/全新工具/")?;
+    app.wait_for_gone("text:/已装扩展/", Duration::from_secs(1))?;
+
+    // Direct one-click install (no confirmation modal).
+    app.press("安装 全新工具")?;
+    app.settle();
+    {
+        let st = state.lock().unwrap();
+        assert_eq!(st.store_installed.len(), 1);
+        assert_eq!(st.store_installed[0].1, "com.mioclip.extension.new-tool");
+    }
+    assert!(
+        app.wait_for_gone("text:/确认安装/", Duration::from_millis(500))
+            .is_ok(),
+        "direct store install should not open confirmation modal"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn extension_store_light_mode_hover_contrast() -> Result<(), String> {
+    let state = MockBackend::with_sample_data();
+    state.lock().unwrap().snapshot.appearance = 2;
+    state.lock().unwrap().store_catalog = sample_store_catalog();
+    let driver = Arc::new(MockUpdateDriver {
+        available: Mutex::new(None),
+        installed: AtomicBool::new(false),
+    });
+
+    let mut app = start_app_with(state, driver, 1);
+    app.wait_for("id:ext-open-store-btn")?;
+    app.press("id:ext-open-store-btn")?;
+    app.wait_for("id:extension-store")?;
+    app.wait_for("id:store-cat-featured")?;
+
+    let get_rgba =
+        |app: &nsh_testing::Headless, sel: &str| -> Result<(f32, f32, f32, f32), String> {
+            let st = app
+                .screen()
+                .view_style(sel)?
+                .unwrap_or_else(|| panic!("missing view_style for {sel}"));
+            let raw = st
+                .background_color
+                .unwrap_or_else(|| panic!("missing bg for {sel}: {st:?}"));
+            let c = nsh_core::Rgba::from(nsh_core::Color(raw));
+            Ok((c.r, c.g, c.b, c.a))
+        };
+
+    // Hover category pill (unselected -> selected -> re-hover) in Light mode.
+    app.hover("id:store-cat-featured")?;
+    app.settle();
+    app.press("id:store-cat-featured")?;
+    app.settle();
+    app.hover("id:store-cat-all")?;
+    app.settle();
+    app.hover("id:store-cat-featured")?;
+    app.settle();
+
+    let cat_bg = get_rgba(&app, "id:store-cat-featured")?;
+    assert!(
+        cat_bg.2 > cat_bg.0,
+        "selected featured pill in Light mode should keep blue tint on hover, got {cat_bg:?}"
+    );
+
+    app.wait_for("安装 全新工具")?;
+    let btn_id = app
+        .screen()
+        .press_target("安装 全新工具")?
+        .expect("install button press target");
+    let btn_sel = format!("view:{btn_id}");
+    app.hover(&btn_sel)?;
+    app.settle();
+    let btn_bg = get_rgba(&app, &btn_sel)?;
+    assert!(
+        btn_bg.2 > 0.85 && btn_bg.0 < 0.25,
+        "primary Install button in Light mode should stay blue on hover, got {btn_bg:?}"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn extension_store_auto_refreshes_stale_cache() -> Result<(), String> {
+    let state = MockBackend::with_sample_data();
+    {
+        let mut st = state.lock().unwrap();
+        st.store_catalog = sample_store_catalog();
+        st.store_return_stale_once = true;
+    }
+    let driver = Arc::new(MockUpdateDriver {
+        available: Mutex::new(None),
+        installed: AtomicBool::new(false),
+    });
+
+    let mut app = start_app_with(state.clone(), driver, 1);
+    app.wait_for("id:ext-open-store-btn")?;
+    app.press("id:ext-open-store-btn")?;
+    app.wait_for("text:/全新工具/")?;
+    app.settle();
+
+    let calls = state.lock().unwrap().store_fetch_calls.clone();
+    assert_eq!(
+        calls,
+        vec![false, true],
+        "expired cache should render immediately then trigger silent force=true refresh"
+    );
+    Ok(())
+}
+
+fn load_real_or_synthetic_153_items() -> Vec<StoreExtensionItem> {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../mioclip.github.io/public/downloads/extensions/index.json");
+    if let Ok(bytes) = std::fs::read(&path)
+        && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes)
+        && let Some(arr) = val.get("extensions")
+        && let Ok(items) = serde_json::from_value::<Vec<StoreExtensionItem>>(arr.clone())
+        && !items.is_empty()
+    {
+        return items;
+    }
+    (0..153)
+        .map(|i| StoreExtensionItem {
+            id: format!("com.mioclip.extension.item-{i}"),
+            folder_name: format!("Item{i}"),
+            name: format!("Item {i}"),
+            name_zh: format!("扩展条目 {i}"),
+            name_en: format!("Item {i}"),
+            description: "Synthetic item for virtualization benchmark".into(),
+            description_zh: "用于虚拟列表与滚动性能验证的示例扩展".into(),
+            category: if i % 2 == 0 {
+                "developer".into()
+            } else {
+                "text_tools".into()
+            },
+            icon: "code".into(),
+            version: Some("1.0.0".into()),
+            min_app_version: None,
+            author: None,
+            author_url: None,
+            featured: i < 11,
+            featured_order: (i < 11).then_some(i),
+            r#type: "js".into(),
+            has_options: false,
+            download_url: format!(
+                "https://mioclip.github.io/downloads/extensions/Item{i}.mioclipextz"
+            ),
+        })
+        .collect()
+}
+
+#[test]
+fn extension_store_virtualization_and_performance_153_items() -> Result<(), String> {
+    use std::time::Instant;
+
+    let catalog = load_real_or_synthetic_153_items();
+    let total_items = catalog.len();
+    let state = MockBackend::with_sample_data();
+    state.lock().unwrap().store_catalog = catalog;
+    let driver = Arc::new(MockUpdateDriver {
+        available: Mutex::new(None),
+        installed: AtomicBool::new(false),
+    });
+
+    let mut app = start_app_with(state, driver, 1);
+    app.wait_for("id:ext-open-store-btn")?;
+
+    let t_open = Instant::now();
+    app.press("id:ext-open-store-btn")?;
+    app.wait_for("id:store-card-cell")?;
+    app.settle();
+    let open_ms = t_open.elapsed().as_secs_f64() * 1000.0;
+    let initial_cells = app.screen().count("id:store-card-cell")?;
+
+    let t_scroll = Instant::now();
+    for _ in 0..3 {
+        app.scroll("id:main-scroll", nsh_core::geometry::Points(600.0))?;
+        app.settle();
+    }
+    let scroll_ms = t_scroll.elapsed().as_secs_f64() * 1000.0;
+    let scrolled_cells = app.screen().count("id:store-card-cell")?;
+
+    let t_cat = Instant::now();
+    app.press("id:store-cat-developer")?;
+    app.settle();
+    app.press("id:store-cat-featured")?;
+    app.settle();
+    app.press("id:store-cat-all")?;
+    app.settle();
+    let cat_ms = t_cat.elapsed().as_secs_f64() * 1000.0;
+
+    let t_search = Instant::now();
+    app.type_text("id:store-search", "json")?;
+    app.settle();
+    let search_cells = app.screen().count("id:store-card-cell")?;
+    let search_ms = t_search.elapsed().as_secs_f64() * 1000.0;
+
+    println!(
+        "STORE_PERF total={total_items} initial_cells={initial_cells} scrolled_cells={scrolled_cells} search_cells={search_cells} open_ms={open_ms:.1} scroll_ms={scroll_ms:.1} cat_ms={cat_ms:.1} search_ms={search_ms:.1}"
+    );
+    assert!(
+        initial_cells > 0 && initial_cells < 40,
+        "expected virtualized initial cell count < 40 for {total_items} items, got {initial_cells}"
+    );
+    assert!(
+        scrolled_cells > 0 && scrolled_cells < 40,
+        "expected virtualized cell count < 40 while scrolling, got {scrolled_cells}"
+    );
     Ok(())
 }

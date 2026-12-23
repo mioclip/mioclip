@@ -15,7 +15,8 @@ use crate::{
     ui::{
         action_bar::custom_text_caption,
         controls::{
-            button_tooltip, choice, modal_dialog, style_toolbar_button, toolbar_icon_button,
+            SegmentedOption, apple_segmented, button_tooltip, choice, modal_dialog,
+            style_toolbar_button, toolbar_icon_button,
         },
         icon_picker::{IconPickerState, icon_picker_dialog},
         icons::{IconName, icon, resolve_icon_name, svg_icon, valid_inline_svg},
@@ -28,9 +29,34 @@ mod list_option;
 mod options;
 mod row;
 mod settings_modal;
+mod store;
 
 use row::{RowCtx, render_extension_row};
 use settings_modal::extension_settings_modal;
+use store::{StoreViewParams, StoreViewState, store_view};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum ExtensionsViewTab {
+    #[default]
+    Installed,
+    Store,
+}
+
+impl ExtensionsViewTab {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Installed => "installed",
+            Self::Store => "store",
+        }
+    }
+
+    fn parse(s: &str) -> Self {
+        match s {
+            "store" => Self::Store,
+            _ => Self::Installed,
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum TreeDropTarget {
@@ -108,19 +134,12 @@ fn flatten_roots<'a>(
     out
 }
 
-pub fn extension_glyph(ext: &ExtensionItem, active: bool, size: f32) -> AnyElement {
-    let fallback_name = if ext.id == "mioclip.open-link" {
-        "link"
-    } else if let Some(rest) = ext.id.strip_prefix("mioclip.") {
-        rest
-    } else {
-        ext.id.as_str()
-    };
-    let raw_icon = ext
-        .icon
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or(fallback_name);
+pub(super) fn render_icon_glyph(
+    raw_icon: &str,
+    active: bool,
+    size: f32,
+    fallback_icon: IconName,
+) -> AnyElement {
     let tone = move || {
         if active {
             theme().foreground
@@ -137,19 +156,13 @@ pub fn extension_glyph(ext: &ExtensionItem, active: bool, size: f32) -> AnyEleme
             return svg_icon(svg_raw, size, tone).into_element();
         }
         crate::backend::iconify::prefetch_iconify_icon(&prefix, &name);
-        let fallback_icon = resolve_icon_name(Some(raw_icon)).unwrap_or(if ext.separator {
-            IconName::MoreHorizontal
-        } else if ext.folder {
-            IconName::Folder
-        } else {
-            IconName::Code
-        });
+        let fallback = resolve_icon_name(Some(raw_icon)).unwrap_or(fallback_icon);
         return dynamic(move || {
             let _ = crate::backend::iconify::icon_cache_revision();
             if let Some(svg_raw) = crate::backend::iconify::get_cached_svg(&prefix, &name) {
                 svg_icon(svg_raw, size, tone).into_element()
             } else {
-                icon(fallback_icon, size, 2.0, tone).into_element()
+                icon(fallback, size, 2.0, tone).into_element()
             }
         })
         .into_element();
@@ -181,6 +194,22 @@ pub fn extension_glyph(ext: &ExtensionItem, active: bool, size: f32) -> AnyEleme
             .text_color(tone)
             .into_element();
     }
+    icon(fallback_icon, size, 2.0, tone).into_element()
+}
+
+pub fn extension_glyph(ext: &ExtensionItem, active: bool, size: f32) -> AnyElement {
+    let fallback_name = if ext.id == "mioclip.open-link" {
+        "link"
+    } else if let Some(rest) = ext.id.strip_prefix("mioclip.") {
+        rest
+    } else {
+        ext.id.as_str()
+    };
+    let raw_icon = ext
+        .icon
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(fallback_name);
     let fallback_icon = if ext.separator {
         IconName::MoreHorizontal
     } else if ext.folder {
@@ -188,7 +217,7 @@ pub fn extension_glyph(ext: &ExtensionItem, active: bool, size: f32) -> AnyEleme
     } else {
         IconName::Code
     };
-    icon(fallback_icon, size, 2.0, tone).into_element()
+    render_icon_glyph(raw_icon, active, size, fallback_icon)
 }
 
 pub fn extension_source_badge(ext: &ExtensionItem) -> impl IntoElement {
@@ -270,6 +299,14 @@ pub fn extensions_page<F>(params: ExtensionListParams<F>) -> impl IntoElement
 where
     F: Fn() -> Vec<ExtensionItem> + Clone + 'static,
 {
+    let active_tab = signal(ExtensionsViewTab::Installed);
+    let store_state = StoreViewState::new();
+    let backend_store_tab = params.backend.clone();
+    let backend_store_open = params.backend.clone();
+    let backend_store_view = params.backend.clone();
+    let inst_store_view = params.installer.clone();
+    let refresh_store_view = params.on_refresh_snapshot.clone();
+
     let search = signal(String::new());
     let debounced_search = signal(String::new());
     let search_gen: Stored<u64> = stored(0);
@@ -472,230 +509,240 @@ where
     let on_change_reload = params.on_change.clone();
     let backend_folder = params.backend.clone();
 
-    let add_menu = popover()
-        .open(move || Some(add_menu_open.get()))
-        .on_open_change(move |ev: &PopoverEvent| {
-            if let PopoverEvent::OpenChange(next, _) = ev {
-                add_menu_open.set(*next);
-            }
-        })
-        .placement(Placement::Bottom)
-        .align(Align::Start)
-        .offset(px(5.0))
-        .popup_style(|s| {
-            s.rounded(px(8.0))
-                .p(px(4.0))
-                .border_1()
-                .border_color(move || theme().border)
-                .bg(move || theme().popover)
-                .shadow_lg()
-        })
-        .trigger(
-            style_toolbar_button(button())
-                .test_id("ext-add-menu")
-                .flex_row()
-                .gap(px(2.0))
-                .px_2()
-                .accessibility_label(move || Some(SharedString::from(tr("新建", "New"))))
-                .tooltip(button_tooltip(move || {
-                    SharedString::from(tr("新建", "New"))
-                }))
-                .child(icon(IconName::Plus, 15.0, 2.0, move || theme().foreground))
-                .child(icon(IconName::ChevronDown, 11.0, 1.8, move || {
-                    theme().muted_foreground
-                })),
-        )
-        .child(
-            view()
-                .gap(px(4.0))
-                .child(
-                    choice(
-                        Some(IconName::FolderPlus),
-                        move || SharedString::from(tr("新建文件夹", "New folder")),
-                        false,
-                        false,
-                        move || {
-                            add_menu_open.set(false);
-                            let (before_ids, anchor) =
-                                extensions_rc.with_untracked(|before_list| {
-                                    let ids: HashSet<String> = before_list
-                                        .iter()
-                                        .filter(|e| e.folder)
-                                        .map(|e| e.id.clone())
-                                        .collect();
-                                    let anc = selected_id.get_untracked().filter(|sid| {
-                                        before_list.iter().any(|e| {
-                                            &e.id == sid
-                                                && (e.separator || (e.enabled && e.error.is_none()))
-                                        })
-                                    });
-                                    (ids, anc)
-                                });
-                            let payload = anchor
-                                .map(|a| serde_json::json!({ "after": a }).to_string())
-                                .unwrap_or_default();
-                            on_change_folder("folderCreate", &payload, true);
-                            set_search_immediate_clear();
-                            if let Some(new_id) = extensions_rc.with_untracked(|after| {
-                                after
-                                    .iter()
-                                    .find(|e| e.folder && !before_ids.contains(&e.id))
-                                    .map(|e| e.id.clone())
-                            }) {
-                                selected_id.set(Some(new_id.clone()));
-                                reveal_id.set(Some(new_id));
-                            }
-                        },
-                    )
-                    .test_id("ext-new-folder-btn"),
-                )
-                .child(
-                    choice(
-                        Some(IconName::SeparatorVertical),
-                        move || SharedString::from(tr("新建分隔符", "New divider")),
-                        false,
-                        false,
-                        move || {
-                            add_menu_open.set(false);
-                            let (before_ids, anchor) =
-                                extensions_rc.with_untracked(|before_list| {
-                                    let ids: HashSet<String> = before_list
-                                        .iter()
-                                        .filter(|e| e.separator)
-                                        .map(|e| e.id.clone())
-                                        .collect();
-                                    let anc = selected_id.get_untracked().filter(|sid| {
-                                        before_list.iter().any(|e| {
-                                            &e.id == sid
-                                                && (e.separator || (e.enabled && e.error.is_none()))
-                                        })
-                                    });
-                                    (ids, anc)
-                                });
-                            on_change_sep("separator", anchor.as_deref().unwrap_or(""), true);
-                            set_search_immediate_clear();
-                            if let Some(new_id) = extensions_rc.with_untracked(|after| {
-                                after
-                                    .iter()
-                                    .find(|e| e.separator && !before_ids.contains(&e.id))
-                                    .map(|e| e.id.clone())
-                            }) {
-                                selected_id.set(Some(new_id.clone()));
-                                reveal_id.set(Some(new_id));
-                            }
-                        },
-                    )
-                    .test_id("ext-new-separator-btn"),
-                ),
-        );
+    let make_toolbar = move || {
+        let on_change_sep = on_change_sep.clone();
+        let on_change_folder = on_change_folder.clone();
+        let on_change_reload = on_change_reload.clone();
+        let backend_folder = backend_folder.clone();
+        let inst_bar = inst_bar.clone();
+        let inst_update_all = inst_update_all.clone();
+        let inst_update_busy = inst_update_busy.clone();
+        let backend_store_open = backend_store_open.clone();
 
-    let toolbar = view()
-        .gap(px(12.0))
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap(px(6.0))
-                .flex_wrap()
-                .child(add_menu)
-                .child(toolbar_icon_button(
-                    IconName::Folder,
-                    move || SharedString::from(tr("打开扩展目录", "Open folder")),
-                    false,
-                    move || {
-                        backend_folder.open_folder();
-                    },
-                ))
-                .child(toolbar_icon_button(
-                    IconName::CloudDownload,
-                    move || t_owned("更新所有云端扩展"),
-                    move || !has_online.get() || inst_update_busy.is_busy(),
-                    move || inst_update_all.prepare_update_all(),
-                ))
-                .child(toolbar_icon_button(
-                    IconName::RotateCcw,
-                    move || t_owned("重新加载本地扩展"),
-                    false,
-                    move || on_change_reload("refresh", "", true),
-                ))
-                .child(view().flex_1())
-                .child(inst_bar.add_popover(false))
-                .child(
-                    button()
-                        .h(px(32.0))
-                        .px_3()
-                        .rounded(px(8.0))
-                        .bg(move || theme().primary)
-                        .hover(|s| s.opacity(0.90))
-                        .active(|s| s.opacity(0.80))
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0))
-                        .accessibility_label(move || {
-                            Some(SharedString::from(tr("获取扩展", "Get extensions")))
-                        })
-                        .on_press(|| {
-                            let url = if crate::i18n::english() {
-                                "https://mioclip.github.io/extensions/"
-                            } else {
-                                "https://mioclip.github.io/zh/extensions/"
-                            };
-                            drop(open_url(url));
-                        })
-                        .child(icon(IconName::Layers, 14.0, 2.0, move || {
-                            theme().primary_foreground
-                        }))
-                        .child(
-                            text(|| SharedString::from(tr("获取扩展", "Get extensions")))
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(move || theme().primary_foreground),
-                        ),
-                ),
-        )
-        .child(
-            view().flex_row().child(
-                input()
-                    .test_id("ext-search")
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .h(px(36.0))
-                    .rounded_md()
+        let add_menu = popover()
+            .open(move || Some(add_menu_open.get()))
+            .on_open_change(move |ev: &PopoverEvent| {
+                if let PopoverEvent::OpenChange(next, _) = ev {
+                    add_menu_open.set(*next);
+                }
+            })
+            .placement(Placement::Bottom)
+            .align(Align::Start)
+            .offset(px(5.0))
+            .popup_style(|s| {
+                s.rounded(px(8.0))
+                    .p(px(4.0))
                     .border_1()
                     .border_color(move || theme().border)
-                    .bg(move || theme().card)
-                    .px_3()
-                    .text_size(px(13.0))
-                    .text_color(move || theme().foreground)
-                    .placeholder_color(Hsla::from(rgb(0x8E8E93)))
-                    .placeholder(|| t_owned("搜索名称或扩展 ID").to_string())
-                    .value(move || search.get())
-                    .on_change(move |v: &str| {
-                        let next = v.to_owned();
-                        search.set(next.clone());
-                        let seq = search_gen
-                            .try_with(|g| {
-                                *g = g.wrapping_add(1);
-                                *g
+                    .bg(move || theme().popover)
+                    .shadow_lg()
+            })
+            .trigger(
+                style_toolbar_button(button())
+                    .test_id("ext-add-menu")
+                    .flex_row()
+                    .gap(px(2.0))
+                    .px_2()
+                    .accessibility_label(move || Some(SharedString::from(tr("新建", "New"))))
+                    .tooltip(button_tooltip(move || {
+                        SharedString::from(tr("新建", "New"))
+                    }))
+                    .child(icon(IconName::Plus, 15.0, 2.0, move || theme().foreground))
+                    .child(icon(IconName::ChevronDown, 11.0, 1.8, move || {
+                        theme().muted_foreground
+                    })),
+            )
+            .child(
+                view()
+                    .gap(px(4.0))
+                    .child(
+                        choice(
+                            Some(IconName::FolderPlus),
+                            move || SharedString::from(tr("新建文件夹", "New folder")),
+                            false,
+                            false,
+                            move || {
+                                add_menu_open.set(false);
+                                let (before_ids, anchor) =
+                                    extensions_rc.with_untracked(|before_list| {
+                                        let ids: HashSet<String> = before_list
+                                            .iter()
+                                            .filter(|e| e.folder)
+                                            .map(|e| e.id.clone())
+                                            .collect();
+                                        let anc = selected_id.get_untracked().filter(|sid| {
+                                            before_list.iter().any(|e| {
+                                                &e.id == sid
+                                                    && (e.separator
+                                                        || (e.enabled && e.error.is_none()))
+                                            })
+                                        });
+                                        (ids, anc)
+                                    });
+                                let payload = anchor
+                                    .map(|a| serde_json::json!({ "after": a }).to_string())
+                                    .unwrap_or_default();
+                                on_change_folder("folderCreate", &payload, true);
+                                set_search_immediate_clear();
+                                if let Some(new_id) = extensions_rc.with_untracked(|after| {
+                                    after
+                                        .iter()
+                                        .find(|e| e.folder && !before_ids.contains(&e.id))
+                                        .map(|e| e.id.clone())
+                                }) {
+                                    selected_id.set(Some(new_id.clone()));
+                                    reveal_id.set(Some(new_id));
+                                }
+                            },
+                        )
+                        .test_id("ext-new-folder-btn"),
+                    )
+                    .child(
+                        choice(
+                            Some(IconName::SeparatorVertical),
+                            move || SharedString::from(tr("新建分隔符", "New divider")),
+                            false,
+                            false,
+                            move || {
+                                add_menu_open.set(false);
+                                let (before_ids, anchor) =
+                                    extensions_rc.with_untracked(|before_list| {
+                                        let ids: HashSet<String> = before_list
+                                            .iter()
+                                            .filter(|e| e.separator)
+                                            .map(|e| e.id.clone())
+                                            .collect();
+                                        let anc = selected_id.get_untracked().filter(|sid| {
+                                            before_list.iter().any(|e| {
+                                                &e.id == sid
+                                                    && (e.separator
+                                                        || (e.enabled && e.error.is_none()))
+                                            })
+                                        });
+                                        (ids, anc)
+                                    });
+                                on_change_sep("separator", anchor.as_deref().unwrap_or(""), true);
+                                set_search_immediate_clear();
+                                if let Some(new_id) = extensions_rc.with_untracked(|after| {
+                                    after
+                                        .iter()
+                                        .find(|e| e.separator && !before_ids.contains(&e.id))
+                                        .map(|e| e.id.clone())
+                                }) {
+                                    selected_id.set(Some(new_id.clone()));
+                                    reveal_id.set(Some(new_id));
+                                }
+                            },
+                        )
+                        .test_id("ext-new-separator-btn"),
+                    ),
+            );
+
+        view()
+            .gap(px(12.0))
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .flex_wrap()
+                    .child(add_menu)
+                    .child(toolbar_icon_button(
+                        IconName::Folder,
+                        move || SharedString::from(tr("打开扩展目录", "Open folder")),
+                        false,
+                        move || {
+                            backend_folder.open_folder();
+                        },
+                    ))
+                    .child(toolbar_icon_button(
+                        IconName::CloudDownload,
+                        move || t_owned("更新所有云端扩展"),
+                        move || !has_online.get() || inst_update_busy.is_busy(),
+                        move || inst_update_all.prepare_update_all(),
+                    ))
+                    .child(toolbar_icon_button(
+                        IconName::RotateCcw,
+                        move || t_owned("重新加载本地扩展"),
+                        false,
+                        move || on_change_reload("refresh", "", true),
+                    ))
+                    .child(view().flex_1())
+                    .child(inst_bar.add_popover(false))
+                    .child(
+                        button()
+                            .test_id("ext-open-store-btn")
+                            .h(px(32.0))
+                            .px_3()
+                            .rounded(px(8.0))
+                            .bg(move || theme().primary)
+                            .hover(|s| s.opacity(0.90))
+                            .active(|s| s.opacity(0.80))
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .accessibility_label(move || {
+                                Some(SharedString::from(tr("获取扩展", "Get extensions")))
                             })
-                            .unwrap_or(0);
-                        if next.trim().is_empty() {
-                            debounced_search.set(String::new());
-                        } else {
-                            search_owner.run(|| {
-                                spawn(async move {
-                                    timer(Duration::from_millis(50)).await;
-                                    let still_current =
-                                        search_gen.try_with(|g| *g == seq).unwrap_or(false);
-                                    if still_current {
-                                        let _ = debounced_search.try_set(next);
-                                    }
+                            .on_press(move || {
+                                active_tab.set(ExtensionsViewTab::Store);
+                                store_state.ensure_loaded(&backend_store_open);
+                            })
+                            .child(icon(IconName::Layers, 14.0, 2.0, move || {
+                                theme().primary_foreground
+                            }))
+                            .child(
+                                text(|| SharedString::from(tr("获取扩展", "Get extensions")))
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(move || theme().primary_foreground),
+                            ),
+                    ),
+            )
+            .child(
+                view().flex_row().child(
+                    input()
+                        .test_id("ext-search")
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .h(px(36.0))
+                        .rounded_md()
+                        .border_1()
+                        .border_color(move || theme().border)
+                        .bg(move || theme().card)
+                        .px_3()
+                        .text_size(px(13.0))
+                        .text_color(move || theme().foreground)
+                        .placeholder_color(Hsla::from(rgb(0x8E8E93)))
+                        .placeholder(|| t_owned("搜索名称或扩展 ID").to_string())
+                        .value(move || search.get())
+                        .on_change(move |v: &str| {
+                            let next = v.to_owned();
+                            search.set(next.clone());
+                            let seq = search_gen
+                                .try_with(|g| {
+                                    *g = g.wrapping_add(1);
+                                    *g
+                                })
+                                .unwrap_or(0);
+                            if next.trim().is_empty() {
+                                debounced_search.set(String::new());
+                            } else {
+                                search_owner.run(|| {
+                                    spawn(async move {
+                                        timer(Duration::from_millis(50)).await;
+                                        let still_current =
+                                            search_gen.try_with(|g| *g == seq).unwrap_or(false);
+                                        if still_current {
+                                            let _ = debounced_search.try_set(next);
+                                        }
+                                    });
                                 });
-                            });
-                        }
-                    }),
-            ),
-        );
+                            }
+                        }),
+                ),
+            )
+    };
 
     let backend_modal = params.backend.clone();
     let inst_modal = params.installer.clone();
@@ -830,6 +877,34 @@ where
         })
     });
 
+    let top_tabs = view()
+        .flex_row()
+        .items_center()
+        .justify_start()
+        .child(dynamic(move || {
+            let _ = crate::i18n::language();
+            let backend_sw = backend_store_tab.clone();
+            untracked(move || {
+                apple_segmented(
+                    false,
+                    Some(220.0),
+                    vec![
+                        SegmentedOption::new("installed", t_owned("已安装")),
+                        SegmentedOption::new("store", t_owned("发现扩展")),
+                    ],
+                    move || SharedString::from(active_tab.get().as_str()),
+                    || false,
+                    move |next| {
+                        let tab = ExtensionsViewTab::parse(next);
+                        active_tab.set(tab);
+                        if tab == ExtensionsViewTab::Store {
+                            store_state.ensure_loaded(&backend_sw);
+                        }
+                    },
+                )
+            })
+        }));
+
     view()
         .test_id("extension-drop")
         .min_h(px(410.0))
@@ -861,108 +936,68 @@ where
         })
         .on_file_drag_leave(move |_: &()| inst_drag_leave.hover.set(false))
         .on_file_drop(move |ev: &FileDropEvent| inst_drop.handle_dropped_uris(&ev.uris, &ev.links))
-        .child(toolbar)
+        .child(top_tabs)
+        .child(when(
+            move || active_tab.get() == ExtensionsViewTab::Installed,
+            make_toolbar,
+        ))
         .child(params.installer.status_strip())
         .child(
-            when(move || searching.get(), {
-                let drag_state = drag_state.clone();
-                let on_change_rows = on_change_rows.clone();
+            when(move || active_tab.get() == ExtensionsViewTab::Store, {
+                let backend_store_view = backend_store_view.clone();
+                let inst_store_view = inst_store_view.clone();
+                let refresh_store_view = refresh_store_view.clone();
                 move || {
-                    let drag_state = drag_state.clone();
-                    let on_change_rows = on_change_rows.clone();
-                    style_card_surface(view())
-                        .test_id("extensions-enabled")
-                        .px(px(6.0))
-                        .py(px(6.0))
-                        .gap(px(1.0))
-                        .child(
-                            when(
-                                move || search_rows.with(|r| r.is_empty()),
-                                || {
-                                    text(|| t_owned("没有匹配的扩展"))
-                                        .py_6()
-                                        .px_2()
-                                        .text_size(px(13.0))
-                                        .text_color(text_muted)
-                                },
-                            )
-                            .otherwise(move || {
-                                let drag_state = drag_state.clone();
-                                let on_change_rows = on_change_rows.clone();
-                                each(
-                                    move || search_rows.with(|r| r.as_ref().clone()),
-                                    |r: &TreeRow| r.item.id.clone(),
-                                    move |row_sig, idx_sig| {
-                                        render_extension_row(RowCtx {
-                                            row: row_sig,
-                                            row_idx: idx_sig,
-                                            rows_memo: search_rows,
-                                            all_exts_memo: extensions_rc,
-                                            by_id_memo: ext_by_id,
-                                            searchable_flat: true,
-                                            draggable: false,
-                                            picker_state,
-                                            drag_state: drag_state.clone(),
-                                            collapsed_folders,
-                                            selected_id,
-                                            reveal_id,
-                                            settings_modal_id,
-                                            drafts,
-                                            option_error,
-                                            delete_target,
-                                            on_change: on_change_rows.clone(),
-                                        })
-                                    },
-                                )
-                            }),
-                        )
+                    store_view(StoreViewParams {
+                        state: store_state,
+                        backend: backend_store_view.clone(),
+                        installer: inst_store_view.clone(),
+                        on_refresh_snapshot: refresh_store_view.clone(),
+                        ext_by_id,
+                        settings_modal_id,
+                    })
                 }
             })
-            .otherwise({
-                let drag_state = drag_state.clone();
-                let on_change_rows = on_change_rows.clone();
-                move || {
-                    let drag_en = drag_state.clone();
-                    let ch_en = on_change_rows.clone();
-                    let drag_dis = drag_state.clone();
-                    let ch_dis = on_change_rows.clone();
-                    let active_card = style_card_surface(view())
-                        .test_id("extensions-enabled")
-                        .px(px(6.0))
-                        .py(px(6.0))
-                        .child(
-                            when(
-                                move || enabled_rows.with(|r| r.is_empty()),
-                                || {
-                                    text(|| {
-                                        t_owned("暂无已启用的扩展，开启下方开关即可在工具条中使用")
-                                    })
-                                    .py_5()
-                                    .px_2()
-                                    .text_size(px(12.5))
-                                    .text_color(text_muted)
-                                },
-                            )
-                            .otherwise(move || {
-                                let drag_en = drag_en.clone();
-                                let ch_en = ch_en.clone();
-                                view()
-                                    .relative()
-                                    .gap(px(1.0))
-                                    .child(each(
-                                        move || enabled_rows.with(|r| r.as_ref().clone()),
+            .otherwise(move || {
+                when(move || searching.get(), {
+                    let drag_state = drag_state.clone();
+                    let on_change_rows = on_change_rows.clone();
+                    move || {
+                        let drag_state = drag_state.clone();
+                        let on_change_rows = on_change_rows.clone();
+                        style_card_surface(view())
+                            .test_id("extensions-enabled")
+                            .px(px(6.0))
+                            .py(px(6.0))
+                            .gap(px(1.0))
+                            .child(
+                                when(
+                                    move || search_rows.with(|r| r.is_empty()),
+                                    || {
+                                        text(|| t_owned("没有匹配的扩展"))
+                                            .py_6()
+                                            .px_2()
+                                            .text_size(px(13.0))
+                                            .text_color(text_muted)
+                                    },
+                                )
+                                .otherwise(move || {
+                                    let drag_state = drag_state.clone();
+                                    let on_change_rows = on_change_rows.clone();
+                                    each(
+                                        move || search_rows.with(|r| r.as_ref().clone()),
                                         |r: &TreeRow| r.item.id.clone(),
                                         move |row_sig, idx_sig| {
                                             render_extension_row(RowCtx {
                                                 row: row_sig,
                                                 row_idx: idx_sig,
-                                                rows_memo: enabled_rows,
+                                                rows_memo: search_rows,
                                                 all_exts_memo: extensions_rc,
                                                 by_id_memo: ext_by_id,
-                                                searchable_flat: false,
-                                                draggable: true,
+                                                searchable_flat: true,
+                                                draggable: false,
                                                 picker_state,
-                                                drag_state: drag_en.clone(),
+                                                drag_state: drag_state.clone(),
                                                 collapsed_folders,
                                                 selected_id,
                                                 reveal_id,
@@ -970,161 +1005,228 @@ where
                                                 drafts,
                                                 option_error,
                                                 delete_target,
-                                                on_change: ch_en.clone(),
+                                                on_change: on_change_rows.clone(),
                                             })
                                         },
-                                    ))
-                                    .child(when(
-                                        move || drop_line_pos.get().is_some(),
-                                        move || {
-                                            view()
-                                                .absolute()
-                                                .right(px(8.0))
-                                                .h(px(2.0))
-                                                .rounded_full()
-                                                .bg(move || theme().primary)
-                                                .style_with(move |s| {
-                                                    if let Some((y, left)) = drop_line_pos.get() {
-                                                        s.top(px(y as f32)).left(px(left as f32))
-                                                    } else {
-                                                        s
-                                                    }
-                                                })
-                                        },
-                                    ))
-                            }),
-                        );
-
-                    let disabled_section = when(
-                        move || inactive_count.get() > 0,
-                        move || {
-                            let drag_dis = drag_dis.clone();
-                            let ch_dis = ch_dis.clone();
-                            let toggle_btn = button()
-                                .test_id("extensions-disabled-toggle")
-                                .accessibility_label(move || {
-                                    Some(SharedString::from(format!(
-                                        "{} · {}",
-                                        t_owned("未启用"),
-                                        inactive_count.get()
-                                    )))
-                                })
-                                .flex_row()
-                                .items_center()
-                                .gap(px(4.0))
-                                .px_1()
-                                .py(px(2.0))
-                                .rounded(px(5.0))
-                                .bg(rgb(0x000000).opacity(0.0))
-                                .hover(|s| s.bg(move || theme().muted.opacity(0.5)))
-                                .on_press(move || {
-                                    disabled_collapsed.update(|v| *v = !*v);
-                                })
-                                .child(
-                                    when(
-                                        move || disabled_collapsed.get(),
-                                        || icon(IconName::ChevronRight, 12.0, 2.0, text_muted),
                                     )
-                                    .otherwise(|| {
-                                        icon(IconName::ChevronDown, 12.0, 2.0, text_muted)
-                                    }),
+                                }),
+                            )
+                    }
+                })
+                .otherwise({
+                    let drag_state = drag_state.clone();
+                    let on_change_rows = on_change_rows.clone();
+                    move || {
+                        let drag_en = drag_state.clone();
+                        let ch_en = on_change_rows.clone();
+                        let drag_dis = drag_state.clone();
+                        let ch_dis = on_change_rows.clone();
+                        let active_card = style_card_surface(view())
+                            .test_id("extensions-enabled")
+                            .px(px(6.0))
+                            .py(px(6.0))
+                            .child(
+                                when(
+                                    move || enabled_rows.with(|r| r.is_empty()),
+                                    || {
+                                        text(|| {
+                                            t_owned(
+                                                "暂无已启用的扩展，开启下方开关即可在工具条中使用",
+                                            )
+                                        })
+                                        .py_5()
+                                        .px_2()
+                                        .text_size(px(12.5))
+                                        .text_color(text_muted)
+                                    },
                                 )
-                                .child(
-                                    text(move || {
-                                        SharedString::from(format!(
+                                .otherwise(move || {
+                                    let drag_en = drag_en.clone();
+                                    let ch_en = ch_en.clone();
+                                    view()
+                                        .relative()
+                                        .gap(px(1.0))
+                                        .child(each(
+                                            move || enabled_rows.with(|r| r.as_ref().clone()),
+                                            |r: &TreeRow| r.item.id.clone(),
+                                            move |row_sig, idx_sig| {
+                                                render_extension_row(RowCtx {
+                                                    row: row_sig,
+                                                    row_idx: idx_sig,
+                                                    rows_memo: enabled_rows,
+                                                    all_exts_memo: extensions_rc,
+                                                    by_id_memo: ext_by_id,
+                                                    searchable_flat: false,
+                                                    draggable: true,
+                                                    picker_state,
+                                                    drag_state: drag_en.clone(),
+                                                    collapsed_folders,
+                                                    selected_id,
+                                                    reveal_id,
+                                                    settings_modal_id,
+                                                    drafts,
+                                                    option_error,
+                                                    delete_target,
+                                                    on_change: ch_en.clone(),
+                                                })
+                                            },
+                                        ))
+                                        .child(when(
+                                            move || drop_line_pos.get().is_some(),
+                                            move || {
+                                                view()
+                                                    .absolute()
+                                                    .right(px(8.0))
+                                                    .h(px(2.0))
+                                                    .rounded_full()
+                                                    .bg(move || theme().primary)
+                                                    .style_with(move |s| {
+                                                        if let Some((y, left)) = drop_line_pos.get()
+                                                        {
+                                                            s.top(px(y as f32))
+                                                                .left(px(left as f32))
+                                                        } else {
+                                                            s
+                                                        }
+                                                    })
+                                            },
+                                        ))
+                                }),
+                            );
+
+                        let disabled_section = when(
+                            move || inactive_count.get() > 0,
+                            move || {
+                                let drag_dis = drag_dis.clone();
+                                let ch_dis = ch_dis.clone();
+                                let toggle_btn = button()
+                                    .test_id("extensions-disabled-toggle")
+                                    .accessibility_label(move || {
+                                        Some(SharedString::from(format!(
                                             "{} · {}",
                                             t_owned("未启用"),
                                             inactive_count.get()
-                                        ))
+                                        )))
                                     })
-                                    .text_size(px(11.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(move || theme().muted_foreground),
-                                );
-
-                            view()
-                                .gap(px(6.0))
-                                .child(view().flex_row().items_center().child(toggle_btn))
-                                .child(when(
-                                    move || !disabled_collapsed.get(),
-                                    move || {
-                                        let drag_dis = drag_dis.clone();
-                                        let ch_dis = ch_dis.clone();
-                                        style_card_surface(view())
-                                            .test_id("extensions-disabled")
-                                            .px(px(6.0))
-                                            .py(px(6.0))
-                                            .gap(px(1.0))
-                                            .child(each(
-                                                move || disabled_rows.with(|r| r.as_ref().clone()),
-                                                |r: &TreeRow| r.item.id.clone(),
-                                                move |row_sig, idx_sig| {
-                                                    render_extension_row(RowCtx {
-                                                        row: row_sig,
-                                                        row_idx: idx_sig,
-                                                        rows_memo: disabled_rows,
-                                                        all_exts_memo: extensions_rc,
-                                                        by_id_memo: ext_by_id,
-                                                        searchable_flat: false,
-                                                        draggable: false,
-                                                        picker_state,
-                                                        drag_state: drag_dis.clone(),
-                                                        collapsed_folders,
-                                                        selected_id,
-                                                        reveal_id,
-                                                        settings_modal_id,
-                                                        drafts,
-                                                        option_error,
-                                                        delete_target,
-                                                        on_change: ch_dis.clone(),
-                                                    })
-                                                },
-                                            ))
-                                    },
-                                ))
-                        },
-                    );
-
-                    view()
-                        .gap(px(14.0))
-                        .child(
-                            view()
-                                .gap(px(6.0))
-                                .child(
-                                    view()
-                                        .flex_row()
-                                        .items_center()
-                                        .justify_between()
-                                        .px_1()
-                                        .child(
-                                            text(move || {
-                                                SharedString::from(format!(
-                                                    "{} · {}",
-                                                    t_owned("已启用"),
-                                                    active_count.get()
-                                                ))
-                                            })
-                                            .text_size(px(11.5))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(move || theme().muted_foreground),
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .px_1()
+                                    .py(px(2.0))
+                                    .rounded(px(5.0))
+                                    .bg(rgb(0x000000).opacity(0.0))
+                                    .hover(|s| s.bg(move || theme().muted.opacity(0.5)))
+                                    .on_press(move || {
+                                        disabled_collapsed.update(|v| *v = !*v);
+                                    })
+                                    .child(
+                                        when(
+                                            move || disabled_collapsed.get(),
+                                            || icon(IconName::ChevronRight, 12.0, 2.0, text_muted),
                                         )
-                                        .child(
-                                            text(|| {
-                                                SharedString::from(tr(
-                                                    "拖动调整顺序或拖入文件夹",
-                                                    "Drag to reorder or nest into folders",
+                                        .otherwise(|| {
+                                            icon(IconName::ChevronDown, 12.0, 2.0, text_muted)
+                                        }),
+                                    )
+                                    .child(
+                                        text(move || {
+                                            SharedString::from(format!(
+                                                "{} · {}",
+                                                t_owned("未启用"),
+                                                inactive_count.get()
+                                            ))
+                                        })
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(move || theme().muted_foreground),
+                                    );
+
+                                view()
+                                    .gap(px(6.0))
+                                    .child(view().flex_row().items_center().child(toggle_btn))
+                                    .child(when(
+                                        move || !disabled_collapsed.get(),
+                                        move || {
+                                            let drag_dis = drag_dis.clone();
+                                            let ch_dis = ch_dis.clone();
+                                            style_card_surface(view())
+                                                .test_id("extensions-disabled")
+                                                .px(px(6.0))
+                                                .py(px(6.0))
+                                                .gap(px(1.0))
+                                                .child(each(
+                                                    move || {
+                                                        disabled_rows.with(|r| r.as_ref().clone())
+                                                    },
+                                                    |r: &TreeRow| r.item.id.clone(),
+                                                    move |row_sig, idx_sig| {
+                                                        render_extension_row(RowCtx {
+                                                            row: row_sig,
+                                                            row_idx: idx_sig,
+                                                            rows_memo: disabled_rows,
+                                                            all_exts_memo: extensions_rc,
+                                                            by_id_memo: ext_by_id,
+                                                            searchable_flat: false,
+                                                            draggable: false,
+                                                            picker_state,
+                                                            drag_state: drag_dis.clone(),
+                                                            collapsed_folders,
+                                                            selected_id,
+                                                            reveal_id,
+                                                            settings_modal_id,
+                                                            drafts,
+                                                            option_error,
+                                                            delete_target,
+                                                            on_change: ch_dis.clone(),
+                                                        })
+                                                    },
                                                 ))
-                                            })
-                                            .text_size(px(11.0))
-                                            .text_color(move || {
-                                                theme().muted_foreground.opacity(0.8)
-                                            }),
-                                        ),
-                                )
-                                .child(active_card),
-                        )
-                        .child(disabled_section)
-                }
+                                        },
+                                    ))
+                            },
+                        );
+
+                        view()
+                            .gap(px(14.0))
+                            .child(
+                                view()
+                                    .gap(px(6.0))
+                                    .child(
+                                        view()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .px_1()
+                                            .child(
+                                                text(move || {
+                                                    SharedString::from(format!(
+                                                        "{} · {}",
+                                                        t_owned("已启用"),
+                                                        active_count.get()
+                                                    ))
+                                                })
+                                                .text_size(px(11.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(move || theme().muted_foreground),
+                                            )
+                                            .child(
+                                                text(|| {
+                                                    SharedString::from(tr(
+                                                        "拖动调整顺序或拖入文件夹",
+                                                        "Drag to reorder or nest into folders",
+                                                    ))
+                                                })
+                                                .text_size(px(11.0))
+                                                .text_color(move || {
+                                                    theme().muted_foreground.opacity(0.8)
+                                                }),
+                                            ),
+                                    )
+                                    .child(active_card),
+                            )
+                            .child(disabled_section)
+                    }
+                })
             }),
         )
         .child(settings_modal)

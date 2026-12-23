@@ -1,12 +1,12 @@
 //! Online icon search and batch SVG fetching via the public Iconify API.
 
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use nsh_core::prelude::{global, spawn};
+use nsh_core::prelude::{global, spawn, timer};
 use serde::Deserialize;
 use ureq::Agent;
 use ureq::tls::{RootCerts, TlsConfig};
@@ -104,9 +104,25 @@ fn cache() -> &'static Mutex<IconCacheMap> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn resolved_svgs() -> &'static Mutex<HashMap<String, String>> {
-    static RESOLVED: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+const PREFETCH_WORKERS: usize = 4;
+const ICON_READY_COALESCE: Duration = Duration::from_millis(40);
+
+fn resolved_svgs() -> &'static Mutex<HashMap<String, Option<String>>> {
+    static RESOLVED: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
     RESOLVED.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+struct PrefetchQueue {
+    queue: Mutex<VecDeque<(String, String)>>,
+    cv: Condvar,
+}
+
+fn prefetch_queue() -> &'static PrefetchQueue {
+    static POOL: OnceLock<PrefetchQueue> = OnceLock::new();
+    POOL.get_or_init(|| PrefetchQueue {
+        queue: Mutex::new(VecDeque::new()),
+        cv: Condvar::new(),
+    })
 }
 
 fn in_flight_fetches() -> &'static Mutex<HashSet<String>> {
@@ -155,6 +171,9 @@ pub fn ensure_icon_cache_pump() {
     let rx = icon_notify_channel().1.clone();
     spawn(async move {
         while rx.recv().await.is_ok() {
+            // Coalesce icon completion bursts into a single reactive redraw.
+            timer(ICON_READY_COALESCE).await;
+            while rx.try_recv().is_ok() {}
             let cur = global::<IconCacheRevision>().get().0;
             global::<IconCacheRevision>().set(IconCacheRevision(cur.wrapping_add(1)));
         }
@@ -253,7 +272,7 @@ pub fn store_cached_svg(prefix: &str, name: &str, svg: &str) {
     };
     let key = cache_key_pair(&p, &n);
     if let Ok(mut guard) = resolved_svgs().lock() {
-        guard.insert(key.clone(), validated);
+        guard.insert(key.clone(), Some(validated));
     }
     if let Ok(mut guard) = failed_until().lock() {
         guard.remove(&key);
@@ -262,6 +281,7 @@ pub fn store_cached_svg(prefix: &str, name: &str, svg: &str) {
 }
 
 /// Returns the validated SVG for `(prefix, name)` from memory or local disk cache.
+/// Negative misses are cached in memory so the UI thread does not re-stat missing files.
 pub fn get_cached_svg(prefix: &str, name: &str) -> Option<String> {
     let p = prefix.trim().to_ascii_lowercase();
     let n = name.trim().to_ascii_lowercase();
@@ -272,26 +292,23 @@ pub fn get_cached_svg(prefix: &str, name: &str) -> Option<String> {
     if let Ok(guard) = resolved_svgs().lock()
         && let Some(hit) = guard.get(&key)
     {
-        return Some(hit.clone());
+        return hit.clone();
     }
-    let dir = icon_cache_dir()?;
-    let loaded = load_cached_svg_in(&dir, &p, &n)?;
+    let loaded = icon_cache_dir().and_then(|dir| load_cached_svg_in(&dir, &p, &n));
     if let Ok(mut guard) = resolved_svgs().lock() {
         guard.insert(key, loaded.clone());
     }
-    Some(loaded)
+    loaded
 }
 
-/// Fetches a single Iconify icon directly from reachable mirrors and persists it to disk cache.
-pub fn fetch_single_icon(prefix: &str, name: &str) -> Result<String, String> {
+fn fetch_single_icon_with_agent(agent: &Agent, prefix: &str, name: &str) -> Result<String, String> {
     let p = prefix.trim().to_ascii_lowercase();
     let n = name.trim().to_ascii_lowercase();
     if !is_valid_iconify_segment(&p) || !is_valid_iconify_segment(&n) {
         return Err("invalid iconify identifier".into());
     }
-    let agent = http_agent();
     let (_used_host, set): (String, IconifySetResponse) =
-        fetch_json_with_mirrors(&agent, None, |host| {
+        fetch_json_with_mirrors(agent, None, |host| {
             let mut url =
                 Url::parse(&format!("{host}/{p}.json")).map_err(|e| format!("bad url: {e}"))?;
             url.query_pairs_mut().append_pair("icons", &n);
@@ -302,7 +319,56 @@ pub fn fetch_single_icon(prefix: &str, name: &str) -> Result<String, String> {
     Ok(svg)
 }
 
-/// Lazily downloads an uncached Iconify icon on a background thread (deduplicated + cooldown).
+/// Fetches a single Iconify icon directly from reachable mirrors and persists it to disk cache.
+pub fn fetch_single_icon(prefix: &str, name: &str) -> Result<String, String> {
+    let agent = http_agent();
+    fetch_single_icon_with_agent(&agent, prefix, name)
+}
+
+fn ensure_prefetch_workers() {
+    static STARTED: OnceLock<()> = OnceLock::new();
+    STARTED.get_or_init(|| {
+        for idx in 0..PREFETCH_WORKERS {
+            let _ = std::thread::Builder::new()
+                .name(format!("iconify-prefetch-{idx}"))
+                .spawn(|| {
+                    let pool = prefetch_queue();
+                    let mut agent: Option<Agent> = None;
+                    loop {
+                        let next = {
+                            let mut q = match pool.queue.lock() {
+                                Ok(g) => g,
+                                Err(e) => e.into_inner(),
+                            };
+                            while q.is_empty() {
+                                q = match pool.cv.wait(q) {
+                                    Ok(g) => g,
+                                    Err(e) => e.into_inner(),
+                                };
+                            }
+                            q.pop_front()
+                        };
+                        let Some((p, n)) = next else {
+                            continue;
+                        };
+                        let key = cache_key_pair(&p, &n);
+                        let client = agent.get_or_insert_with(http_agent);
+                        if let Err(err) = fetch_single_icon_with_agent(client, &p, &n) {
+                            tracing::debug!("iconify prefetch {key} failed: {err}");
+                            if let Ok(mut guard) = failed_until().lock() {
+                                guard.insert(key.clone(), Instant::now() + FAILED_RETRY_COOLDOWN);
+                            }
+                        }
+                        if let Ok(mut guard) = in_flight_fetches().lock() {
+                            guard.remove(&key);
+                        }
+                    }
+                });
+        }
+    });
+}
+
+/// Lazily downloads an uncached Iconify icon on a bounded worker pool (deduplicated + cooldown).
 pub fn prefetch_iconify_icon(prefix: &str, name: &str) {
     if cfg!(test) {
         return;
@@ -325,22 +391,16 @@ pub fn prefetch_iconify_icon(prefix: &str, name: &str) {
         guard.remove(&key);
     }
     if let Ok(mut guard) = in_flight_fetches().lock()
-        && !guard.insert(key.clone())
+        && !guard.insert(key)
     {
         return;
     }
-    std::thread::spawn(move || {
-        let res = fetch_single_icon(&p, &n);
-        if let Err(err) = res {
-            tracing::debug!("iconify prefetch {key} failed: {err}");
-            if let Ok(mut guard) = failed_until().lock() {
-                guard.insert(key.clone(), Instant::now() + FAILED_RETRY_COOLDOWN);
-            }
-        }
-        if let Ok(mut guard) = in_flight_fetches().lock() {
-            guard.remove(&key);
-        }
-    });
+    ensure_prefetch_workers();
+    let pool = prefetch_queue();
+    if let Ok(mut q) = pool.queue.lock() {
+        q.push_back((p, n));
+        pool.cv.notify_one();
+    }
 }
 
 /// Resolves either an inline SVG or a cached `iconify:prefix:name` icon (triggering prefetch on miss).
@@ -827,6 +887,25 @@ mod tests {
         assert_eq!(
             ordered_hosts(None),
             vec!["https://api.iconify.design", "https://api.simplesvg.com"]
+        );
+    }
+
+    #[test]
+    fn negative_cache_records_miss_then_upgrades_on_store() {
+        let prefix = "lucide";
+        let name = "missing-unit-test-icon-xyz";
+        assert!(get_cached_svg(prefix, name).is_none());
+        let key = cache_key_pair(prefix, name);
+        assert_eq!(
+            resolved_svgs().lock().unwrap().get(&key),
+            Some(&None),
+            "missing icon should be negative-cached as None"
+        );
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M0 0h24v24H0z"/></svg>"#;
+        store_cached_svg(prefix, name, svg);
+        assert!(
+            get_cached_svg(prefix, name).is_some(),
+            "storing an icon should overwrite prior negative cache entry"
         );
     }
 

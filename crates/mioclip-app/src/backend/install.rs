@@ -61,8 +61,20 @@ fn compare(old: Option<&str>, new: Option<&str>) -> Result<()> {
         VersionCompare::Upgrade => Ok(()),
     }
 }
-fn download(source: &str) -> Result<Vec<u8>> {
-    let u = Url::parse(source)?;
+fn current_update_priority() -> String {
+    MODEL
+        .lock()
+        .unwrap()
+        .prefs
+        .extra
+        .get("update priority")
+        .and_then(|v| v.as_str())
+        .filter(|s| *s == "official")
+        .unwrap_or("mirror")
+        .to_owned()
+}
+fn download_with_mirrors(canonical_url: &str, update_priority: &str) -> Result<Vec<u8>> {
+    let u = Url::parse(canonical_url)?;
     ensure!(
         u.scheme() == "https"
             && u.username().is_empty()
@@ -70,27 +82,32 @@ fn download(source: &str) -> Result<Vec<u8>> {
             && u.fragment().is_none(),
         "请使用 HTTPS 扩展包直链 / HTTPS package URL required"
     );
-    let mut response = mioclip_exec::http::agent(Duration::from_secs(30), true)
-        .get(u.as_str())
-        .call()
-        .map_err(|err| {
-            let detail = err.to_string();
-            if let Some(code) = detail
-                .strip_prefix("http status: ")
-                .and_then(|s| s.split_whitespace().next())
-            {
-                anyhow::anyhow!(
-                    "下载失败 (HTTP {code})，请检查链接 / Download failed (HTTP {code})"
-                )
-            } else {
-                anyhow::anyhow!("下载失败，请检查链接 / Download failed")
+    let agent = mioclip_exec::http::agent(Duration::from_secs(30), true);
+    let mut last_err = None;
+    for candidate in crate::backend::store::package_candidate_urls(u.as_str(), update_priority) {
+        match agent.get(&candidate).call() {
+            Ok(mut response) => {
+                return Ok(response
+                    .body_mut()
+                    .with_config()
+                    .limit(LIMIT as u64)
+                    .read_to_vec()?);
             }
-        })?;
-    Ok(response
-        .body_mut()
-        .with_config()
-        .limit(LIMIT as u64)
-        .read_to_vec()?)
+            Err(err) => last_err = Some(err.to_string()),
+        }
+    }
+    let detail = last_err.unwrap_or_default();
+    if let Some(code) = detail
+        .strip_prefix("http status: ")
+        .and_then(|s| s.split_whitespace().next())
+    {
+        anyhow::bail!("下载失败 (HTTP {code})，请检查链接 / Download failed (HTTP {code})");
+    }
+    anyhow::bail!("下载失败，请检查链接 / Download failed")
+}
+fn download(source: &str) -> Result<Vec<u8>> {
+    let priority = current_update_priority();
+    download_with_mirrors(source, &priority)
 }
 fn stage(bytes: &[u8], dir: &Path) -> Result<(TempDir, registry::ExtensionEntry)> {
     stage_for_app_version(bytes, dir, mioclip_core::manifest::CURRENT_APP_VERSION)
@@ -295,6 +312,93 @@ pub fn finish(key: &str, confirm: bool) -> Result<()> {
         return Err(error);
     }
     Ok(())
+}
+
+/// Downloads, validates, and atomically installs or updates an official store extension directly.
+pub fn install_from_store(
+    canonical_url: String,
+    expected_id: Option<String>,
+) -> Result<crate::backend::types::StoreInstallResult> {
+    let url = canonical_url.trim().to_owned();
+    let priority = current_update_priority();
+    let bytes = download_with_mirrors(&url, &priority)?;
+    let root = settings::extensions_dir().context("Missing extension directory")?;
+    fs::create_dir_all(&root)?;
+    let (temp, entry) = stage(&bytes, &root)?;
+    let id = entry_id(&entry);
+    ensure!(!id.trim().is_empty() && !is_separator(&entry), "Invalid ID");
+    if let Some(expected) = expected_id.as_deref() {
+        ensure!(id == expected, "扩展身份不匹配 / Extension ID mismatch");
+    }
+
+    let mut model = MODEL.lock().unwrap();
+    let existing = model.entries.iter().find(|e| entry_id(e) == id);
+    ensure!(
+        !existing.is_some_and(is_builtin),
+        "不能覆盖内置动作 / Reserved ID"
+    );
+    let updated = existing.is_some();
+    let old = existing.map(|e| e.extension.as_ref().and_then(|x| x.version.clone()));
+    let new_version = entry.extension.as_ref().and_then(|e| e.version.clone());
+    compare(
+        old.as_ref().and_then(|v| v.as_deref()),
+        new_version.as_deref(),
+    )?;
+    let target = existing.map(|e| e.path.clone()).unwrap_or_else(|| {
+        let slug: String = id
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || "-_.".contains(c) {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .take(120)
+            .collect();
+        root.join(format!("pkg-{slug}.mioclipext"))
+    });
+    ensure!(
+        target.parent() == Some(root.as_path()) && (updated || !target.exists()),
+        "Package path conflict"
+    );
+
+    let backup = temp.path().join("previous");
+    if updated {
+        fs::rename(&target, &backup)?;
+    }
+    let new_dir = temp.path().join("incoming.mioclipext");
+    let before = model.prefs.extension_sources.clone();
+    let result = (|| -> Result<()> {
+        fs::rename(&new_dir, &target)?;
+        model.prefs.extension_sources.insert(id.clone(), url);
+        model
+            .change("refresh", "", true)
+            .map_err(anyhow::Error::msg)
+    })();
+    if let Err(error) = result {
+        model.prefs.extension_sources = before;
+        let rollback = (|| -> Result<()> {
+            if !new_dir.exists() {
+                fs::rename(&target, &new_dir)?;
+            }
+            if backup.exists() {
+                fs::rename(&backup, &target)?;
+            }
+            Ok(())
+        })();
+        if rollback.is_err() {
+            anyhow::bail!("Recovery files: {}", temp.keep().display());
+        }
+        return Err(error);
+    }
+
+    Ok(crate::backend::types::StoreInstallResult {
+        id,
+        name: entry.name,
+        version: new_version,
+        updated,
+    })
 }
 
 struct PendingBatchItem {
