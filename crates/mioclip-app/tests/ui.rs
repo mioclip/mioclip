@@ -5018,3 +5018,467 @@ fn diagnostic_log_modal_debounces_search_and_resets_on_close() -> Result<(), Str
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
+
+fn start_app_with_size(
+    state: Arc<Mutex<MockState>>,
+    driver: Arc<dyn UpdateDriver>,
+    initial_tab: usize,
+    width: f32,
+    height: f32,
+) -> Headless {
+    let id = register_test_fixture(move || {
+        build_app_with_backend(MockBackend::new(state), driver, initial_tab)
+    });
+    let mut cfg = EngineConfig {
+        viewport: Size::new(Points(width), Points(height)),
+        ..EngineConfig::new(windowed_root_with::<TestHost>(move || TestHostProps { id }))
+    };
+    cfg.environment.os = Os::Windows;
+    Headless::start(cfg).expect("start headless app")
+}
+
+fn audit_screen_layout(app: &Headless, vp_w: f32, vp_h: f32, label: &str) -> Vec<String> {
+    use nsh_core::NodeId;
+    use nsh_testing::LayoutNode;
+
+    let nodes = app.screen().layout_nodes();
+    let by_id: HashMap<NodeId, &LayoutNode> = nodes.iter().map(|n| (n.id, n)).collect();
+    let mut issues = Vec::new();
+
+    let is_descendant = |mut id: NodeId, ancestor: NodeId| -> bool {
+        let mut depth = 0;
+        while depth < 128 {
+            if id == ancestor {
+                return true;
+            }
+            let Some(n) = by_id.get(&id) else {
+                return false;
+            };
+            if n.parent == id {
+                return false;
+            }
+            id = n.parent;
+            depth += 1;
+        }
+        false
+    };
+
+    let has_clipping_ancestor = |mut id: NodeId, horiz_scroll_ok: bool| -> bool {
+        let mut depth = 0;
+        while let Some(n) = by_id.get(&id) {
+            if n.parent == id || depth > 128 {
+                break;
+            }
+            let pid = n.parent;
+            if let Some(p) = by_id.get(&pid)
+                && (p.clips || (horiz_scroll_ok && p.scroll.as_ref().is_some_and(|s| s.horizontal)))
+            {
+                return true;
+            }
+            id = pid;
+            depth += 1;
+        }
+        false
+    };
+
+    let is_clipped_out_vertically = |node: &LayoutNode| -> bool {
+        let mut id = node.id;
+        let top = node.bounds.origin.y.0;
+        let bot = top + node.bounds.size.height.0;
+        let mut depth = 0;
+        while let Some(n) = by_id.get(&id) {
+            if n.parent == id || depth > 128 {
+                break;
+            }
+            let pid = n.parent;
+            if let Some(p) = by_id.get(&pid)
+                && (p.clips || p.scroll.is_some())
+            {
+                let ptop = p.bounds.origin.y.0;
+                let pbot = ptop + p.bounds.size.height.0;
+                if bot <= ptop + 1.0 || top >= pbot - 1.0 {
+                    return true;
+                }
+            }
+            id = pid;
+            depth += 1;
+        }
+        false
+    };
+
+    // Determine active modal/popover scope (innermost wins).
+    let scope_ids = [
+        "diag-log-source-popover",
+        "diag-log-modal",
+        "icon-picker-modal",
+        "ext-source-viewer",
+        "store-sources-modal",
+        "ext-settings-modal",
+    ];
+    let scope_root: Option<&LayoutNode> = scope_ids.iter().find_map(|tid| {
+        nodes
+            .iter()
+            .find(|n| !n.hidden && n.test_id.as_deref() == Some(*tid))
+    });
+
+    let visible: Vec<&LayoutNode> = nodes
+        .iter()
+        .filter(|n| {
+            !n.hidden
+                && n.bounds.size.width.0 > 0.5
+                && n.bounds.size.height.0 > 0.5
+                && !is_clipped_out_vertically(n)
+                && scope_root.is_none_or(|root| is_descendant(n.id, root.id))
+        })
+        .collect();
+
+    if let Some(root) = scope_root {
+        let r_left = root.bounds.origin.x.0;
+        let r_right = r_left + root.bounds.size.width.0;
+        let r_top = root.bounds.origin.y.0;
+        let r_bot = r_top + root.bounds.size.height.0;
+        if r_left < -1.5 || r_right > vp_w + 1.5 || r_top < -1.5 || r_bot > vp_h + 1.5 {
+            issues.push(format!(
+                "[{label}] MODAL_ESCAPE id={:?} bounds=({r_left:.1},{r_top:.1})..({r_right:.1},{r_bot:.1}) vp=({vp_w:.0}x{vp_h:.0})",
+                root.test_id
+            ));
+        }
+    }
+
+    for n in &visible {
+        let left = n.bounds.origin.x.0;
+        let right = left + n.bounds.size.width.0;
+        let top = n.bounds.origin.y.0;
+        let bot = top + n.bounds.size.height.0;
+        let snip = n
+            .text
+            .as_ref()
+            .map(|t| t.text.text.chars().take(28).collect::<String>())
+            .unwrap_or_default();
+
+        // 1. Viewport horizontal escape (skip nodes intentionally inside clip/horizontal-scroll containers).
+        if (left < -1.5 || right > vp_w + 1.5) && !has_clipping_ancestor(n.id, true) {
+            issues.push(format!(
+                "[{label}] VP_OVERFLOW id={:?} text={snip:?} x={left:.1}..{right:.1} vp_w={vp_w:.0}",
+                n.test_id
+            ));
+        }
+
+        // 2. Unclipped parent horizontal overflow (catches text bleeding out of segmented tabs / buttons).
+        if n.parent != n.id
+            && let Some(p) = by_id.get(&n.parent)
+            && !p.hidden
+            && p.bounds.size.width.0 > 0.5
+            && !p.clips
+            && p.scroll.is_none()
+            && !n
+                .test_id
+                .as_deref()
+                .is_some_and(|id| id.contains("popover"))
+        {
+            let p_left = p.bounds.origin.x.0;
+            let p_right = p_left + p.bounds.size.width.0;
+            if (left < p_left - 2.0 || right > p_right + 2.0)
+                && (n.text.is_some() || n.test_id.is_some())
+            {
+                issues.push(format!(
+                    "[{label}] PARENT_OVERFLOW id={:?} text={snip:?} x={left:.1}..{right:.1} parent_id={:?} px={p_left:.1}..{p_right:.1}",
+                    n.test_id, p.test_id
+                ));
+            }
+        }
+
+        // 3. Conservative ASCII single-line text truncation check (prevents masking overflow with `...`).
+        // Headless CJK fallback metrics differ from DirectWrite, so only check pure-ASCII strings here,
+        // and only when the text box is actually constrained by its parent container (not natural width).
+        if let Some(lt) = &n.text {
+            let txt = lt.text.text.trim();
+            let constrained_by_parent = n.parent != n.id
+                && by_id
+                    .get(&n.parent)
+                    .is_some_and(|p| lt.content.size.width.0 + 18.0 >= p.bounds.size.width.0);
+            if constrained_by_parent && !txt.is_empty() && txt.is_ascii() && lt.text.max_lines == 1
+            {
+                let fs = lt
+                    .text
+                    .spans
+                    .first()
+                    .map(|s| s.style.font_size.0)
+                    .filter(|v| *v > 0.0)
+                    .unwrap_or(13.0);
+                let est_w: f32 = txt
+                    .chars()
+                    .map(|c| {
+                        if c.is_ascii() {
+                            if matches!(
+                                c,
+                                'i' | 'l' | 'I' | '.' | ',' | ':' | ';' | '!' | '|' | ' '
+                            ) {
+                                0.30 * fs
+                            } else if matches!(c, 'm' | 'w' | 'M' | 'W' | '&') {
+                                0.80 * fs
+                            } else if c.is_ascii_uppercase() {
+                                0.64 * fs
+                            } else {
+                                0.52 * fs
+                            }
+                        } else {
+                            1.02 * fs
+                        }
+                    })
+                    .sum();
+                let avail_w = lt.content.size.width.0;
+                if avail_w > 4.0 && est_w > avail_w + 5.0 {
+                    issues.push(format!(
+                        "[{label}] TEXT_TIGHT id={:?} text={snip:?} est_w={est_w:.1} avail_w={avail_w:.1} fs={fs:.1}",
+                        n.test_id
+                    ));
+                }
+            }
+        }
+
+        // Keep top/bot used to avoid lint warnings.
+        let _ = (top, bot);
+    }
+
+    // 4. Visible text-to-text overlap check.
+    let text_nodes: Vec<&&LayoutNode> = visible
+        .iter()
+        .filter(|n| {
+            n.text
+                .as_ref()
+                .is_some_and(|t| !t.text.text.trim().is_empty())
+                && n.bounds.origin.y.0 + n.bounds.size.height.0 > 0.5
+                && n.bounds.origin.y.0 < vp_h - 0.5
+        })
+        .collect();
+
+    for i in 0..text_nodes.len() {
+        let a = *text_nodes[i];
+        let ax1 = a.bounds.origin.x.0;
+        let ay1 = a.bounds.origin.y.0;
+        let ax2 = ax1 + a.bounds.size.width.0;
+        let ay2 = ay1 + a.bounds.size.height.0;
+        for b_ref in &text_nodes[i + 1..] {
+            let b = **b_ref;
+            if is_descendant(a.id, b.id) || is_descendant(b.id, a.id) {
+                continue;
+            }
+            let bx1 = b.bounds.origin.x.0;
+            let by1 = b.bounds.origin.y.0;
+            let bx2 = bx1 + b.bounds.size.width.0;
+            let by2 = by1 + b.bounds.size.height.0;
+            let ox = ax2.min(bx2) - ax1.max(bx1);
+            let oy = ay2.min(by2) - ay1.max(by1);
+            if ox > 1.5 && oy > 1.5 {
+                let sa = a
+                    .text
+                    .as_ref()
+                    .unwrap()
+                    .text
+                    .text
+                    .chars()
+                    .take(24)
+                    .collect::<String>();
+                let sb = b
+                    .text
+                    .as_ref()
+                    .unwrap()
+                    .text
+                    .text
+                    .chars()
+                    .take(24)
+                    .collect::<String>();
+                issues.push(format!(
+                    "[{label}] TEXT_OVERLAP ox={ox:.1} oy={oy:.1} a={sa:?}({ax1:.1},{ay1:.1}..{ax2:.1},{ay2:.1}) b={sb:?}({bx1:.1},{by1:.1}..{bx2:.1},{by2:.1})"
+                ));
+            }
+        }
+    }
+
+    issues
+}
+
+#[test]
+fn bilingual_ui_layout_has_no_overflow_or_overlap() -> Result<(), String> {
+    let mut all_issues = Vec::new();
+
+    for (lang, lang_name) in [(2_u8, "EN"), (1_u8, "ZH")] {
+        for (w, h) in [(910.0_f32, 620.0_f32), (760.0_f32, 500.0_f32)] {
+            let tag = |page: &str| format!("{lang_name} {w:.0}x{h:.0} {page}");
+            let state = MockBackend::with_sample_data();
+            {
+                let mut st = state.lock().unwrap();
+                st.snapshot.language = lang;
+                st.snapshot.appearance = 2; // Light mode
+                st.snapshot.store_sources = vec![mioclip_runtime::settings::StoreSourceConfig {
+                    id: "team".into(),
+                    name: "Team Store".into(),
+                    url: "https://team.example.com/index.json".into(),
+                    enabled: true,
+                }];
+                st.store_catalog = sample_store_catalog();
+                st.source_views.insert(
+                    "cloud.translate".into(),
+                    ExtensionSourceView {
+                        id: "cloud.translate".into(),
+                        name: "Translate".into(),
+                        snippet: Some("# mioclip\nname: Translate\n".into()),
+                        files: vec![
+                            ExtensionSourceFile {
+                                name: "Config.yaml".into(),
+                                content: "name: Translate\nidentifier: cloud.translate\n".into(),
+                            },
+                            ExtensionSourceFile {
+                                name: "main.js".into(),
+                                content: "exports.run = function(input) { return input.text; };\n"
+                                    .into(),
+                            },
+                        ],
+                    },
+                );
+            }
+            let driver = MockUpdateDriver::with_update("0.5.0");
+
+            // 1. Overview
+            let mut app = start_app_with_size(state.clone(), driver.clone(), 0, w, h);
+            app.settle();
+            all_issues.extend(audit_screen_layout(&app, w, h, &tag("overview")));
+
+            // 2. Extensions - Installed
+            let mut app = start_app_with_size(state.clone(), driver.clone(), 1, w, h);
+            app.wait_for("id:expand-cloud.translate")?;
+            app.settle();
+            all_issues.extend(audit_screen_layout(&app, w, h, &tag("ext-installed")));
+
+            // 2b. Extension Settings Modal + App Filter
+            app.press("id:expand-cloud.translate")?;
+            app.wait_for("id:ext-settings-modal")?;
+            app.settle();
+            all_issues.extend(audit_screen_layout(&app, w, h, &tag("ext-settings-modal")));
+
+            // 2c. Source Viewer
+            if app.screen().layout("id:modal-view-source")?.is_some() {
+                app.press("id:modal-view-source")?;
+                app.wait_for("id:ext-source-viewer")?;
+                app.settle();
+                all_issues.extend(audit_screen_layout(&app, w, h, &tag("ext-source-viewer")));
+                app.press("id:source-back-btn")?;
+                app.wait_for("id:ext-settings-modal")?;
+            }
+
+            // 2d. Icon Picker Modal
+            if app.screen().layout("id:modal-icon-btn")?.is_some() {
+                app.press("id:modal-icon-btn")?;
+                let ip_lbl = if lang == 2 {
+                    "Custom icon"
+                } else {
+                    "自定义图标"
+                };
+                app.wait_for(&format!("text:{ip_lbl}"))?;
+                app.settle();
+                all_issues.extend(audit_screen_layout(&app, w, h, &tag("icon-picker-modal")));
+            }
+
+            // 2e. Extensions - Discover Store + Sources Modal
+            let mut app = start_app_with_size(state.clone(), driver.clone(), 1, w, h);
+            app.wait_for("id:expand-cloud.translate")?;
+            let discover_lbl = if lang == 2 {
+                "Discover"
+            } else {
+                "发现扩展"
+            };
+            app.press(&format!("text:{discover_lbl}"))?;
+            app.wait_for("id:store-manage-sources")?;
+            app.settle();
+            all_issues.extend(audit_screen_layout(&app, w, h, &tag("ext-store")));
+            app.press("id:store-manage-sources")?;
+            app.wait_for("id:store-sources-modal")?;
+            app.settle();
+            all_issues.extend(audit_screen_layout(&app, w, h, &tag("store-sources-modal")));
+
+            // 3. Rules (Subs, Apps, Sites)
+            let mut app = start_app_with_size(state.clone(), driver.clone(), 2, w, h);
+            app.settle();
+            all_issues.extend(audit_screen_layout(&app, w, h, &tag("rules-subs")));
+            let apps_lbl = if lang == 2 { "Apps" } else { "应用规则" };
+            app.press(&format!("label:{apps_lbl}"))?;
+            app.settle();
+            all_issues.extend(audit_screen_layout(&app, w, h, &tag("rules-apps")));
+            let sites_lbl = if lang == 2 {
+                "Websites"
+            } else {
+                "网址规则"
+            };
+            app.press(&format!("label:{sites_lbl}"))?;
+            app.settle();
+            all_issues.extend(audit_screen_layout(&app, w, h, &tag("rules-sites")));
+
+            // 4. Statistics
+            let mut app = start_app_with_size(state.clone(), driver.clone(), 3, w, h);
+            app.settle();
+            all_issues.extend(audit_screen_layout(&app, w, h, &tag("statistics")));
+
+            // 5. Settings (General, Trigger, Backup, About, Diag Log + Source Picker)
+            let mut app = start_app_with_size(state.clone(), driver.clone(), 4, w, h);
+            app.settle();
+            all_issues.extend(audit_screen_layout(&app, w, h, &tag("prefs-general")));
+            let trig_lbl = if lang == 2 {
+                "Trigger & Bar"
+            } else {
+                "触发与位置"
+            };
+            if app.screen().layout(&format!("label:{trig_lbl}"))?.is_some() {
+                app.press(&format!("label:{trig_lbl}"))?;
+            } else {
+                let _ = app.press("label:Trigger and placement");
+            }
+            app.settle();
+            all_issues.extend(audit_screen_layout(&app, w, h, &tag("prefs-trigger")));
+            let backup_lbl = if lang == 2 {
+                "Backup & Sync"
+            } else {
+                "备份与同步"
+            };
+            app.press(&format!("label:{backup_lbl}"))?;
+            app.settle();
+            all_issues.extend(audit_screen_layout(&app, w, h, &tag("prefs-backup")));
+            let about_lbl = if lang == 2 { "About" } else { "关于" };
+            app.press(&format!("label:{about_lbl}"))?;
+            app.settle();
+            all_issues.extend(audit_screen_layout(&app, w, h, &tag("prefs-about")));
+
+            // Diagnostic Log Modal + Source Popover
+            let gen_lbl = if lang == 2 { "General" } else { "常规" };
+            app.press(&format!("label:{gen_lbl}"))?;
+            app.wait_for("id:prefs-view-diag-log")?;
+            app.press("id:prefs-view-diag-log")?;
+            app.wait_for("id:diag-log-modal")?;
+            app.settle();
+            all_issues.extend(audit_screen_layout(&app, w, h, &tag("diag-log-modal")));
+            app.press("id:diag-log-source-trigger")?;
+            app.wait_for("id:diag-log-source-popover")?;
+            app.settle();
+            all_issues.extend(audit_screen_layout(
+                &app,
+                w,
+                h,
+                &tag("diag-log-source-popover"),
+            ));
+        }
+    }
+
+    if !all_issues.is_empty() {
+        println!("=== LAYOUT AUDIT ISSUES ({}) ===", all_issues.len());
+        for issue in &all_issues {
+            println!("{issue}");
+        }
+    }
+    assert!(
+        all_issues.is_empty(),
+        "Found {} layout overflow/overlap/tight-text issues:\n{}",
+        all_issues.len(),
+        all_issues.join("\n")
+    );
+    Ok(())
+}

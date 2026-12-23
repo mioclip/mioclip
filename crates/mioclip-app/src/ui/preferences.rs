@@ -930,7 +930,7 @@ where
                     untracked(move || {
                         apple_segmented(
                             false,
-                            Some(460.0),
+                            Some(if crate::i18n::english() { 490.0 } else { 460.0 }),
                             vec![
                                 SegmentedOption::new("general", t_owned("常规")),
                                 SegmentedOption::new("trigger", t_owned("触发与位置")),

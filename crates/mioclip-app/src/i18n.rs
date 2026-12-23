@@ -58,7 +58,7 @@ fn translate_en(key: &str) -> Option<&'static str> {
         "划词与长按" => "Selection and long press",
         "工具条动作" => "Toolbar actions",
         "实时预览工具条样式与顺序。实际弹出的动作随选区内容变化。" => {
-            "Live preview of toolbar style and order. Actual actions shown depend on the selection."
+            "Preview toolbar style and order. Actions adapt to selection."
         }
         "管理扩展" => "Manage",
         "暂无已启用的工具条动作" => "No active toolbar actions",
@@ -148,7 +148,7 @@ fn translate_en(key: &str) -> Option<&'static str> {
         "使用系统设置失败" => "Unable to change the system preference",
         "快捷键尚未启用" => "Shortcut inactive",
         "重置" => "Reset",
-        "触发与位置" => "Trigger and placement",
+        "触发与位置" => "Trigger & Bar",
         "按住鼠标" => "Hold for",
         "毫秒后显示粘贴动作。" => "ms to show Paste.",
         "规则订阅" => "Subscriptions",

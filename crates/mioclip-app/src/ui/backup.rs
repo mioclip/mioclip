@@ -567,7 +567,7 @@ pub fn backup_sync_section(
         untracked(move || {
             apple_segmented(
                 true,
-                Some(148.0),
+                Some(164.0),
                 vec![
                     SegmentedOption::new("webdav", "WebDAV"),
                     SegmentedOption::new("s3", "S3"),

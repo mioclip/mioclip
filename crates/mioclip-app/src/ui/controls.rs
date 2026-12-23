@@ -943,7 +943,7 @@ pub fn apple_segmented(
         });
 
     if let Some(w) = width {
-        track = track.w(px(w));
+        track = track.w(px(w)).max_w_full();
     }
 
     let disabled_style_fn = disabled_fn.clone();
@@ -988,6 +988,8 @@ pub fn apple_segmented(
 
         let mut seg = view()
             .flex_1()
+            .min_w(px(0.0))
+            .overflow_hidden()
             .flex_row()
             .gap(px(5.0))
             .h_full()
@@ -1021,7 +1023,7 @@ pub fn apple_segmented(
             .child(
                 text(opt.label)
                     .text_size(px(if small { 12.0 } else { 13.0 }))
-                    .number_of_lines(1)
+                    .truncate()
                     .style_with(move |s| {
                         if is_active_text() {
                             s.font_weight(FontWeight::SEMIBOLD)
