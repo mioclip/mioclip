@@ -5,6 +5,26 @@ All notable changes to MioClip will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-23
+
+### Added
+- In-app Extension Store (`Discover` tab) with virtualized browsing, custom third-party HTTPS / loopback store sources, unified per-source 6-hour disk caching, and automatic mirror fallback.
+- One-shot startup extension update check with a sidebar red dot, a dismissible inline banner in Extensions (automatically filtering out updates requiring a newer MioClip), and a "Check extension updates on startup" setting in General → System & Shortcuts (enabled by default).
+- Upgraded result bubbles with Markdown rendering, long-content scrolling, detach/pin floating windows, and quick recall.
+- Toolbar overflow collapse with a configurable maximum visible item count and screen-width fallback; slow actions collapse into a cancellable loading pill with safe default network timeouts and a 10s streaming idle timeout.
+- Per-extension application allow/deny filtering and an upgraded extension source viewer.
+- Bounded diagnostic log viewer (`5 MiB` cap, reset on launch) with live refresh, searchable source picker, level filters, and a per-device verbose logging toggle.
+- WinGet package submission automation workflow and a `ManifestVersion 1.28.0` initial manifest helper.
+
+### Changed
+- Added Win32 `Edit` / `RichEdit` / WinForms / Delphi direct selection and editability reads with MSAA role/password fallback, fail-closed password protection, strict target ownership checks, and timeout isolation to eliminate long UIA stalls without touching the clipboard.
+- Upgraded the core framework to NSH `0.11.0` and `quickjs-jit` `0.15.3`.
+- Debounced diagnostic log search (`150ms`) with cleanup on close and added delayed idle working-set trimming after popup bar and detached bubble dismissal.
+
+### Fixed
+- Fixed English Settings segmented tab text overflow and overlap, clamped the diagnostic log modal inside the `760×500` minimum window, and ensured reactive background closures in NSH hover/active styles.
+- Improved macOS updater binary tracking and hid the Dock icon when closed to the tray.
+
 ## [0.4.0] - 2026-12-22
 
 ### Added
