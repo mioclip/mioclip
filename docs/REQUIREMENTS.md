@@ -348,13 +348,13 @@ Mac 的 `delete` 是退格键（`kVK_Delete`），PC 上的 Delete 是它的 `fo
 - 写入采用临时文件 + 替换，避免程序中断留下半个 JSON
 - 未知设置字段保留，便于未来版本降级运行
 - 配置版本号用于迁移；迁移失败时备份原文件并恢复默认值
-- `secret` 选项只存 Windows Credential Manager，不写入扩展配置或设置 JSON
+- `secret` 选项加密存储在本地 `secrets.json`（Windows 使用 DPAPI 加密），不写入扩展配置或设置 JSON
 
 ### 7.4 托盘
 
 托盘菜单至少包含：显示主界面、启用/暂停自动划词、打开扩展管理、导入扩展、退出。
 
-托盘、主窗口和动作条共享一个 UI 线程消息泵；捕获线程不得直接操作任何 Slint 对象。
+托盘、主窗口和动作条共享一个 UI 线程事件循环；捕获线程不得直接操作任何 NSH UI 对象。
 
 ---
 
@@ -363,21 +363,17 @@ Mac 的 `delete` 是退格键（`kVK_Delete`），PC 上的 Delete 是它的 `fo
 ### 8.1 crate 划分
 
 ```
-mioclip          托盘常驻的可执行程序：装配、设置、单实例、热键、开机自启
-mioclip-core     选区引擎：钩子、手势、UIA/MSAA/剪贴板捕获
+mioclip-app      NSH 桌面界面、动作条、托盘、热键、设置、同步、更新与装配
+mioclip-core     选区引擎：钩子、手势、UIA/OLE/剪贴板捕获
 mioclip-ext      扩展模型：配置解析、匹配管线、动作定义、URL 模板、按键翻译
-mioclip-exec     动作执行：ShellExecute、SendInput、剪贴板、before/after 步骤
-mioclip-script   脚本宿主：PowerShell 子进程、JS 引擎（待做，挂在 exec 下面）
-mioclip-ui       Slint 界面、托盘、热键、装配
+mioclip-exec     动作执行：ShellExecute、SendInput、剪贴板、before/after 步骤、PowerShell 与 QuickJS 宿主
 ```
 
-依赖单向：`mioclip → ui → exec → ext → core`。`core` 不知道扩展存在，`ext` 不知道 UI 存在。
+依赖单向：`mioclip-app → exec → ext → core`。`core` 不知道扩展存在，`ext` 不知道 UI 存在。
 
 **`ext` 与 `exec` 的分界线是"有没有副作用"**，不是"是不是 Windows 相关"。
 URL 模板展开、按键组合翻译、Mac 键码表——这些全是纯函数，留在 `ext` 里，
 在任何机器上都能测；真正去调 `SendInput`、`ShellExecuteW`、动剪贴板的那一层才是 `exec`。
-这条线是有代价才划的：`ext` 至今零 `windows` 依赖、零 `cfg(windows)`，
-整个匹配与翻译层因此能被 133 个单元测试直接覆盖。
 
 ### 8.2 线程模型 ★
 
@@ -385,18 +381,16 @@ URL 模板展开、按键组合翻译、Mac 键码表——这些全是纯函数
 
 | 线程 | 职责 | 约束 |
 |---|---|---|
-| 钩子线程 | `WH_MOUSE_LL` + 消息泵 | 回调内**只做快照**。超过 `LowLevelHooksTimeout`（默认 300ms）系统会静默摘钩 |
-| 捕获线程 | 持有 UIA 的 COM 对象（STA），跑完整捕获链 | 剪贴板兜底会阻塞至 500ms，**必须**独立于 UI |
-| UI 线程 | Slint 事件循环、托盘、全局热键 | Win32 消息泵由 Slint 的 winit 后端提供 |
-| 脚本执行 | 子进程 / 线程池 | 带超时，结果回传 UI |
+| 钩子线程 | 底层输入钩子 + 消息泵 | 回调内**只做快照**。超过系统超时阈值会被静默摘钩 |
+| 捕获线程 | 持有 UIA 的 COM 对象（MTA/STA 协调），跑完整捕获链 | 剪贴板兜底会阻塞，**必须**独立于 UI |
+| UI 线程 | NSH 事件循环、托盘、全局热键 | 负责所有界面渲染与状态更新 |
+| 脚本执行 | 子进程 / 工作线程 | 带超时，结果回传 UI |
 
 **为什么捕获必须离开 UI 线程**：剪贴板兜底会模拟 Ctrl+C 然后轮询等待目标程序响应。如果目标程序恰好是我们自己，而捕获又跑在 UI 线程上，那就是自己等自己——死锁。Cherry Studio 的 Electron 主进程至今带着这个 bug。我们从架构上排除���。
 
 ### 8.3 UI 技术选型
 
-Slint。选型理由与被否决的方案（GPUI 的 crates.io 版本缺 `WS_EX_TOPMOST` 和 `SW_SHOWNOACTIVATE`；iced 根本没有 `active` 字段）记录在项目记忆里。
-
-Slint 未暴露「不抢焦点」，对策是穿透到 HWND 自行设置扩展样式——反正这层 Win32 代码无论如何都要写。**M2 第一件事就是验证这条路可行**，不通则整个 UI 选型需要重来。
+早期原型曾评估并验证 Slint，后续已整体迁移至纯 Rust + **NSH (`0.10.1`)**，统一主窗口、设置页、动作条与系统托盘体验，并通过 `Headless` 测试覆盖深浅色主题渲染。
 
 ### 8.4 PopClip 导入策略
 
@@ -431,11 +425,11 @@ Slint 未暴露「不抢焦点」，对策是穿透到 HWND 自行设置扩展�
 
 ## 9. 非目标
 
-- **不做跨平台。** macOS 有 PopClip 本尊。
-- **不做云同步。** 配置就是文件。
-- **不做扩展商店。** 至少 1.0 不做。
 - **不做脚本沙箱。** 与 PopClip 一致，靠明确告知而非技术隔离。
 - **不追求 100% PopClip 兼容。** AppleScript 类扩展注定带不过来。
+- **暂不做键盘触发选区与动作条键盘导航。** 后续视需求再评估。
+
+> 注：早期“不做跨平台 / 不做云同步 / 不做扩展商店”等限制已随 `v0.4.0`（WebDAV/S3 同步、macOS/Linux 核心代码合入）与后续路线图（应用内扩展商店，见 [`docs/ROADMAP.md`](ROADMAP.md)）失效。
 
 ---
 
