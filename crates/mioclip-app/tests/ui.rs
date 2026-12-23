@@ -1570,6 +1570,16 @@ fn tooltip_fixture_shows_and_hides_on_hover() -> Result<(), String> {
     app.wait_for("TooltipTarget")?;
     app.hover("id:tip-target")?;
     app.wait_for("复制")?;
+    let tip = app
+        .screen()
+        .layout("复制")?
+        .ok_or("missing tooltip text node")?;
+    let w = tip.bounds.size.width.0;
+    let h = tip.bounds.size.height.0;
+    assert!(
+        h > 0.0 && h < 24.0 && w >= h,
+        "expected single-line horizontal tooltip, got {w}x{h}"
+    );
     Ok(())
 }
 

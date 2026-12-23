@@ -16,7 +16,7 @@ use crate::{
     backend::ExtensionItem,
     i18n::{t_owned, tr},
     ui::{
-        controls::{apple_switch, button_tooltip, icon_button},
+        controls::{apple_switch, button_tooltip, icon_button, wrapping_tooltip},
         icon_picker::{IconPickerState, IconPickerTarget},
         icons::{IconName, icon},
         installer::format_bilingual_error,
@@ -682,7 +682,7 @@ pub(super) fn render_extension_row(ctx: RowCtx) -> View {
                     };
                     view()
                         .min_w(px(0.0))
-                        .tooltip(button_tooltip(err_msg))
+                        .tooltip(wrapping_tooltip(err_msg))
                         .child(
                             text(err_msg)
                                 .text_size(px(10.5))

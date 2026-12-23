@@ -756,6 +756,34 @@ pub fn button_tooltip_with_delay(
         .placement(Placement::Bottom)
         .delay(delay_ms)
         .offset(px(6.0 * sc))
+        .min_h(px(26.0 * sc))
+        .justify_center()
+        .rounded(px(7.0 * sc))
+        .px(px(9.0 * sc))
+        .py(px(4.0 * sc))
+        .bg(rgb(0x1A1A1C))
+        .border_1()
+        .border_color(rgb(0xFFFFFF).opacity(0.16))
+        .shadow_md()
+        .child(
+            text(label)
+                .whitespace_nowrap()
+                .text_size(px(12.0 * sc))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(0xF0F0F2)),
+        )
+}
+
+pub fn button_tooltip(label: impl IntoReactive<SharedString>) -> TooltipElement {
+    button_tooltip_with_delay(label, 260.0)
+}
+
+pub fn wrapping_tooltip(label: impl IntoReactive<SharedString>) -> TooltipElement {
+    let sc = crate::ui::surface::ui_scale();
+    tooltip()
+        .placement(Placement::Bottom)
+        .delay(260.0)
+        .offset(px(6.0 * sc))
         .max_w(px(320.0 * sc))
         .min_h(px(26.0 * sc))
         .justify_center()
@@ -772,10 +800,6 @@ pub fn button_tooltip_with_delay(
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(0xF0F0F2)),
         )
-}
-
-pub fn button_tooltip(label: impl IntoReactive<SharedString>) -> TooltipElement {
-    button_tooltip_with_delay(label, 260.0)
 }
 
 pub fn apple_switch(
