@@ -70,6 +70,9 @@ struct MockState {
     diag_log_path: Option<std::path::PathBuf>,
     diag_read_count: usize,
     copied_texts: Vec<String>,
+    needs_ax_permission: bool,
+    grant_ax_on_open: bool,
+    ax_settings_opened: usize,
 }
 
 struct MockBackend {
@@ -653,6 +656,17 @@ impl AppBackend for MockBackend {
         String::new()
     }
     fn dismiss(&self) {}
+    fn needs_accessibility_permission(&self) -> bool {
+        self.state.lock().unwrap().needs_ax_permission
+    }
+    fn open_accessibility_settings(&self) -> bool {
+        let mut st = self.state.lock().unwrap();
+        st.ax_settings_opened += 1;
+        if st.grant_ax_on_open {
+            st.needs_ax_permission = false;
+        }
+        true
+    }
     fn run(&self, _rev: u32, _idx: u32) -> String {
         String::new()
     }
@@ -5726,6 +5740,105 @@ fn startup_extension_update_check_respects_preference_toggle() -> Result<(), Str
                 .iter()
                 .any(|(k, v, en)| k == "checkExtUpdatesOnStartup" && v.is_empty() && !*en),
             "expected checkExtUpdatesOnStartup=false change"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn accessibility_permission_banner_opens_settings_and_hides_once_granted() -> Result<(), String> {
+    // 1. Absent when permission is already granted.
+    {
+        let state = MockBackend::with_sample_data();
+        let driver = Arc::new(MockUpdateDriver {
+            available: Mutex::new(None),
+            installed: AtomicBool::new(false),
+        });
+        let id = register_test_fixture({
+            let s = state.clone();
+            move || build_app_with_backend(MockBackend::new(s), driver, 0)
+        });
+        let mut cfg = EngineConfig {
+            viewport: Size::new(Points(960.0), Points(660.0)),
+            ..EngineConfig::new(windowed_root_with::<TestHost>(move || TestHostProps { id }))
+        };
+        cfg.environment.os = Os::MacOs;
+        let mut app = Headless::start(cfg).expect("start headless app");
+        app.wait_for("工具条动作")?;
+        assert!(!app.shows("id:ax-permission-banner"));
+    }
+
+    // 2. Chinese: shown when missing, clicking "前往授权" invokes launcher and hides once granted.
+    {
+        let state = MockBackend::with_sample_data();
+        {
+            let mut st = state.lock().unwrap();
+            st.needs_ax_permission = true;
+            st.grant_ax_on_open = true;
+        }
+        let driver = Arc::new(MockUpdateDriver {
+            available: Mutex::new(None),
+            installed: AtomicBool::new(false),
+        });
+        let id = register_test_fixture({
+            let s = state.clone();
+            move || build_app_with_backend(MockBackend::new(s), driver, 0)
+        });
+        let mut cfg = EngineConfig {
+            viewport: Size::new(Points(960.0), Points(660.0)),
+            ..EngineConfig::new(windowed_root_with::<TestHost>(move || TestHostProps { id }))
+        };
+        cfg.environment.os = Os::MacOs;
+        let mut app = Headless::start(cfg).expect("start headless app");
+        app.wait_for("id:ax-permission-banner")?;
+        app.wait_for("需要辅助功能权限才能划词")?;
+        app.wait_for("前往授权")?;
+
+        let issues = audit_screen_layout(&app, 960.0, 660.0, "ZH 960x660 ax-banner");
+        assert!(
+            issues.is_empty(),
+            "Unexpected layout issues with AX banner (ZH):\n{}",
+            issues.join("\n")
+        );
+
+        app.press("id:ax-permission-open-btn")?;
+        app.wait_for_gone("id:ax-permission-banner", Duration::from_secs(1))?;
+        assert_eq!(state.lock().unwrap().ax_settings_opened, 1);
+    }
+
+    // 3. English rendering and compact 760x500 layout.
+    {
+        let state = MockBackend::with_sample_data();
+        {
+            let mut st = state.lock().unwrap();
+            st.snapshot.language = 2;
+            st.needs_ax_permission = true;
+            st.grant_ax_on_open = false;
+        }
+        let driver = Arc::new(MockUpdateDriver {
+            available: Mutex::new(None),
+            installed: AtomicBool::new(false),
+        });
+        let id = register_test_fixture({
+            let s = state.clone();
+            move || build_app_with_backend(MockBackend::new(s), driver, 0)
+        });
+        let mut cfg = EngineConfig {
+            viewport: Size::new(Points(760.0), Points(500.0)),
+            ..EngineConfig::new(windowed_root_with::<TestHost>(move || TestHostProps { id }))
+        };
+        cfg.environment.os = Os::MacOs;
+        let mut app = Headless::start(cfg).expect("start headless app");
+        app.wait_for("id:ax-permission-banner")?;
+        app.wait_for("Accessibility permission required")?;
+        app.wait_for("Open Settings")?;
+
+        let issues = audit_screen_layout(&app, 760.0, 500.0, "EN 760x500 ax-banner");
+        assert!(
+            issues.is_empty(),
+            "Unexpected layout issues with AX banner (EN):\n{}",
+            issues.join("\n")
         );
     }
 

@@ -145,6 +145,16 @@ fn run(shared: &Shared, sink: fn(Message)) {
         {
             let mut logged = false;
             loop {
+                if !win::accessibility_trusted() {
+                    if !logged {
+                        tracing::warn!(
+                            "waiting for macOS Accessibility permission before installing CGEventTap"
+                        );
+                        logged = true;
+                    }
+                    std::thread::sleep(Duration::from_secs(2));
+                    continue;
+                }
                 match MouseHook::start() {
                     Ok(pair) => {
                         if logged {
@@ -162,7 +172,7 @@ fn run(shared: &Shared, sink: fn(Message)) {
                             );
                             logged = true;
                         }
-                        std::thread::sleep(Duration::from_secs(1));
+                        std::thread::sleep(Duration::from_secs(2));
                     }
                 }
             }

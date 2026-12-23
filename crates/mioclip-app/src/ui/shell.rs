@@ -8,7 +8,7 @@ use std::{
     time::Duration,
 };
 
-use nsh_base::theme;
+use nsh_base::{button, theme};
 use nsh_core::{
     desktop::{
         Backdrop, QuitMode, Shortcut, TitleBarOptions, TitleBarStyle, WindowAttributes,
@@ -38,6 +38,7 @@ use crate::{
         },
         diagnostic_log_modal::{DiagnosticLogController, diagnostic_log_modal},
         extensions::{ExtensionListParams, extensions_page},
+        icons::{IconName, icon},
         installer::InstallerController,
         overview::{OverviewParams, overview_page},
         preferences::{PreferencesParams, ShortcutController, preferences_page},
@@ -46,7 +47,7 @@ use crate::{
         sidebar::{PAGES, sidebar, tray_icon},
         startup_hud::{StartupHudState, startup_hud_window},
         statistics::statistics_page,
-        surface::{WindowMaterial, text_primary, ui_page_transition},
+        surface::{WindowMaterial, text_muted, text_primary, ui_page_transition},
         theme::apply_appearance,
     },
     updater::{UpdateDriver, UpdatePhase, UpdatePriority, UpdaterController, wall_clock_ms},
@@ -306,6 +307,69 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
     let main_win: Stored<Option<WindowRef>> = stored(None);
     let prev_ui_scale: Stored<u8> = stored(snapshot.with_untracked(|s| s.ui_scale));
     let global_err = signal(None::<String>);
+    let needs_ax_permission = signal(backend.needs_accessibility_permission());
+    let ax_poll_running = stored(false);
+    let ax_owner = Owner::current();
+    let start_ax_poll: Rc<dyn Fn()> = {
+        let b_ax = backend.clone();
+        Rc::new(move || {
+            if headless
+                || !untracked(|| main_open.try_get()).unwrap_or(false)
+                || !untracked(|| needs_ax_permission.try_get()).unwrap_or(false)
+                || ax_poll_running.try_with(|r| *r).unwrap_or(true)
+            {
+                return;
+            }
+            let _ = ax_poll_running.try_with(|r| *r = true);
+            let b_poll = b_ax.clone();
+            ax_owner.run(|| {
+                spawn(async move {
+                    loop {
+                        timer(Duration::from_secs(1)).await;
+                        if !untracked(|| main_open.try_get()).unwrap_or(false) {
+                            let _ = ax_poll_running.try_with(|r| *r = false);
+                            break;
+                        }
+                        if !b_poll.needs_accessibility_permission() {
+                            let _ = needs_ax_permission.try_set(false);
+                            let _ = ax_poll_running.try_with(|r| *r = false);
+                            break;
+                        }
+                    }
+                });
+            });
+        })
+    };
+    start_ax_poll();
+    if !headless {
+        let b_recheck = backend.clone();
+        let start_poll_cb = Rc::clone(&start_ax_poll);
+        effect(move || {
+            let is_open = main_open.get();
+            let _is_active = lifecycle() == nsh_core::platform::Lifecycle::Active;
+            if !is_open {
+                return;
+            }
+            let b_check = b_recheck.clone();
+            let start_poll = Rc::clone(&start_poll_cb);
+            spawn(async move {
+                let missing = b_check.needs_accessibility_permission();
+                if untracked(|| needs_ax_permission.try_get()) != Some(missing) {
+                    let _ = needs_ax_permission.try_set(missing);
+                }
+                if missing {
+                    start_poll();
+                }
+            });
+        });
+    }
+    let b_ax_open = backend.clone();
+    let on_open_ax_settings: Rc<dyn Fn()> = Rc::new(move || {
+        let _ = b_ax_open.open_accessibility_settings();
+        if !b_ax_open.needs_accessibility_permission() {
+            let _ = needs_ax_permission.try_set(false);
+        }
+    });
     let bar_open = signal(false);
 
     // Resize the main window proportionally when the user switches UI scale live.
@@ -2222,6 +2286,10 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
                                             .text_color(move || theme().destructive)
                                     },
                                 ))
+                                .child(accessibility_permission_banner(
+                                    needs_ax_permission,
+                                    on_open_ax_settings.clone(),
+                                ))
                                 .child(when(move || tab.get() == 0, {
                                     move || {
                                         overview_page(OverviewParams {
@@ -2487,6 +2555,105 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
     });
 
     view().child(main_window_el).child(hud_el).into_element()
+}
+
+/// Persistent macOS warning banner shown while Accessibility permission is missing.
+fn accessibility_permission_banner(
+    visible: Signal<bool>,
+    on_open_settings: Rc<dyn Fn()>,
+) -> impl IntoElement {
+    when(
+        move || visible.get(),
+        move || {
+            let on_open = Rc::clone(&on_open_settings);
+            view()
+                .test_id("ax-permission-banner")
+                .flex_row()
+                .items_center()
+                .gap(px(12.0))
+                .px(px(14.0))
+                .py(px(11.0))
+                .rounded(px(12.0))
+                .border_1()
+                .border_color(move || {
+                    theme()
+                        .color("warning")
+                        .unwrap_or_else(|| theme().primary)
+                        .opacity(0.30)
+                })
+                .bg(move || {
+                    theme()
+                        .color("warning")
+                        .unwrap_or_else(|| theme().primary)
+                        .opacity(0.09)
+                })
+                .child(
+                    view()
+                        .w(px(32.0))
+                        .h(px(32.0))
+                        .rounded(px(8.0))
+                        .flex_shrink_0()
+                        .items_center()
+                        .justify_center()
+                        .bg(move || {
+                            theme()
+                                .color("warning")
+                                .unwrap_or_else(|| theme().primary)
+                                .opacity(0.14)
+                        })
+                        .child(icon(IconName::ShieldAlert, 16.0, 2.0, move || {
+                            theme().color("warning").unwrap_or_else(|| theme().primary)
+                        })),
+                )
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .gap(px(2.0))
+                        .child(
+                            text(move || t_owned("需要辅助功能权限才能划词"))
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(text_primary),
+                        )
+                        .child(
+                            text(move || {
+                                t_owned(
+                                    "授权后即可在任意应用中选中文字弹出工具条，开启后会自动生效。",
+                                )
+                            })
+                            .text_size(px(12.0))
+                            .text_color(text_muted),
+                        ),
+                )
+                .child(
+                    button()
+                        .test_id("ax-permission-open-btn")
+                        .accessibility_label(move || Some(t_owned("前往授权")))
+                        .flex_shrink_0()
+                        .h(px(30.0))
+                        .px(px(12.0))
+                        .rounded(px(8.0))
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .bg(move || theme().primary)
+                        .hover(|s| s.opacity(0.90))
+                        .active(|s| s.opacity(0.80))
+                        .focus_visible(|s| s.border_1().border_color(move || theme().ring))
+                        .on_press(move || on_open())
+                        .child(
+                            text(move || t_owned("前往授权"))
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(move || theme().primary_foreground),
+                        )
+                        .child(icon(IconName::ExternalLink, 12.5, 2.0, move || {
+                            theme().primary_foreground
+                        })),
+                )
+        },
+    )
 }
 
 /// Toggle macOS Dock icon / running dot visibility when hiding to or reopening

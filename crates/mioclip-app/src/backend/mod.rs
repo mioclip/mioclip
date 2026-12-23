@@ -61,6 +61,14 @@ pub trait AppBackend: Send + Sync + 'static {
     /// Publish the visible bounding box `[left, top, right, bottom]` (in DIP) of the floating
     /// overlay window so clicks in transparent padding pass through and dismiss the bar.
     fn set_overlay_visual_rect(&self, _rect: Option<[f32; 4]>) {}
+    /// Whether macOS Accessibility permission is currently missing (always `false` off macOS).
+    fn needs_accessibility_permission(&self) -> bool {
+        false
+    }
+    /// Open OS Accessibility settings (and prompt the system trust dialog on macOS).
+    fn open_accessibility_settings(&self) -> bool {
+        false
+    }
     /// Read manifest and text script files for an extension bundle.
     fn extension_source(&self, _id: &str) -> Result<ExtensionSourceView, String> {
         Err("不支持查看源码".into())
@@ -2327,6 +2335,35 @@ impl AppBackend for LiveBackend {
         }
         #[cfg(not(target_os = "macos"))]
         let _ = rect;
+    }
+
+    fn needs_accessibility_permission(&self) -> bool {
+        #[cfg(all(target_os = "macos", debug_assertions))]
+        if std::env::var_os("MIOCLIP_DEBUG_AX_UNTRUSTED").is_some() {
+            return true;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            !win::accessibility_trusted()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    }
+
+    fn open_accessibility_settings(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            std::thread::spawn(|| {
+                let _ = win::open_accessibility_settings();
+            });
+            true
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
     }
 
     fn copy_text(&self, text: &str) -> bool {

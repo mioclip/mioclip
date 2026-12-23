@@ -455,6 +455,11 @@ fn translate_en(key: &str) -> Option<&'static str> {
         "暂无日志记录" => "No diagnostic logs yet",
         "清空" => "Clear",
         "刷新" => "Refresh",
+        "需要辅助功能权限才能划词" => "Accessibility permission required",
+        "授权后即可在任意应用中选中文字弹出工具条，开启后会自动生效。" => {
+            "Allow MioClip in System Settings to detect text selections. Takes effect automatically once enabled."
+        }
+        "前往授权" => "Open Settings",
         _ => return None,
     })
 }

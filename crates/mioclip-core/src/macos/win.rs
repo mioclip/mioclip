@@ -64,6 +64,17 @@ pub fn request_accessibility_permission() -> bool {
     }
 }
 
+/// Prompt the macOS Accessibility trust dialog (registering MioClip in the list if needed)
+/// and open System Settings directly to Privacy & Security -> Accessibility.
+pub fn open_accessibility_settings() -> bool {
+    let _ = request_accessibility_permission();
+    std::process::Command::new("/usr/bin/open")
+        .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
 fn frontmost_pid_inner(pump_runloop: bool) -> i32 {
     autoreleasepool(|_| {
         // Non-blocking run-loop pass so NSWorkspace refreshes activation notifications
