@@ -321,6 +321,8 @@ pub struct AppSnapshot {
     pub material: String,
     #[serde(default)]
     pub silent_start: bool,
+    #[serde(default = "default_true")]
+    pub check_ext_updates_on_startup: bool,
     #[serde(default)]
     pub verbose_diag_log: bool,
     #[serde(default)]
@@ -415,6 +417,7 @@ impl Default for AppSnapshot {
             accent: default_accent(),
             material: default_material(),
             silent_start: false,
+            check_ext_updates_on_startup: true,
             verbose_diag_log: false,
             auto: false,
             hold: false,

@@ -57,6 +57,7 @@ const GLYPHS: [NavGlyph; 5] = [
 #[allow(clippy::too_many_arguments)]
 pub fn sidebar(
     has_update: impl Fn() -> bool + 'static,
+    has_ext_update: impl Fn() -> bool + 'static,
     tab: Signal<usize>,
     auto: impl Fn() -> bool + 'static,
     hold: impl Fn() -> bool + 'static,
@@ -66,6 +67,7 @@ pub fn sidebar(
     on_toggle: impl Fn(&'static str, bool) + 'static,
 ) -> View {
     let has_update: Rc<dyn Fn() -> bool> = Rc::new(has_update);
+    let has_ext_update: Rc<dyn Fn() -> bool> = Rc::new(has_ext_update);
     let auto_fn: Rc<dyn Fn() -> bool> = Rc::new(auto);
     let hold_fn: Rc<dyn Fn() -> bool> = Rc::new(hold);
     let ext_count_fn: Rc<dyn Fn() -> usize> = Rc::new(ext_count);
@@ -150,6 +152,7 @@ pub fn sidebar(
     for (index, label) in PAGES.iter().enumerate() {
         let on_sel = on_select.clone();
         let has_upd = has_update.clone();
+        let has_ext_upd = has_ext_update.clone();
         let ext_c = ext_count_fn.clone();
         let rule_c = rule_count_fn.clone();
         let replay_sig = replays[index];
@@ -234,18 +237,37 @@ pub fn sidebar(
         } else if index == 1 {
             row_view = row_view.child(
                 view()
-                    .px(px(6.0))
-                    .py(px(2.0))
-                    .rounded_full()
-                    .bg(AdaptiveColor::new(
-                        rgb(0x000000).opacity(0.07),
-                        rgb(0xFFFFFF).opacity(0.13),
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(when(
+                        move || has_ext_upd(),
+                        || {
+                            view()
+                                .test_id("ext-update-dot")
+                                .accessible(true)
+                                .label(move || t_owned("有扩展可更新"))
+                                .w_2()
+                                .h_2()
+                                .rounded_full()
+                                .bg(move || theme().destructive)
+                        },
                     ))
                     .child(
-                        text(move || ext_c().to_string())
-                            .text_size(px(10.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(move || theme().foreground),
+                        view()
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .rounded_full()
+                            .bg(AdaptiveColor::new(
+                                rgb(0x000000).opacity(0.07),
+                                rgb(0xFFFFFF).opacity(0.13),
+                            ))
+                            .child(
+                                text(move || ext_c().to_string())
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(move || theme().foreground),
+                            ),
                     ),
             );
         } else if index == 2 {

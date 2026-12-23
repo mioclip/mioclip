@@ -723,6 +723,12 @@ impl Model {
                 .get("silent start")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false),
+            check_ext_updates_on_startup: self
+                .prefs
+                .extra
+                .get("check extension updates on startup")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true),
             auto: self.prefs.auto_trigger,
             hold: self.prefs.hold_trigger,
             fallback: self.prefs.clipboard_fallback,
@@ -777,6 +783,10 @@ impl Model {
             }
             "silentStart" => {
                 next.extra.insert("silent start".into(), json!(enabled));
+            }
+            "checkExtUpdatesOnStartup" => {
+                next.extra
+                    .insert("check extension updates on startup".into(), json!(enabled));
             }
             "verboseDiagLog" => {
                 next.verbose_diagnostic_log = enabled;

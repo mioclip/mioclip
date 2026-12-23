@@ -78,6 +78,7 @@ pub fn App() -> impl IntoElement {
         updater_driver: Arc::new(NshUpdaterDriver::default()),
         initial_tab: 0,
         headless_mode: false,
+        check_ext_updates_on_startup: true,
     })
 }
 
@@ -92,6 +93,22 @@ pub fn build_app_with_backend(
         updater_driver,
         initial_tab,
         headless_mode: true,
+        check_ext_updates_on_startup: false,
+    })
+}
+
+/// Builds the full UI shell with the one-shot startup extension update check enabled.
+pub fn build_app_with_startup_ext_check(
+    backend: Rc<dyn AppBackend>,
+    updater_driver: Arc<dyn UpdateDriver>,
+    initial_tab: usize,
+) -> impl IntoElement {
+    mioclip_shell(ShellConfig {
+        backend,
+        updater_driver,
+        initial_tab,
+        headless_mode: true,
+        check_ext_updates_on_startup: true,
     })
 }
 

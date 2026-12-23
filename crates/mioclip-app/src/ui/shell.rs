@@ -57,6 +57,7 @@ pub struct ShellConfig {
     pub updater_driver: Arc<dyn UpdateDriver>,
     pub initial_tab: usize,
     pub headless_mode: bool,
+    pub check_ext_updates_on_startup: bool,
 }
 
 type SnapshotEnvKey = (u8, u8, String, String, u8);
@@ -263,6 +264,7 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
     let silent_launch =
         !headless && initial_snap.silent_start && !launch_args.iter().any(|a| !a.trim().is_empty());
 
+    let initial_ext_update_pref = initial_snap.check_ext_updates_on_startup;
     let tray_auto = signal(initial_snap.auto);
     let tray_hold = signal(initial_snap.hold);
     let snapshot = signal(initial_snap);
@@ -276,6 +278,28 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
     let diag_log = DiagnosticLogController::new();
     let prefs_tab = signal(SharedString::from(initial_prefs_tab));
     let stats_tick = signal(0_u64);
+    let store_versions: Signal<Rc<Vec<crate::backend::store::StoreVersionEntry>>> =
+        signal(Rc::new(Vec::new()));
+    let ext_updates_dismissed = signal(false);
+    let ext_update_count: Rc<dyn Fn() -> usize> = Rc::new(move || {
+        if ext_updates_dismissed.get() {
+            return 0;
+        }
+        let versions = store_versions.get();
+        if versions.is_empty() {
+            return 0;
+        }
+        snapshot.with(|s| {
+            if !s.check_ext_updates_on_startup {
+                return 0;
+            }
+            crate::backend::store::count_available_updates(
+                &versions,
+                &s.extensions,
+                env!("CARGO_PKG_VERSION"),
+            )
+        })
+    });
     let main_open = signal(!silent_launch);
     if !headless && os().is_desktop() {
         effect(move || {
@@ -1962,8 +1986,10 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
         // Initial background update check & startup rule subscription sync
         let upd_boot = updater;
         let b_sync_boot = backend.clone();
+        let b_ext_check = backend.clone();
         let b_boot_trim = backend.clone();
         let ref_sync_boot = refresh_snapshot.clone();
+        let check_ext_boot = cfg.check_ext_updates_on_startup && initial_ext_update_pref;
         spawn(async move {
             timer(Duration::from_millis(1200)).await;
             upd_boot.check_in_background(false);
@@ -1974,9 +2000,29 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
             {
                 ref_sync_boot();
             }
+            if check_ext_boot && let Ok(cat) = b_ext_check.fetch_store_catalog(false).await {
+                let entries: Vec<crate::backend::store::StoreVersionEntry> = cat
+                    .extensions
+                    .iter()
+                    .map(crate::backend::store::StoreVersionEntry::from_item)
+                    .collect();
+                let _ = store_versions.try_set(Rc::new(entries));
+            }
             timer(Duration::from_millis(1500)).await;
             if !untracked(|| bar_open.try_get()).unwrap_or(false) {
                 b_boot_trim.trim_memory();
+            }
+        });
+    } else if cfg.check_ext_updates_on_startup && initial_ext_update_pref {
+        let b_ext_check = backend.clone();
+        spawn(async move {
+            if let Ok(cat) = b_ext_check.fetch_store_catalog(false).await {
+                let entries: Vec<crate::backend::store::StoreVersionEntry> = cat
+                    .extensions
+                    .iter()
+                    .map(crate::backend::store::StoreVersionEntry::from_item)
+                    .collect();
+                let _ = store_versions.try_set(Rc::new(entries));
             }
         });
     }
@@ -1990,6 +2036,7 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
         let apply_hk_c = shortcut_ctrl.clone();
         let inst_c = installer.clone();
         let sub_c = sub_ctrl.clone();
+        let ext_upd_c = ext_update_count.clone();
 
         move || {
             if !headless {
@@ -2028,8 +2075,10 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
                 )
             });
             let hu_sb = has_update.clone();
+            let ext_upd_sb = ext_upd_c.clone();
             let sb = sidebar(
                 move || hu_sb(),
+                move || ext_upd_sb() > 0,
                 tab,
                 move || snapshot.with(|s| s.auto),
                 move || snapshot.with(|s| s.hold),
@@ -2127,6 +2176,7 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
                                     let chc = on_change_c.clone();
                                     let rfc = refresh_c.clone();
                                     let ic = inst_c.clone();
+                                    let ext_upd_ext = ext_upd_c.clone();
                                     move || {
                                         extensions_page(ExtensionListParams {
                                             backend: bc.clone(),
@@ -2140,6 +2190,10 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
                                                 snapshot.with(|s| s.store_sources.clone())
                                             }),
                                             open_settings_id: open_ext_settings,
+                                            ext_update_count: ext_upd_ext.clone(),
+                                            on_dismiss_ext_updates: Rc::new(move || {
+                                                let _ = ext_updates_dismissed.try_set(true);
+                                            }),
                                         })
                                     }
                                 }))

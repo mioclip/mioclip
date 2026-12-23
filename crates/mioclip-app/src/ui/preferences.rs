@@ -127,6 +127,7 @@ where
     let gs_hk = params.get_snapshot.clone();
     let gs_prio = params.get_snapshot.clone();
     let gs_backup = params.get_snapshot.clone();
+    let gs_ext_upd = params.get_snapshot.clone();
     let gs_sil = params.get_snapshot;
 
     let ch_lang = params.on_change.clone();
@@ -145,6 +146,7 @@ where
     let ch_cfb = params.on_change.clone();
     let ch_prio = params.on_change.clone();
     let ch_backup = params.on_change.clone();
+    let ch_ext_upd = params.on_change.clone();
     let ch_sil = params.on_change;
     let shortcut = params.shortcut;
 
@@ -518,6 +520,13 @@ where
                         move || t_owned("启动时不打开主窗口，仅在后台托盘运行并显示轻提示。"),
                         move || gs_sil().silent_start,
                         move |next| ch_sil("silentStart", "", next),
+                    ))
+                    .child(pref_divider())
+                    .child(setting_row(
+                        move || t_owned("启动时检查扩展更新"),
+                        move || t_owned("启动时检测一次已安装扩展的新版本，并在侧边栏与扩展页提示。"),
+                        move || gs_ext_upd().check_ext_updates_on_startup,
+                        move |next| ch_ext_upd("checkExtUpdatesOnStartup", "", next),
                     ))
                     .child(when(
                         move || hk_err_vis.error.get().is_some() || login_err.get().is_some(),

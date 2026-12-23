@@ -189,6 +189,10 @@ fn translate_en(key: &str) -> Option<&'static str> {
         "启动时不打开主窗口，仅在后台托盘运行并显示轻提示。" => {
             "Start in the system tray without opening the main window, showing a brief status banner."
         }
+        "启动时检查扩展更新" => "Check extension updates on startup",
+        "启动时检测一次已安装扩展的新版本，并在侧边栏与扩展页提示。" => {
+            "Check installed extensions once at launch and show a badge when updates are available."
+        }
         "已在后台就绪" => "Ready in background",
         "选中文本即刻弹出工具条" => "Select text anywhere to show actions",
         "划词即刻弹出，或按" => "Select text or press",
@@ -433,6 +437,10 @@ fn translate_en(key: &str) -> Option<&'static str> {
         "运行日志" => "Run logs",
         "来源筛选" => "Source filter",
         "全部来源" => "All sources",
+        "有扩展可更新" => "Extension updates available",
+        "更新全部" => "Update all",
+        "前往商店" => "Open Store",
+        "忽略提示" => "Dismiss",
         "系统核心" => "System core",
         "搜索来源或扩展…" => "Search sources or extensions…",
         "未找到匹配来源" => "No matching sources",

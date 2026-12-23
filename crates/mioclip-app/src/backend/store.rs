@@ -886,6 +886,86 @@ pub fn classify_store_item(
     StoreItemStatus::Installed
 }
 
+/// Lightweight version snapshot extracted from the store catalog for startup update checks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoreVersionEntry {
+    pub id: String,
+    pub version: Option<String>,
+    pub min_app_version: Option<String>,
+}
+
+impl StoreVersionEntry {
+    pub fn from_item(item: &StoreExtensionItem) -> Self {
+        Self {
+            id: item.id.clone(),
+            version: item.version.clone(),
+            min_app_version: item.min_app_version.clone(),
+        }
+    }
+}
+
+/// Counts installed non-builtin extensions that have a newer compatible version in the catalog.
+pub fn count_available_updates(
+    catalog: &[StoreVersionEntry],
+    installed: &[crate::backend::types::ExtensionItem],
+    current_app_version: &str,
+) -> usize {
+    if catalog.is_empty() || installed.is_empty() {
+        return 0;
+    }
+    let cur_app = parse_version(current_app_version);
+    let installed_map: std::collections::HashMap<String, Option<&str>> = installed
+        .iter()
+        .filter(|e| !e.builtin && !e.folder && !e.separator)
+        .map(|e| (e.id.to_ascii_lowercase(), e.version.as_deref()))
+        .collect();
+    if installed_map.is_empty() {
+        return 0;
+    }
+    let mut seen = HashSet::new();
+    let mut updates = 0usize;
+    for item in catalog {
+        let key = item.id.to_ascii_lowercase();
+        if !seen.insert(key.clone()) {
+            continue;
+        }
+        let Some(&installed_ver) = installed_map.get(&key) else {
+            continue;
+        };
+        if let (Some(req_raw), Some(cur_app_ver)) = (
+            item.min_app_version
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            cur_app.as_ref(),
+        ) && let Some(req_ver) = parse_version(req_raw)
+            && req_ver.cmp_precedence(cur_app_ver) == std::cmp::Ordering::Greater
+        {
+            continue;
+        }
+        let Some(latest_raw) = item
+            .version
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let is_newer = match (
+            installed_ver.and_then(parse_version),
+            parse_version(latest_raw),
+        ) {
+            (None, Some(_)) => true,
+            (Some(cur), Some(latest)) => latest.cmp_precedence(&cur) == std::cmp::Ordering::Greater,
+            _ => false,
+        };
+        if is_newer {
+            updates += 1;
+        }
+    }
+    updates
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1211,5 +1291,72 @@ mod tests {
                 required: "0.5.0".into(),
             }
         );
+    }
+
+    #[test]
+    fn count_available_updates_handles_newer_same_incompatible_and_duplicates() {
+        use crate::backend::types::ExtensionItem;
+
+        let make_ext = |id: &str, ver: Option<&str>, builtin: bool| ExtensionItem {
+            id: id.into(),
+            name: id.into(),
+            version: ver.map(str::to_owned),
+            enabled: true,
+            builtin,
+            online: true,
+            error: None,
+            separator: false,
+            folder: false,
+            folder_items: Vec::new(),
+            parent_folder: None,
+            icon: None,
+            custom_icon: None,
+            default_icon: None,
+            description: None,
+            fields: Vec::new(),
+            app_filter: None,
+        };
+
+        let installed = vec![
+            make_ext("com.demo.update", Some("1.0.0"), false),
+            make_ext("com.demo.same", Some("1.2.0"), false),
+            make_ext("com.demo.incompat", Some("1.0.0"), false),
+            make_ext("com.demo.unversioned", None, false),
+            make_ext("builtin.copy", Some("1.0.0"), true),
+        ];
+        let catalog = vec![
+            StoreVersionEntry {
+                id: "com.demo.update".into(),
+                version: Some("1.3.0".into()),
+                min_app_version: Some("0.4.0".into()),
+            },
+            // Duplicate ID (lower version) should be ignored (first source wins).
+            StoreVersionEntry {
+                id: "COM.DEMO.UPDATE".into(),
+                version: Some("9.9.9".into()),
+                min_app_version: None,
+            },
+            StoreVersionEntry {
+                id: "com.demo.same".into(),
+                version: Some("1.2.0".into()),
+                min_app_version: None,
+            },
+            StoreVersionEntry {
+                id: "com.demo.incompat".into(),
+                version: Some("2.0.0".into()),
+                min_app_version: Some("0.9.0".into()),
+            },
+            StoreVersionEntry {
+                id: "com.demo.unversioned".into(),
+                version: Some("0.1.0".into()),
+                min_app_version: None,
+            },
+            StoreVersionEntry {
+                id: "builtin.copy".into(),
+                version: Some("9.9.9".into()),
+                min_app_version: None,
+            },
+        ];
+        assert_eq!(count_available_updates(&catalog, &installed, "0.4.0"), 2);
     }
 }

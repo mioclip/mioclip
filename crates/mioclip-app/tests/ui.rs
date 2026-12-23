@@ -112,6 +112,7 @@ fn sample_snapshot() -> AppSnapshot {
         accent: "blue".to_owned(),
         material: "window".to_owned(),
         silent_start: false,
+        check_ext_updates_on_startup: true,
         verbose_diag_log: false,
         auto: true,
         hold: true,
@@ -406,6 +407,7 @@ impl AppBackend for MockBackend {
             "hold" => st.snapshot.hold = enabled,
             "fallback" => st.snapshot.fallback = enabled,
             "silentStart" => st.snapshot.silent_start = enabled,
+            "checkExtUpdatesOnStartup" => st.snapshot.check_ext_updates_on_startup = enabled,
             "verboseDiagLog" => st.snapshot.verbose_diag_log = enabled,
             "clickFeedback" => st.snapshot.click_feedback = value.parse().unwrap_or(1),
             "tooltipSpeed" => st.snapshot.tooltip_speed = value.parse().unwrap_or(3),
@@ -5480,5 +5482,184 @@ fn bilingual_ui_layout_has_no_overflow_or_overlap() -> Result<(), String> {
         all_issues.len(),
         all_issues.join("\n")
     );
+    Ok(())
+}
+
+#[test]
+fn startup_extension_update_check_shows_dot_banner_and_dismisses_cleanly() -> Result<(), String> {
+    let state = MockBackend::with_sample_data();
+    {
+        let mut st = state.lock().unwrap();
+        st.snapshot.language = 2; // English at min window width to verify zero overflow
+        st.store_catalog = vec![StoreExtensionItem {
+            id: "cloud.translate".into(),
+            folder_name: "Translate".into(),
+            name: "Translate".into(),
+            name_zh: "翻译".into(),
+            name_en: "Translate".into(),
+            description: "Translate selected text".into(),
+            description_zh: "翻译所选文本".into(),
+            category: "language".into(),
+            icon: "globe".into(),
+            version: Some("1.5.0".into()),
+            min_app_version: Some("0.4.0".into()),
+            author: None,
+            author_url: None,
+            featured: false,
+            featured_order: None,
+            r#type: "js".into(),
+            has_options: false,
+            download_url: "https://example.com/Translate.mioclipextz".into(),
+            source_id: "official".into(),
+            source_name: "MioClip 官方源".into(),
+        }];
+    }
+    let driver = Arc::new(MockUpdateDriver {
+        available: Mutex::new(None),
+        installed: AtomicBool::new(false),
+    });
+
+    let id = register_test_fixture({
+        let s = state.clone();
+        move || mioclip_app::build_app_with_startup_ext_check(MockBackend::new(s), driver, 1)
+    });
+    let mut cfg = EngineConfig {
+        viewport: Size::new(Points(760.0), Points(500.0)),
+        ..EngineConfig::new(windowed_root_with::<TestHost>(move || TestHostProps { id }))
+    };
+    cfg.environment.os = Os::Windows;
+    let mut app = Headless::start(cfg).expect("start headless app");
+
+    app.wait_for("id:ext-update-dot")?;
+    app.wait_for("id:ext-update-banner")?;
+    app.wait_for("text:/1 extension update available/")?;
+    app.settle();
+
+    let issues = audit_screen_layout(&app, 760.0, 500.0, "EN 760x500 ext-update-banner");
+    assert!(
+        issues.is_empty(),
+        "Unexpected layout issues with update banner:\n{}",
+        issues.join("\n")
+    );
+
+    assert_eq!(
+        state.lock().unwrap().store_fetch_calls.len(),
+        1,
+        "expected exactly one startup store catalog fetch"
+    );
+
+    app.press("id:ext-update-banner-dismiss")?;
+    app.wait_for_gone("id:ext-update-banner", Duration::from_secs(1))?;
+    app.wait_for_gone("id:ext-update-dot", Duration::from_secs(1))?;
+    Ok(())
+}
+
+#[test]
+fn startup_extension_update_check_respects_preference_toggle() -> Result<(), String> {
+    let catalog = vec![StoreExtensionItem {
+        id: "cloud.translate".into(),
+        folder_name: "Translate".into(),
+        name: "Translate".into(),
+        name_zh: "翻译".into(),
+        name_en: "Translate".into(),
+        description: "Translate selected text".into(),
+        description_zh: "翻译所选文本".into(),
+        category: "language".into(),
+        icon: "globe".into(),
+        version: Some("1.5.0".into()),
+        min_app_version: Some("0.4.0".into()),
+        author: None,
+        author_url: None,
+        featured: false,
+        featured_order: None,
+        r#type: "js".into(),
+        has_options: false,
+        download_url: "https://example.com/Translate.mioclipextz".into(),
+        source_id: "official".into(),
+        source_name: "MioClip 官方源".into(),
+    }];
+
+    // Part A: Disabled preference skips startup store fetch completely.
+    {
+        let state = MockBackend::with_sample_data();
+        {
+            let mut st = state.lock().unwrap();
+            st.snapshot.check_ext_updates_on_startup = false;
+            st.store_catalog = catalog.clone();
+        }
+        let driver = Arc::new(MockUpdateDriver {
+            available: Mutex::new(None),
+            installed: AtomicBool::new(false),
+        });
+        let id = register_test_fixture({
+            let s = state.clone();
+            move || mioclip_app::build_app_with_startup_ext_check(MockBackend::new(s), driver, 1)
+        });
+        let mut cfg = EngineConfig {
+            viewport: Size::new(Points(760.0), Points(500.0)),
+            ..EngineConfig::new(windowed_root_with::<TestHost>(move || TestHostProps { id }))
+        };
+        cfg.environment.os = Os::Windows;
+        let mut app = Headless::start(cfg).expect("start headless app");
+        app.wait(Duration::from_millis(100))?;
+        app.settle();
+
+        assert!(
+            state.lock().unwrap().store_fetch_calls.is_empty(),
+            "expected no startup store fetch when preference is false"
+        );
+        assert!(!app.shows("id:ext-update-dot"));
+        assert!(!app.shows("id:ext-update-banner"));
+    }
+
+    // Part B: Enabled preference fetches once, renders cleanly in EN 760x500 Settings,
+    // and toggling it off immediately hides the sidebar red dot.
+    {
+        let state = MockBackend::with_sample_data();
+        {
+            let mut st = state.lock().unwrap();
+            st.snapshot.language = 2;
+            st.snapshot.check_ext_updates_on_startup = true;
+            st.store_catalog = catalog;
+        }
+        let driver = Arc::new(MockUpdateDriver {
+            available: Mutex::new(None),
+            installed: AtomicBool::new(false),
+        });
+        let id = register_test_fixture({
+            let s = state.clone();
+            move || mioclip_app::build_app_with_startup_ext_check(MockBackend::new(s), driver, 4)
+        });
+        let mut cfg = EngineConfig {
+            viewport: Size::new(Points(760.0), Points(500.0)),
+            ..EngineConfig::new(windowed_root_with::<TestHost>(move || TestHostProps { id }))
+        };
+        cfg.environment.os = Os::Windows;
+        let mut app = Headless::start(cfg).expect("start headless app");
+
+        app.wait_for("id:ext-update-dot")?;
+        app.wait_for("Check extension updates on startup")?;
+        app.settle();
+
+        let issues = audit_screen_layout(&app, 760.0, 500.0, "EN 760x500 settings-ext-update-pref");
+        assert!(
+            issues.is_empty(),
+            "Unexpected layout issues on Settings General:\n{}",
+            issues.join("\n")
+        );
+
+        app.press("label:Check extension updates on startup")?;
+        app.wait_for_gone("id:ext-update-dot", Duration::from_secs(1))?;
+        assert!(
+            state
+                .lock()
+                .unwrap()
+                .changes
+                .iter()
+                .any(|(k, v, en)| k == "checkExtUpdatesOnStartup" && v.is_empty() && !*en),
+            "expected checkExtUpdatesOnStartup=false change"
+        );
+    }
+
     Ok(())
 }

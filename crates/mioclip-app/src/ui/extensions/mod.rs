@@ -295,6 +295,8 @@ pub struct ExtensionListParams<F> {
     pub get_extensions: F,
     pub get_store_sources: Rc<dyn Fn() -> Vec<mioclip_runtime::settings::StoreSourceConfig>>,
     pub open_settings_id: Signal<Option<String>>,
+    pub ext_update_count: Rc<dyn Fn() -> usize>,
+    pub on_dismiss_ext_updates: Rc<dyn Fn()>,
 }
 
 pub fn extensions_page<F>(params: ExtensionListParams<F>) -> impl IntoElement
@@ -507,6 +509,11 @@ where
     let inst_bar = params.installer.clone();
     let inst_update_all = params.installer.clone();
     let inst_update_busy = params.installer.clone();
+    let inst_banner = params.installer.clone();
+    let backend_store_banner = params.backend.clone();
+    let ext_upd_show = params.ext_update_count.clone();
+    let ext_upd_txt = params.ext_update_count.clone();
+    let on_dismiss_upd = params.on_dismiss_ext_updates.clone();
     let on_change_sep = params.on_change.clone();
     let on_change_folder = params.on_change.clone();
     let on_change_reload = params.on_change.clone();
@@ -520,6 +527,11 @@ where
         let inst_bar = inst_bar.clone();
         let inst_update_all = inst_update_all.clone();
         let inst_update_busy = inst_update_busy.clone();
+        let inst_banner = inst_banner.clone();
+        let backend_store_banner = backend_store_banner.clone();
+        let ext_upd_show = ext_upd_show.clone();
+        let ext_upd_txt = ext_upd_txt.clone();
+        let on_dismiss_upd = on_dismiss_upd.clone();
         let backend_store_open = backend_store_open.clone();
 
         let add_menu = popover()
@@ -702,6 +714,101 @@ where
                             ),
                     ),
             )
+            .child(when(move || ext_upd_show() > 0, {
+                let ext_upd_txt = ext_upd_txt.clone();
+                let inst_btn = inst_banner.clone();
+                let b_store = backend_store_banner.clone();
+                let dismiss = on_dismiss_upd.clone();
+                move || {
+                    let ext_upd_label = ext_upd_txt.clone();
+                    let inst_btn_press = inst_btn.clone();
+                    let b_store_press = b_store.clone();
+                    let dismiss_press = dismiss.clone();
+                    view()
+                        .test_id("ext-update-banner")
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .px_3()
+                        .py(px(8.0))
+                        .rounded(px(10.0))
+                        .border_1()
+                        .border_color(move || theme().primary.opacity(0.28))
+                        .bg(move || theme().primary.opacity(0.08))
+                        .child(
+                            view()
+                                .flex_row()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .items_center()
+                                .gap_2()
+                                .child(icon(IconName::CloudDownload, 14.0, 1.9, move || {
+                                    theme().primary
+                                }))
+                                .child(
+                                    text(move || {
+                                        let n = ext_upd_label();
+                                        if crate::i18n::english() {
+                                            let noun = if n == 1 { "update" } else { "updates" };
+                                            SharedString::from(format!(
+                                                "{n} extension {noun} available"
+                                            ))
+                                        } else {
+                                            SharedString::from(format!("发现 {n} 个扩展有新版本"))
+                                        }
+                                    })
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .truncate()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(text_primary),
+                                ),
+                        )
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .flex_shrink_0()
+                                .child(
+                                    choice(
+                                        None,
+                                        move || {
+                                            if has_online.get() {
+                                                t_owned("更新全部")
+                                            } else {
+                                                t_owned("前往商店")
+                                            }
+                                        },
+                                        true,
+                                        false,
+                                        move || {
+                                            if has_online.get_untracked() {
+                                                inst_btn_press.prepare_update_all();
+                                            } else {
+                                                active_tab.set(ExtensionsViewTab::Store);
+                                                store_state.ensure_loaded(&b_store_press);
+                                            }
+                                        },
+                                    )
+                                    .test_id("ext-update-banner-btn"),
+                                )
+                                .child(
+                                    crate::ui::controls::icon_button(
+                                        IconName::X,
+                                        || t_owned("忽略提示"),
+                                        false,
+                                        false,
+                                        false,
+                                        move || dismiss_press(),
+                                    )
+                                    .test_id("ext-update-banner-dismiss"),
+                                ),
+                        )
+                }
+            }))
             .child(
                 view().flex_row().child(
                     input()
