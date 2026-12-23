@@ -16,7 +16,7 @@ use crate::{
         action_bar::custom_text_caption,
         controls::{
             SegmentedOption, apple_segmented, button_tooltip, choice, modal_dialog,
-            style_toolbar_button, toolbar_icon_button,
+            style_toolbar_button, toolbar_icon_button, update_indicator_dot,
         },
         icon_picker::{IconPickerState, icon_picker_dialog},
         icons::{IconName, icon, resolve_icon_name, svg_icon, valid_inline_svg},
@@ -698,17 +698,12 @@ where
                             .child(when(
                                 move || dot_fn() > 0,
                                 || {
-                                    view()
+                                    update_indicator_dot(5.5)
                                         .test_id("ext-update-btn-dot")
+                                        .pointer_events(PointerEvents::None)
                                         .absolute()
-                                        .top(px(-2.0))
-                                        .right(px(-2.0))
-                                        .w(px(9.0))
-                                        .h(px(9.0))
-                                        .rounded_full()
-                                        .bg(move || theme().destructive)
-                                        .border(px(1.5))
-                                        .border_color(move || theme().background)
+                                        .top(px(4.0))
+                                        .right(px(4.0))
                                 },
                             ))
                     })

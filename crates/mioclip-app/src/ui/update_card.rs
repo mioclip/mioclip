@@ -8,7 +8,7 @@ use nsh_core::prelude::*;
 use crate::{
     i18n::{english, tr},
     ui::{
-        controls::{apple_select, choice},
+        controls::{apple_select, choice, update_indicator_dot},
         icons::IconName,
         surface::{apple_card_spaced, format_local_timestamp, text_muted, text_primary},
     },
@@ -181,13 +181,9 @@ pub fn update_card(
                                             .flex_row()
                                             .items_center()
                                             .gap_2()
-                                            .child(avail.is_some().then(|| {
-                                                view()
-                                                    .w_2()
-                                                    .h_2()
-                                                    .rounded_full()
-                                                    .bg(move || theme().destructive)
-                                            }))
+                                            .child(
+                                                avail.is_some().then(|| update_indicator_dot(6.0)),
+                                            )
                                             .child(
                                                 text(status_txt)
                                                     .text_size(px(14.0))

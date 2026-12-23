@@ -9,7 +9,7 @@ use nsh_core::{
 };
 
 use crate::i18n::{t, t_owned};
-use crate::ui::controls::apple_switch;
+use crate::ui::controls::{apple_switch, update_indicator_dot};
 use crate::ui::icons::{IconName, NavGlyph, icon, nav_icon};
 
 static APP_ICON_DATA_URI: std::sync::LazyLock<SharedString> = std::sync::LazyLock::new(|| {
@@ -224,14 +224,10 @@ pub fn sidebar(
             row_view = row_view.child(when(
                 move || has_upd(),
                 || {
-                    view()
+                    update_indicator_dot(6.0)
                         .test_id("update-dot")
                         .accessible(true)
                         .label(move || t_owned("发现新版本"))
-                        .w_2()
-                        .h_2()
-                        .rounded_full()
-                        .bg(move || theme().destructive)
                 },
             ));
         } else if index == 1 {
@@ -243,14 +239,10 @@ pub fn sidebar(
                     .child(when(
                         move || has_ext_upd(),
                         || {
-                            view()
+                            update_indicator_dot(6.0)
                                 .test_id("ext-update-dot")
                                 .accessible(true)
                                 .label(move || t_owned("有扩展可更新"))
-                                .w_2()
-                                .h_2()
-                                .rounded_full()
-                                .bg(move || theme().destructive)
                         },
                     ))
                     .child(

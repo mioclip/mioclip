@@ -838,6 +838,19 @@ pub fn apple_switch(
         })
 }
 
+pub fn update_dot_color() -> AdaptiveColor {
+    AdaptiveColor::new(rgb(0xFF453A).opacity(0.80), rgb(0xFF6961).opacity(0.82))
+}
+
+pub fn update_indicator_dot(size: f32) -> View {
+    view()
+        .w(px(size))
+        .h(px(size))
+        .flex_shrink_0()
+        .rounded_full()
+        .bg(update_dot_color())
+}
+
 #[derive(Clone)]
 pub struct SegmentedOption {
     pub value: SharedString,
@@ -1041,14 +1054,9 @@ pub fn apple_segmented(
             seg = seg.child(when(
                 move || dot_fn(),
                 move || {
-                    let mut d = view()
+                    let mut d = update_indicator_dot(5.5)
                         .accessible(true)
-                        .label(move || crate::i18n::t_owned("发现新版本"))
-                        .w(px(6.0))
-                        .h(px(6.0))
-                        .flex_shrink_0()
-                        .rounded_full()
-                        .bg(move || theme().destructive);
+                        .label(move || crate::i18n::t_owned("发现新版本"));
                     if let Some(tid) = dot_tid {
                         d = d.test_id(tid);
                     }
