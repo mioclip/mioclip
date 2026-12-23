@@ -277,6 +277,12 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
     let prefs_tab = signal(SharedString::from(initial_prefs_tab));
     let stats_tick = signal(0_u64);
     let main_open = signal(!silent_launch);
+    if os().is_desktop() {
+        effect(move || {
+            let open = main_open.get();
+            set_macos_dock_visible(open);
+        });
+    }
     let main_win: Stored<Option<WindowRef>> = stored(None);
     let prev_ui_scale: Stored<u8> = stored(snapshot.with_untracked(|s| s.ui_scale));
     let global_err = signal(None::<String>);
@@ -412,6 +418,9 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
     let show_main: Rc<dyn Fn()> = Rc::new(move || {
         hud.dismiss();
         refresh_show();
+        if os().is_desktop() {
+            set_macos_dock_visible(true);
+        }
         let _ = main_open.try_set(true);
         let _ = main_win.try_with(|slot| {
             if let Some(wr) = slot {
@@ -2321,6 +2330,53 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
     });
 
     view().child(main_window_el).child(hud_el).into_element()
+}
+
+/// Toggle macOS Dock icon / running dot visibility when hiding to or reopening
+/// from the menu bar status item. No-op off macOS or under `Prohibited` policy.
+fn set_macos_dock_visible(visible: bool) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        fn apply(mtm: objc2::MainThreadMarker, visible: bool) -> bool {
+            use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
+
+            let app = NSApplication::sharedApplication(mtm);
+            let current = app.activationPolicy();
+            if current == NSApplicationActivationPolicy::Prohibited {
+                return false;
+            }
+            let target = if visible {
+                NSApplicationActivationPolicy::Regular
+            } else {
+                NSApplicationActivationPolicy::Accessory
+            };
+            let ok = if current != target {
+                app.setActivationPolicy(target)
+            } else {
+                true
+            };
+            if visible {
+                #[allow(deprecated)]
+                app.activateIgnoringOtherApps(true);
+            }
+            ok
+        }
+
+        if let Some(mtm) = objc2::MainThreadMarker::new() {
+            return apply(mtm, visible);
+        }
+        dispatch2::DispatchQueue::main().exec_async(move || {
+            if let Some(mtm) = objc2::MainThreadMarker::new() {
+                let _ = apply(mtm, visible);
+            }
+        });
+        return true;
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = visible;
+        false
+    }
 }
 
 #[cfg(test)]

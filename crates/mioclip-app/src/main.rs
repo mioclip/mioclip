@@ -8,6 +8,7 @@ fn main() -> impl std::process::Termination {
     use nsh_platform_windows::{AppOptions, AppSource, Limits, Root, run_app};
 
     mioclip_app::ensure_app_initialized();
+    nsh_core::restart::remember_program();
 
     let root = Root::of::<mioclip_app::App>()
         .app_id("com.unifan.mioclip")
@@ -56,6 +57,7 @@ fn main() -> impl std::process::Termination {
     use nsh_platform_macos::{AppOptions, AppSource, Limits, Root, run_app};
 
     mioclip_app::ensure_app_initialized();
+    nsh_core::restart::remember_program();
 
     let root = Root::of::<mioclip_app::App>()
         .app_id("com.unifan.mioclip")
@@ -84,6 +86,7 @@ fn main() -> impl std::process::Termination {
     use nsh_platform_linux::{AppOptions, AppSource, Limits, Root, run_app};
 
     mioclip_app::ensure_app_initialized();
+    nsh_core::restart::remember_program();
 
     let root = Root::of::<mioclip_app::App>()
         .app_id("com.unifan.mioclip")

@@ -311,6 +311,7 @@ impl UpdateDriver for NshUpdaterDriver {
                 let inst = standalone_installation()
                     .or_else(|| Installation::current("com.unifan.mioclip", &[]))
                     .ok_or_else(|| "invalid installation layout".to_owned())?;
+                nsh_core::restart::remember_program();
                 let _program = inst.install(&archive).map_err(|e| e.to_string())?;
                 let _ = std::fs::remove_file(&archive);
                 Ok::<(), String>(())
