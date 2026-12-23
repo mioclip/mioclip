@@ -32,8 +32,9 @@ use crate::{
             BAR_PAD_TOP, BAR_PAD_X, BarMetrics, BarPlace, CONFIRM_PILL_MIN_WIDTH, ExitRequest,
             ExitVariant, ResultBubbleState, SelectionBarController, aabb_distance_dip,
             collapse_overflow_actions, compute_overlay_layout_scaled, confirm_label_for,
-            find_menu_action, overlay_visual_aabb, pinned_result_bubble, result_bubble_size_for,
-            selection_bar_overlay, work_area_max_bar_width,
+            find_menu_action, loading_label_for, loading_pill_window_bounds, overlay_visual_aabb,
+            pinned_result_bubble, result_bubble_size_for, selection_bar_overlay,
+            work_area_max_bar_width,
         },
         extensions::{ExtensionListParams, extensions_page},
         installer::InstallerController,
@@ -335,19 +336,23 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
     type RecallResultSlot = Rc<RefCell<Option<Rc<dyn Fn(ResultBubbleState)>>>>;
     let recall_slot: RecallResultSlot = Rc::new(RefCell::new(None));
     let open_path = signal(Vec::<usize>::new());
+    let loading_pill_active = signal(false);
     let bar_ctrl = SelectionBarController::new();
     let bar_win: Stored<Option<WindowRef>> = stored(None);
-    let pending_action_exit_rev: Stored<Option<u32>> = stored(None);
+    let exiting_confirm_rev: Stored<Option<u32>> = stored(None);
+    let running_action_rev: Stored<Option<u32>> = stored(None);
     let guard_gen: Stored<u64> = stored(0);
     let hwnd_sync_gen: Stored<u64> = stored(0);
 
-    // Keep the overlay window resized smoothly when hover dropdowns open/cascade/close.
+    // Keep the overlay window resized smoothly when hover dropdowns open/cascade/close
+    // or when the toolbar collapses into the compact loading pill.
     let b_pos_overlay = backend.clone();
     effect(move || {
         let is_open = bar_open.get();
         let st = bar_state.get();
         let res = result_state.get();
         let path = open_path.get();
+        let is_loading_pill = loading_pill_active.get();
         let (cur_bar_size, cur_ui_scale) = snapshot.with(|s| {
             (
                 s.bar_size,
@@ -357,22 +362,22 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
         if !is_open || res.is_some() {
             return;
         }
-        let layout = compute_overlay_layout_scaled(&st, &path, cur_bar_size, cur_ui_scale);
+        let (win_x, win_y, win_w, win_h) = if is_loading_pill {
+            loading_pill_window_bounds(&st, cur_bar_size, cur_ui_scale)
+        } else {
+            let layout = compute_overlay_layout_scaled(&st, &path, cur_bar_size, cur_ui_scale);
+            (layout.win_x, layout.win_y, layout.win_w, layout.win_h)
+        };
         let _ = bar_win.try_with(|slot| {
             if let Some(wr) = slot {
                 wr.set_bounds(WindowFrame {
-                    x: Some(px(layout.win_x)),
-                    y: Some(px(layout.win_y)),
-                    width: Some(px(layout.win_w)),
-                    height: Some(px(layout.win_h)),
+                    x: Some(px(win_x)),
+                    y: Some(px(win_y)),
+                    width: Some(px(win_w)),
+                    height: Some(px(win_h)),
                     animated: Some(false),
                 });
-                b_pos_overlay.position_overlay(
-                    layout.win_x,
-                    layout.win_y,
-                    layout.win_w,
-                    layout.win_h,
-                );
+                b_pos_overlay.position_overlay(win_x, win_y, win_w, win_h);
             }
         });
     });
@@ -423,7 +428,9 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
         let stop = stop_active_bar_guard.clone();
         Rc::new(move || {
             stop();
-            let _ = pending_action_exit_rev.try_with(|r| *r = None);
+            let _ = exiting_confirm_rev.try_with(|r| *r = None);
+            let _ = running_action_rev.try_with(|r| *r = None);
+            let _ = loading_pill_active.try_set(false);
             ctrl.cancel_exit();
             let existing = bar_win.try_with(|slot| slot.take()).flatten();
             if let Some(wr) = existing {
@@ -1174,13 +1181,15 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
                     ToolbarEvent::Hide => {
                         if untracked(|| bar_open.try_get()).unwrap_or(false) {
                             let cur_rev = bar_state.get_untracked().rev;
-                            let pending_same = pending_action_exit_rev
+                            let exiting_same = exiting_confirm_rev
                                 .try_with(|r| *r == Some(cur_rev))
                                 .unwrap_or(false);
-                            if pending_same {
+                            if exiting_same {
                                 return;
                             }
                         }
+                        let _ = running_action_rev.try_with(|r| *r = None);
+                        ctrl_bar.clear_pending();
                         let _ = open_path.try_set(Vec::new());
                         dismiss_fn();
                         return;
@@ -1190,7 +1199,8 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
                             label.title = t(&label.title).to_owned();
                             localize_menu_entries(&mut label.submenu);
                         }
-                        let _ = pending_action_exit_rev.try_with(|r| *r = None);
+                        let _ = exiting_confirm_rev.try_with(|r| *r = None);
+                        let _ = running_action_rev.try_with(|r| *r = None);
                         let (cur_bar_size, cur_bar_max_items, cur_ui_scale) = snapshot
                             .with_untracked(|s| {
                                 (
@@ -1232,7 +1242,8 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
                     }
                     ToolbarEvent::Result(res_box) => {
                         let res = *res_box;
-                        let _ = pending_action_exit_rev.try_with(|r| *r = None);
+                        let _ = exiting_confirm_rev.try_with(|r| *r = None);
+                        let _ = running_action_rev.try_with(|r| *r = None);
                         let _ = open_path.try_set(Vec::new());
                         if res.ok
                             && (!res.text.trim().is_empty()
@@ -1364,6 +1375,7 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
                                         bar_state,
                                         result_state,
                                         open_path,
+                                        loading_pill_active,
                                         ctrl_content.clone(),
                                         move || snapshot.with(|s| s.click_feedback),
                                         move || snapshot.with(|s| s.tooltip_speed),
@@ -1404,7 +1416,7 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
                                                     if snapshot.with_untracked(|s| s.click_feedback)
                                                         == 1
                                                     {
-                                                        let _ = pending_action_exit_rev
+                                                        let _ = exiting_confirm_rev
                                                             .try_with(|r| *r = Some(cur.rev));
                                                         stop_in();
                                                         let confirm_txt =
@@ -1440,10 +1452,52 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
                                                         .copied()
                                                         .unwrap_or(0)
                                                 };
-                                            ctrl_done_in.begin_pending(spin_idx);
-                                            let _ = pending_action_exit_rev
-                                                .try_with(|r| *r = Some(cur.rev));
+                                            let loading_lbl = loading_label_for(
+                                                cur.labels
+                                                    .get(action_id as usize)
+                                                    .or(fake_offer.as_ref()),
+                                            );
+                                            ctrl_done_in.begin_pending(spin_idx, loading_lbl);
+                                            let _ =
+                                                running_action_rev.try_with(|r| *r = Some(cur.rev));
                                             stop_in();
+
+                                            let b_wd = b_click_in.clone();
+                                            let ctrl_wd = ctrl_done_in.clone();
+                                            let close_wd = close_in.clone();
+                                            let wd_rev = cur.rev;
+                                            let wd_place = cur.place;
+                                            owner_click.run(|| {
+                                                spawn(async move {
+                                                    timer(Duration::from_secs(185)).await;
+                                                    let still_running = running_action_rev
+                                                        .try_with(|r| *r == Some(wd_rev))
+                                                        .unwrap_or(false)
+                                                        && untracked(|| bar_open.try_get())
+                                                            .unwrap_or(false)
+                                                        && untracked(|| bar_state.try_get())
+                                                            .is_some_and(|s| s.rev == wd_rev)
+                                                        && untracked(|| result_state.try_get())
+                                                            .flatten()
+                                                            .is_none();
+                                                    if still_running {
+                                                        let _ = running_action_rev
+                                                            .try_with(|r| *r = None);
+                                                        b_wd.cancel_running();
+                                                        ctrl_wd.clear_pending();
+                                                        let close_done = close_wd.clone();
+                                                        ctrl_wd.play_exit(ExitRequest {
+                                                            delay_ms: None,
+                                                            variant: ExitVariant::Dismiss,
+                                                            place: wd_place,
+                                                            confirm_text: None,
+                                                            on_done: Box::new(move || {
+                                                                close_done();
+                                                            }),
+                                                        });
+                                                    }
+                                                });
+                                            });
 
                                             let b_async = b_click_in.clone();
                                             let ctrl_async = ctrl_done_in.clone();
@@ -1453,6 +1507,11 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
                                                 spawn(async move {
                                                     let outcome =
                                                         b_async.run_async(cur.rev, action_id).await;
+                                                    let _ = running_action_rev.try_with(|r| {
+                                                        if *r == Some(cur.rev) {
+                                                            *r = None;
+                                                        }
+                                                    });
                                                     if untracked(|| main_open.try_get())
                                                         .unwrap_or(false)
                                                     {
@@ -1471,6 +1530,26 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
                                                         return;
                                                     }
                                                     if outcome == "cancelled" {
+                                                        let exiting_same = exiting_confirm_rev
+                                                            .try_with(|r| *r == Some(cur.rev))
+                                                            .unwrap_or(false);
+                                                        if untracked(|| result_state.try_get())
+                                                            .flatten()
+                                                            .is_none()
+                                                            && !exiting_same
+                                                        {
+                                                            ctrl_async.clear_pending();
+                                                            let close_done = close_async.clone();
+                                                            ctrl_async.play_exit(ExitRequest {
+                                                                delay_ms: None,
+                                                                variant: ExitVariant::Dismiss,
+                                                                place: cur.place,
+                                                                confirm_text: None,
+                                                                on_done: Box::new(move || {
+                                                                    close_done();
+                                                                }),
+                                                            });
+                                                        }
                                                         return;
                                                     }
                                                     ctrl_async.clear_pending();
@@ -1482,6 +1561,8 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
                                                             .with_untracked(|s| s.click_feedback)
                                                             == 1
                                                         {
+                                                            let _ = exiting_confirm_rev
+                                                                .try_with(|r| *r = Some(cur.rev));
                                                             let confirm_txt = confirm_label_for(
                                                                 fake_offer.as_ref(),
                                                             );
@@ -1499,7 +1580,7 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
                                                             close_async();
                                                         }
                                                     } else if outcome == "stay" {
-                                                        let _ = pending_action_exit_rev
+                                                        let _ = exiting_confirm_rev
                                                             .try_with(|r| *r = None);
                                                         ref_async();
                                                     } else {
@@ -1517,10 +1598,11 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
                                             });
                                         },
                                         move || {
-                                            b_cancel.cancel_running();
                                             let cur = bar_state.get_untracked();
-                                            let _ = pending_action_exit_rev
+                                            let _ = running_action_rev.try_with(|r| *r = None);
+                                            let _ = exiting_confirm_rev
                                                 .try_with(|r| *r = Some(cur.rev));
+                                            b_cancel.cancel_running();
                                             stop_cancel();
                                             ctrl_cancel.clear_pending();
                                             let msg =
@@ -1565,7 +1647,7 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
                                                 .as_ref()
                                                 .map(|r| r.place)
                                                 .unwrap_or(BarPlace::Below);
-                                            let _ = pending_action_exit_rev
+                                            let _ = exiting_confirm_rev
                                                 .try_with(|r| *r = Some(rev_now));
                                             stop_res_copy();
                                             let _ = result_state.try_set(None);
@@ -1591,7 +1673,7 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
                                                 .as_ref()
                                                 .map(|r| r.place)
                                                 .unwrap_or(BarPlace::Below);
-                                            let _ = pending_action_exit_rev
+                                            let _ = exiting_confirm_rev
                                                 .try_with(|r| *r = Some(rev_now));
                                             stop_res_paste();
                                             let _ = result_state.try_set(None);
@@ -1711,7 +1793,10 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
                             // Auto-dismiss when cursor stays beyond the DPI-scaled distance
                             // from the visual AABB (pill + open submenus) for 500ms.
                             if untracked(|| result_state.try_get()).flatten().is_some()
-                                || pending_action_exit_rev
+                                || exiting_confirm_rev
+                                    .try_with(|r| r.is_some())
+                                    .unwrap_or(false)
+                                || running_action_rev
                                     .try_with(|r| r.is_some())
                                     .unwrap_or(false)
                             {

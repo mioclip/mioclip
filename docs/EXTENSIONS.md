@@ -183,10 +183,11 @@ if (!res.ok) {
 ```
 
 #### `mioclip.fetch(url, options)`
-异步发起 HTTP/HTTPS 网络请求（底层基于高性能 Rust Reqwest 封装）：
+异步发起 HTTP/HTTPS 网络请求（底层基于 Rust `ureq` 封装，支持普通请求与 `onChunk` 流式响应，并内置保底超时与取消保护）：
 ```javascript
 const response = await mioclip.fetch("https://api.example.com/v1/translate", {
   method: "POST",
+  timeout: 15000, // 可选：一次性请求总超时（默认 15s，上限 60s）
   headers: {
     "Content-Type": "application/json",
     "Authorization": `Bearer ${mioclip.options.api_key}`
@@ -200,6 +201,25 @@ if (response.ok) {
   return data.translated_text;
 }
 ```
+流式请求（传入 `onChunk(chunk)` 回调）额外支持分片无数据保底超时：
+- `timeout`：限制建连 + 收到响应头的时间（默认 `15,000 ms`，范围 `1 ~ 60,000 ms`）。
+- `idleTimeout`（别名 `streamTimeout`）：限制两次收到数据之间的最大静默时长，每次收到新分片自动重置（默认 `10,000 ms`，范围 `1 ~ 45,000 ms`）。
+- 整个脚本/流式总墙钟时间硬上限为 `180,000 ms`（3 分钟），取消操作会在约 `80 ms` 内中断请求。
+
+```javascript
+// 流式请求示例：结合扩展配置自定义超时
+await mioclip.fetch("https://api.example.com/v1/chat/completions", {
+  method: "POST",
+  timeout: Number(mioclip.options.connectTimeoutMs) || 15000,   // 建连 + 响应头
+  idleTimeout: Number(mioclip.options.idleTimeoutMs) || 10000,  // 无数据静默超时
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify({ stream: true, messages: [...] }),
+  onChunk: (chunk) => {
+    mioclip.showText(chunk, { preview: true });
+  }
+});
+```
+使用 `XMLHttpRequest` 时可通过 `xhr.timeout = 20000` 设置请求超时（同样受上限钳制）。
 
 ### 4.3 标准内置全局函数（直接调用）
 

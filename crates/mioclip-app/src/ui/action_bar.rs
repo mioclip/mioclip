@@ -591,6 +591,28 @@ pub fn compute_overlay_layout(state: &ActionBarState, open_path: &[usize]) -> Ov
     compute_overlay_layout_for(state, open_path, 1)
 }
 
+/// Minimum overlay window width (unscaled DIP) while the loading pill is visible.
+pub const LOADING_PILL_MIN_WIN_W: f32 = 220.0;
+
+/// Computes centered overlay bounds for the compact loading pill, guaranteeing enough
+/// horizontal room for the spinner, truncated action label, and cancel button.
+pub fn loading_pill_window_bounds(
+    state: &ActionBarState,
+    bar_size: u8,
+    ui_scale: f32,
+) -> (f32, f32, f32, f32) {
+    let layout = compute_overlay_layout_scaled(state, &[], bar_size, ui_scale);
+    let min_w = (LOADING_PILL_MIN_WIN_W * ui_scale).ceil();
+    if layout.win_w >= min_w {
+        return (layout.win_x, layout.win_y, layout.win_w, layout.win_h);
+    }
+    let mut win_x = (state.x - f64::from(min_w) * 0.5).round() as f32;
+    if let Some([wl, _wt, wr, _wb]) = state.work_area {
+        win_x = win_x.clamp(wl, (wr - min_w).max(wl));
+    }
+    (win_x, layout.win_y, min_w, layout.win_h)
+}
+
 fn find_in_entries(entries: &[MenuEntry], id: u32) -> Option<(String, Option<String>, bool)> {
     for e in entries {
         if e.id == id {
@@ -772,6 +794,96 @@ pub fn confirm_label_for(action: Option<&ActionOffer>) -> String {
         return if en { "Translating" } else { "已发送翻译" }.into();
     }
     if en { "Done" } else { "已完成" }.into()
+}
+
+pub fn loading_label_for(action: Option<&ActionOffer>) -> String {
+    let en = english();
+    let Some(action) = action else {
+        return if en { "Working…" } else { "处理中…" }.into();
+    };
+    let icon = action.icon.as_deref().unwrap_or("").to_ascii_lowercase();
+    let title_low = action.title.trim().to_ascii_lowercase();
+    if icon == "translate"
+        || icon == "st"
+        || action.title.contains("翻译")
+        || title_low.contains("translate")
+    {
+        return if en { "Translating…" } else { "翻译中…" }.into();
+    }
+    if icon == "search" || action.title.contains("搜索") || title_low.contains("search") {
+        return if en { "Searching…" } else { "搜索中…" }.into();
+    }
+    let trimmed = action.title.trim().trim_end_matches(['…', '.']).trim();
+    if !trimmed.is_empty() && trimmed.chars().count() <= 10 {
+        return if en {
+            format!("{trimmed}…")
+        } else {
+            format!("{trimmed}中…")
+        };
+    }
+    if en { "Working…" } else { "处理中…" }.into()
+}
+
+pub fn loading_pill(
+    label: impl IntoReactive<SharedString>,
+    on_cancel: impl Fn() + 'static,
+    anim: Option<&Motion>,
+) -> View {
+    let cancel_tip: SharedString = if english() { "Cancel" } else { "取消" }.into();
+    let mut v = view()
+        .test_id("loading-pill")
+        .h(px(35.0))
+        .pl(px(12.0))
+        .pr(px(8.0))
+        .rounded_full()
+        .bg(AdaptiveColor::new(
+            rgb(0xFFFFFF).opacity(0.97),
+            rgb(0x242426).opacity(0.96),
+        ))
+        .border_1()
+        .border_color(AdaptiveColor::new(
+            rgb(0x000000).opacity(0.08),
+            rgb(0xFFFFFF).opacity(0.14),
+        ))
+        .shadow_xl()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .gap(px(7.0))
+        .child(action_spinner())
+        .child(
+            text(label)
+                .text_size(px(12.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .letter_spacing(px(-0.13))
+                .text_color(text_primary)
+                .max_w(px(140.0))
+                .truncate(),
+        )
+        .child(
+            button()
+                .test_id("loading-pill-cancel")
+                .accessibility_label(cancel_tip.clone())
+                .tooltip(button_tooltip_with_delay(cancel_tip, 350.0))
+                .w(px(20.0))
+                .h(px(20.0))
+                .flex_shrink_0()
+                .rounded_full()
+                .items_center()
+                .justify_center()
+                .hover(|s| {
+                    s.bg(AdaptiveColor::new(
+                        rgb(0x000000).opacity(0.08),
+                        rgb(0xFFFFFF).opacity(0.14),
+                    ))
+                })
+                .on_press(on_cancel)
+                .child(icon(IconName::X, 10.0, 2.2, || theme().muted_foreground)),
+        );
+    if let Some(m) = anim {
+        v = v.bind_motion(m);
+    }
+    v
 }
 
 pub fn confirmation_pill(label: impl IntoReactive<SharedString>, anim: Option<&Motion>) -> View {
@@ -2651,7 +2763,7 @@ struct ControllerHandlers {
     enter: Rc<dyn Fn(BarPlace)>,
     exit: Rc<dyn Fn(ExitRequest)>,
     cancel: Rc<dyn Fn()>,
-    begin_pending: Rc<dyn Fn(usize)>,
+    begin_pending: Rc<dyn Fn(usize, String)>,
     clear_pending: Rc<dyn Fn()>,
 }
 
@@ -2696,14 +2808,14 @@ impl SelectionBarController {
         }
     }
 
-    pub fn begin_pending(&self, index: usize) {
+    pub fn begin_pending(&self, index: usize, label: String) {
         let begin = self
             .bound
             .borrow()
             .as_ref()
             .map(|h| Rc::clone(&h.begin_pending));
         if let Some(begin) = begin {
-            begin(index);
+            begin(index, label);
         }
     }
 
@@ -2932,6 +3044,7 @@ pub fn selection_bar_overlay(
     actions: Signal<ActionBarState>,
     result: Signal<Option<ResultBubbleState>>,
     open_path: Signal<Vec<usize>>,
+    loading_pill_active: Signal<bool>,
     controller: SelectionBarController,
     click_feedback: impl Fn() -> u8 + 'static,
     tooltip_speed: impl Fn() -> u8 + 'static,
@@ -2976,6 +3089,7 @@ pub fn selection_bar_overlay(
     let exit_token = stored(0_u64);
     let pending_idx = signal(None::<usize>);
     let loading_idx = signal(None::<usize>);
+    let loading_label = signal(None::<SharedString>);
     let pending_token = stored(0_u64);
     let hover_open_token = stored(0_u64);
     let prev_open_path = stored(Vec::<usize>::new());
@@ -2984,11 +3098,17 @@ pub fn selection_bar_overlay(
         let _ = pending_token.try_with(|t| *t += 1);
         let _ = pending_idx.try_set(None);
         let _ = loading_idx.try_set(None);
+        let _ = loading_label.try_set(None);
+        let _ = loading_pill_active.try_set(false);
     };
 
-    let begin_pending = move |idx: usize| {
+    let begin_pending = move |idx: usize, label: String| {
+        let _ = hover_open_token.try_with(|t| *t += 1);
+        let _ = open_path.try_set(Vec::new());
         let _ = pending_idx.try_set(Some(idx));
         let _ = loading_idx.try_set(None);
+        let _ = loading_label.try_set(None);
+        let _ = loading_pill_active.try_set(false);
         let Some(tok) = pending_token.try_with(|t| {
             *t += 1;
             *t
@@ -3000,8 +3120,52 @@ pub fn selection_bar_overlay(
                 timer(Duration::from_millis(150)).await;
                 if pending_token.try_with(|t| *t == tok).unwrap_or(false)
                     && untracked(|| pending_idx.try_get()).flatten() == Some(idx)
+                    && untracked(|| confirm_label.try_get()).flatten().is_none()
+                    && untracked(|| result.try_get()).flatten().is_none()
                 {
                     let _ = loading_idx.try_set(Some(idx));
+                    let _ = loading_label.try_set(Some(label.into()));
+                    let _ = loading_pill_active.try_set(true);
+                    if !reduce_motion() {
+                        bar_motion.stop();
+                        bar_motion.value(MotionChannel::Opacity).set(0.75);
+                        bar_motion.value(MotionChannel::TranslateY).set(0.0);
+                        bar_motion.value(MotionChannel::ScaleX).set(0.92);
+                        bar_motion.value(MotionChannel::ScaleY).set(0.92);
+                        let pop_spec =
+                            MotionSpec::new(KeyframeTiming::new(140.0).easing(Easing::EaseOut))
+                                .track(
+                                    MotionChannel::Opacity,
+                                    [
+                                        Keyframe::at(0.0, 0.75),
+                                        Keyframe::at(0.65, 1.0),
+                                        Keyframe::at(1.0, 1.0),
+                                    ],
+                                )
+                                .track(
+                                    MotionChannel::TranslateY,
+                                    [Keyframe::at(0.0, 0.0), Keyframe::at(1.0, 0.0)],
+                                )
+                                .track(
+                                    MotionChannel::ScaleX,
+                                    [
+                                        Keyframe::at(0.0, 0.92),
+                                        Keyframe::at(0.65, 1.03),
+                                        Keyframe::at(1.0, 1.0),
+                                    ],
+                                )
+                                .track(
+                                    MotionChannel::ScaleY,
+                                    [
+                                        Keyframe::at(0.0, 0.92),
+                                        Keyframe::at(0.65, 1.03),
+                                        Keyframe::at(1.0, 1.0),
+                                    ],
+                                );
+                        let _ = bar_motion.play(pop_spec);
+                    } else {
+                        bar_motion.reset();
+                    }
                 }
             });
         });
@@ -3295,6 +3459,19 @@ pub fn selection_bar_overlay(
                         })
                         .into_element();
                     }
+                    if let Some(lbl) = loading_label.get() {
+                        let cn_loading = on_cn.clone();
+                        return view()
+                            .flex_1()
+                            .items_center()
+                            .justify_start()
+                            .pl(px(BAR_PAD_X))
+                            .pr(px(BAR_PAD_X))
+                            .pt(px(BAR_PAD_TOP))
+                            .pb(px(BAR_PAD_BOTTOM))
+                            .child(loading_pill(lbl, move || cn_loading(), Some(&bar_motion)))
+                            .into_element();
+                    }
                     let current = actions.get();
                     let cur_bar_size = bs();
                     let metrics = BarMetrics::for_size_scaled(cur_bar_size, cur_scale);
@@ -3340,6 +3517,9 @@ pub fn selection_bar_overlay(
                             let has_sub = act.has_submenu;
                             let is_primary_sub = act.primary_action && act.has_submenu;
                             let enter_cb: Rc<dyn Fn()> = Rc::new(move || {
+                                if untracked(|| pending_idx.try_get()).flatten().is_some() {
+                                    return;
+                                }
                                 if has_sub && !is_primary_sub {
                                     let existing =
                                         untracked(|| open_path.try_get()).unwrap_or_default();
@@ -3378,6 +3558,9 @@ pub fn selection_bar_overlay(
                             });
                             let ctx_menu_cb: Option<Rc<dyn Fn()>> = has_sub.then(|| {
                                 Rc::new(move || {
+                                    if untracked(|| pending_idx.try_get()).flatten().is_some() {
+                                        return;
+                                    }
                                     let _ = hover_open_token.try_with(|t| *t += 1);
                                     let existing =
                                         untracked(|| open_path.try_get()).unwrap_or_default();

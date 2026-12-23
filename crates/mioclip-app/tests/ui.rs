@@ -2723,6 +2723,7 @@ mioclip.fetch({url_json}, {{
                 actions,
                 result,
                 open_path,
+                signal(false),
                 ctrl,
                 || 0,
                 || 2,
@@ -3134,6 +3135,7 @@ fn show_image_e2e_local_file_data_uri_svg_4096_limit_and_async_copy() -> Result<
                 actions,
                 result,
                 open_path,
+                signal(false),
                 ctrl,
                 || 0,
                 || 2,
@@ -3758,6 +3760,7 @@ fn toolbar_overflow_setting_and_dispatch() -> Result<(), String> {
                 actions,
                 result,
                 open_path,
+                signal(false),
                 ctrl,
                 || 0,
                 || 2,
@@ -4403,5 +4406,176 @@ fn detached_short_text_bubble_header_never_overlaps_buttons() -> Result<(), Stri
         copy_right <= pin_left + 0.5 && pin_right <= close_left + 0.5 && close_right <= bx1 + 0.5,
         "header buttons overlap or overflow: copy=[{copy_left:.1}..{copy_right:.1}] pin=[{pin_left:.1}..{pin_right:.1}] close=[{close_left:.1}..{close_right:.1}] bx1={bx1:.1}"
     );
+    Ok(())
+}
+
+#[test]
+fn loading_pill_replaces_bar_blocks_submenu_and_cancels_cleanly() -> Result<(), String> {
+    use mioclip_app::backend::{ActionOffer, MenuEntry};
+    use mioclip_app::ui::action_bar::{
+        ActionBarState, BarPlace, ResultBubbleState, SelectionBarController, loading_label_for,
+        selection_bar_overlay,
+    };
+    use nsh_base::button;
+    use nsh_core::prelude::*;
+
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let cancelled_ui = Arc::clone(&cancelled);
+    let loading_active_seen = Arc::new(AtomicBool::new(false));
+    let loading_active_ui = Arc::clone(&loading_active_seen);
+
+    let fixture_id = register_test_fixture(move || {
+        mioclip_app::i18n::set_language(1); // Chinese
+        let translate_offer = ActionOffer {
+            title: "即时翻译".into(),
+            icon: Some("translate".into()),
+            separator: false,
+            deferred_wait: true,
+            has_submenu: false,
+            primary_action: false,
+            submenu: Vec::new(),
+        };
+        let folder_offer = ActionOffer {
+            title: "更多".into(),
+            icon: Some("folder".into()),
+            separator: false,
+            deferred_wait: false,
+            has_submenu: true,
+            primary_action: false,
+            submenu: vec![MenuEntry {
+                id: 99,
+                title: "子动作".into(),
+                icon: None,
+                separator: false,
+                deferred_wait: false,
+                primary_action: false,
+                children: Vec::new(),
+            }],
+        };
+        let actions = signal(ActionBarState {
+            rev: 1,
+            x: 320.0,
+            y: 80.0,
+            place: BarPlace::Below,
+            work_area: Some([0.0, 0.0, 1280.0, 720.0]),
+            labels: vec![translate_offer.clone(), folder_offer],
+        });
+        let result = signal(None::<ResultBubbleState>);
+        let open_path = signal(Vec::<usize>::new());
+        let loading_pill_active = signal(false);
+        let ctrl = SelectionBarController::new();
+        let ctrl_btn = ctrl.clone();
+        let ctrl_res = ctrl.clone();
+        let cancelled_cb = Arc::clone(&cancelled_ui);
+        let loading_flag = Arc::clone(&loading_active_ui);
+        let lbl = loading_label_for(Some(&translate_offer));
+
+        effect(move || {
+            if loading_pill_active.get() {
+                loading_flag.store(true, Ordering::Release);
+            }
+        });
+
+        view()
+            .w(px(640.0))
+            .h(px(320.0))
+            .child(
+                view()
+                    .flex_row()
+                    .gap(px(8.0))
+                    .child(
+                        button()
+                            .test_id("trigger-pending")
+                            .on_press(move || {
+                                ctrl_btn.begin_pending(0, lbl.clone());
+                            })
+                            .child(text("StartPending")),
+                    )
+                    .child(
+                        button()
+                            .test_id("trigger-result")
+                            .on_press(move || {
+                                ctrl_res.clear_pending();
+                                result.set(Some(ResultBubbleState {
+                                    rev: 1,
+                                    x: 320.0,
+                                    y: 80.0,
+                                    place: BarPlace::Below,
+                                    text: "你好".into(),
+                                    ok: true,
+                                    pastable: false,
+                                    large: false,
+                                    preview: false,
+                                    image_svg: None,
+                                    image_data_uri: None,
+                                    image_file_path: None,
+                                    image_size: None,
+                                    bubble_id: 1,
+                                    window: Default::default(),
+                                    work_area: Some([0.0, 0.0, 1280.0, 720.0]),
+                                }));
+                            })
+                            .child(text("ShowResult")),
+                    )
+                    .child(text(move || {
+                        format!(
+                            "open_len:{} loading:{}",
+                            open_path.get().len(),
+                            loading_pill_active.get()
+                        )
+                    })),
+            )
+            .child(selection_bar_overlay(
+                actions,
+                result,
+                open_path,
+                loading_pill_active,
+                ctrl,
+                || 0,
+                || 2,
+                || 1,
+                || 1.0,
+                |_| {},
+                move || {
+                    cancelled_cb.store(true, Ordering::Release);
+                },
+                |_| {},
+                |_| {},
+                |_| {},
+                || {},
+            ))
+            .into_element()
+    });
+
+    let mut app = Headless::start(desktop_config(windowed_root_with::<TestHost>(move || {
+        TestHostProps { id: fixture_id }
+    })))
+    .expect("start loading pill fixture");
+
+    app.wait_for("id:trigger-pending")?;
+    app.wait_for("label:更多")?;
+    // First click starts pending immediately (0..150ms window).
+    app.press("id:trigger-pending")?;
+    // Hovering over the submenu button while pending is active must NOT open it.
+    let _ = app.hover("label:更多");
+
+    // After 150ms delay, bar collapses into compact loading pill with cancel button.
+    app.wait_for("id:loading-pill")?;
+    app.wait_for("id:loading-pill-cancel")?;
+    app.wait_for("text:翻译中…")?;
+    app.wait_for("text:open_len:0 loading:true")?;
+    assert!(loading_active_seen.load(Ordering::Acquire));
+
+    // Clicking the cancel button fires on_cancel.
+    app.press("id:loading-pill-cancel")?;
+    assert!(
+        cancelled.load(Ordering::Acquire),
+        "expected on_cancel to fire"
+    );
+
+    // Transitioning straight from loading pill to result bubble cleans up loading state.
+    app.press("id:trigger-result")?;
+    app.wait_for("id:result-bubble")?;
+    app.wait_for("text:open_len:0 loading:false")?;
     Ok(())
 }

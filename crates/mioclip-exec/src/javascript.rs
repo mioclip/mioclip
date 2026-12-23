@@ -21,11 +21,23 @@ use crate::{ExecError, Invocation, send};
 /// Default execution timeout for pure JavaScript computation and shell steps.
 const SCRIPT_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Default per-request timeout for `fetch` (and connect+headers timeout for streaming `fetch`).
+const DEFAULT_FETCH_TIMEOUT_MS: u64 = 15_000;
+
 /// Maximum per-request timeout allowed for `fetch(..., { timeout })`.
 const MAX_FETCH_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Default per-chunk silence timeout for streaming `fetch(..., { onChunk })`.
+const DEFAULT_STREAM_IDLE_TIMEOUT_MS: u64 = 10_000;
+
+/// Maximum per-chunk silence timeout allowed for streaming `fetch(..., { idleTimeout })`.
+const MAX_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
+
 /// Hard ceiling on total wall-clock execution time including HTTP requests.
-const MAX_TOTAL_SCRIPT_TIMEOUT: Duration = Duration::from_secs(120);
+const MAX_TOTAL_SCRIPT_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// Poll interval for cooperative cancellation during blocking HTTP operations.
+const HTTP_CANCEL_POLL: Duration = Duration::from_millis(80);
 
 /// Memory limit for QuickJS runtime (32 MB).
 const MEMORY_LIMIT: usize = 32 * 1024 * 1024;
@@ -507,13 +519,15 @@ struct ParsedFetchOpts {
     body: Option<String>,
     headers: Vec<(String, String)>,
     timeout_ms: u64,
+    idle_timeout_ms: Option<u64>,
 }
 
 fn parse_fetch_opts(opts_json: &str) -> ParsedFetchOpts {
     let mut method = "GET".to_string();
     let mut body = None;
     let mut headers = Vec::new();
-    let mut timeout_ms = 10_000;
+    let mut timeout_ms = DEFAULT_FETCH_TIMEOUT_MS;
+    let mut idle_timeout_ms = None;
     if let Ok(val) = serde_json::from_str::<serde_json::Value>(opts_json) {
         if let Some(m) = val.get("method").and_then(|v| v.as_str()) {
             method = m.to_uppercase();
@@ -524,6 +538,10 @@ fn parse_fetch_opts(opts_json: &str) -> ParsedFetchOpts {
         if let Some(t) = val.get("timeout").and_then(|v| v.as_u64()) {
             timeout_ms = t;
         }
+        idle_timeout_ms = val
+            .get("idleTimeout")
+            .or_else(|| val.get("streamTimeout"))
+            .and_then(|v| v.as_u64());
         if let Some(h_obj) = val.get("headers").and_then(|v| v.as_object()) {
             for (k, v) in h_obj {
                 if let Some(v_str) = v.as_str() {
@@ -537,17 +555,61 @@ fn parse_fetch_opts(opts_json: &str) -> ParsedFetchOpts {
         body,
         headers,
         timeout_ms,
+        idle_timeout_ms,
     }
 }
 
-fn run_http_request(
+fn build_http_request(
+    url: &str,
+    opts: &ParsedFetchOpts,
+) -> Result<ureq::http::Request<String>, String> {
+    let method = match opts.method.as_str() {
+        "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" => opts.method.as_str(),
+        _ => "GET",
+    };
+    let mut req = ureq::http::Request::builder().method(method).uri(url);
+    for (k, v) in &opts.headers {
+        req = req.header(k.as_str(), v.as_str());
+    }
+    req.body(opts.body.clone().unwrap_or_default())
+        .map_err(|e| ureq::Error::from(e).to_string())
+}
+
+fn run_cancellable_http<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    if crate::is_cancelled() {
+        return Err("Request cancelled".into());
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    loop {
+        match rx.recv_timeout(HTTP_CANCEL_POLL) {
+            Ok(res) => return res,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if crate::is_cancelled() {
+                    return Err("Request cancelled".into());
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err("HTTP worker terminated unexpectedly".into());
+            }
+        }
+    }
+}
+
+fn run_http_request_body(
     url: &str,
     opts: ParsedFetchOpts,
     started: Instant,
     deadline_ms: &Arc<AtomicU64>,
-) -> Result<ureq::http::Response<ureq::Body>, String> {
+) -> Result<(u16, String, bool, String), String> {
     let elapsed = started.elapsed();
-    let total_remaining = MAX_TOTAL_SCRIPT_TIMEOUT.saturating_sub(elapsed);
+    let total_remaining = MAX_TOTAL_SCRIPT_TIMEOUT
+        .saturating_sub(elapsed)
+        .max(Duration::from_millis(1));
     let effective_timeout = Duration::from_millis(
         opts.timeout_ms
             .clamp(1, MAX_FETCH_TIMEOUT.as_millis() as u64),
@@ -561,21 +623,66 @@ fn run_http_request(
     if log_url.starts_with("http://127.0.0.1") || log_url.starts_with("http://localhost") {
         allow_foreground_process();
     }
-    tracing::info!(url = %log_url, method = %opts.method, "executing fetch from JS");
+    tracing::info!(url = %log_url, method = %opts.method, timeout_ms = effective_timeout.as_millis(), "executing fetch from JS");
 
-    let agent = crate::http::agent(effective_timeout, false);
-    let method = match opts.method.as_str() {
-        "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" => opts.method.as_str(),
-        _ => "GET",
-    };
-    let mut req = ureq::http::Request::builder().method(method).uri(url);
-    for (k, v) in opts.headers {
-        req = req.header(k, v);
+    let req = build_http_request(url, &opts)?;
+    run_cancellable_http(move || {
+        let agent = crate::http::agent(effective_timeout, false);
+        let mut resp = agent.run(req).map_err(|e| e.to_string())?;
+        let status = resp.status();
+        let status_u16 = status.as_u16();
+        let status_text = status.canonical_reason().unwrap_or_default().to_string();
+        let is_ok = status.is_success();
+        let body = resp
+            .body_mut()
+            .read_to_string()
+            .map_err(|e| e.to_string())?;
+        Ok((status_u16, status_text, is_ok, body))
+    })
+}
+
+fn run_http_stream_open(
+    url: &str,
+    opts: ParsedFetchOpts,
+    started: Instant,
+    deadline_ms: &Arc<AtomicU64>,
+) -> Result<(ureq::http::Response<ureq::Body>, Duration), String> {
+    let elapsed = started.elapsed();
+    let total_remaining = MAX_TOTAL_SCRIPT_TIMEOUT
+        .saturating_sub(elapsed)
+        .max(Duration::from_millis(1));
+    let response_timeout = Duration::from_millis(
+        opts.timeout_ms
+            .clamp(1, MAX_FETCH_TIMEOUT.as_millis() as u64),
+    )
+    .min(total_remaining);
+    let idle_timeout = Duration::from_millis(
+        opts.idle_timeout_ms
+            .unwrap_or(DEFAULT_STREAM_IDLE_TIMEOUT_MS)
+            .clamp(1, MAX_STREAM_IDLE_TIMEOUT.as_millis() as u64),
+    );
+    let fetch_deadline_ms = (elapsed + response_timeout + Duration::from_secs(5))
+        .min(MAX_TOTAL_SCRIPT_TIMEOUT)
+        .as_millis() as u64;
+    deadline_ms.fetch_max(fetch_deadline_ms, Ordering::Relaxed);
+    let log_url = url.split('?').next().unwrap_or(url);
+    if log_url.starts_with("http://127.0.0.1") || log_url.starts_with("http://localhost") {
+        allow_foreground_process();
     }
-    req.body(opts.body.unwrap_or_default())
-        .map_err(ureq::Error::from)
-        .and_then(|r| agent.run(r))
-        .map_err(|e| e.to_string())
+    tracing::info!(
+        url = %log_url,
+        method = %opts.method,
+        response_timeout_ms = response_timeout.as_millis(),
+        idle_timeout_ms = idle_timeout.as_millis(),
+        "executing streaming fetch from JS"
+    );
+
+    let req = build_http_request(url, &opts)?;
+    let resp = run_cancellable_http(move || {
+        let agent = crate::http::stream_agent(response_timeout, total_remaining, false);
+        agent.run(req).map_err(|e| e.to_string())
+    })?;
+    Ok((resp, idle_timeout))
 }
 
 fn drain_valid_utf8(pending: &mut Vec<u8>, flush: bool) -> String {
@@ -1004,17 +1111,15 @@ pub(super) fn run_outcome(
                 }
 
                 let log_url = url.split('?').next().unwrap_or(&url).to_string();
-                let result = run_http_request(&url, parse_fetch_opts(&opts_json), started, &fetch_deadline);
+                let result = run_http_request_body(&url, parse_fetch_opts(&opts_json), started, &fetch_deadline);
                 let post_fetch_deadline_ms = (started.elapsed() + SCRIPT_TIMEOUT)
                     .min(MAX_TOTAL_SCRIPT_TIMEOUT)
                     .as_millis() as u64;
                 fetch_deadline.store(post_fetch_deadline_ms, Ordering::Relaxed);
                 match result {
-                    Ok(mut resp) => {
-                        let status = resp.status();
-                        let body = resp.body_mut().read_to_string().unwrap_or_default();
-                        tracing::info!(url = %log_url, status = status.as_u16(), body_len = body.len(), "fetch response received");
-                        serde_json::json!({ "status": status.as_u16(), "statusText": status.canonical_reason().unwrap_or_default(), "ok": status.is_success(), "body": body }).to_string()
+                    Ok((status_u16, status_text, is_ok, body)) => {
+                        tracing::info!(url = %log_url, status = status_u16, body_len = body.len(), "fetch response received");
+                        serde_json::json!({ "status": status_u16, "statusText": status_text, "ok": is_ok, "body": body }).to_string()
                     }
                     Err(e) => {
                         tracing::warn!(url = %log_url, error = %e, "fetch transport error");
@@ -1052,9 +1157,8 @@ pub(super) fn run_outcome(
                 }
 
                 let log_url = url.split('?').next().unwrap_or(&url).to_string();
-                let result = run_http_request(&url, parse_fetch_opts(&opts_json), started, &stream_deadline);
-                let mut resp = match result {
-                    Ok(r) => r,
+                let (mut resp, idle_timeout) = match run_http_stream_open(&url, parse_fetch_opts(&opts_json), started, &stream_deadline) {
+                    Ok(pair) => pair,
                     Err(e) => {
                         tracing::warn!(url = %log_url, error = %e, "fetch stream transport error");
                         return serde_json::json!({
@@ -1072,14 +1176,44 @@ pub(super) fn run_outcome(
                 let status_u16 = status.as_u16();
                 let status_text = status.canonical_reason().unwrap_or_default().to_string();
                 let is_ok = status.is_success();
-                let mut reader = resp.body_mut().as_reader();
-                let mut buf = [0u8; 4096];
+
+                enum StreamChunk {
+                    Data(Vec<u8>),
+                    Eof,
+                    Err(String),
+                }
+                let (tx, rx) = std::sync::mpsc::sync_channel::<StreamChunk>(16);
+                std::thread::spawn(move || {
+                    let mut reader = resp.body_mut().as_reader();
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        match reader.read(&mut buf) {
+                            Ok(0) => {
+                                let _ = tx.send(StreamChunk::Eof);
+                                break;
+                            }
+                            Ok(n) => {
+                                if tx.send(StreamChunk::Data(buf[..n].to_vec())).is_err() {
+                                    break;
+                                }
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(e) => {
+                                let _ = tx.send(StreamChunk::Err(e.to_string()));
+                                break;
+                            }
+                        }
+                    }
+                });
+
                 let mut pending = Vec::<u8>::new();
                 let mut full_body = String::new();
                 let mut callback_error: Option<String> = None;
+                let mut last_data = Instant::now();
 
                 loop {
                     if crate::is_cancelled() {
+                        drop(rx);
                         break;
                     }
                     let elapsed = started.elapsed();
@@ -1087,13 +1221,23 @@ pub(super) fn run_outcome(
                         callback_error = Some("Execution deadline exceeded while streaming response".into());
                         break;
                     }
-                    let chunk_deadline = (elapsed + SCRIPT_TIMEOUT)
+                    let idle_elapsed = last_data.elapsed();
+                    if idle_elapsed >= idle_timeout {
+                        callback_error = Some(format!(
+                            "Stream idle timeout: no data received for {}ms",
+                            idle_timeout.as_millis()
+                        ));
+                        break;
+                    }
+                    let chunk_deadline = (elapsed + idle_timeout.max(SCRIPT_TIMEOUT) + Duration::from_secs(2))
                         .min(MAX_TOTAL_SCRIPT_TIMEOUT)
                         .as_millis() as u64;
                     stream_deadline.store(chunk_deadline, Ordering::Relaxed);
 
-                    match reader.read(&mut buf) {
-                        Ok(0) => {
+                    let wait = HTTP_CANCEL_POLL
+                        .min(idle_timeout.saturating_sub(idle_elapsed).max(Duration::from_millis(1)));
+                    match rx.recv_timeout(wait) {
+                        Ok(StreamChunk::Eof) => {
                             let tail = drain_valid_utf8(&mut pending, true);
                             if !tail.is_empty() {
                                 if full_body.len() + tail.len() <= MAX_STREAM_BODY_BYTES {
@@ -1105,8 +1249,9 @@ pub(super) fn run_outcome(
                             }
                             break;
                         }
-                        Ok(n) => {
-                            pending.extend_from_slice(&buf[..n]);
+                        Ok(StreamChunk::Data(bytes)) => {
+                            last_data = Instant::now();
+                            pending.extend_from_slice(&bytes);
                             let chunk = drain_valid_utf8(&mut pending, false);
                             if chunk.is_empty() {
                                 continue;
@@ -1128,11 +1273,12 @@ pub(super) fn run_outcome(
                                 }
                             }
                         }
-                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                        Err(e) => {
-                            callback_error = Some(e.to_string());
+                        Ok(StreamChunk::Err(e)) => {
+                            callback_error = Some(e);
                             break;
                         }
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                     }
                 }
 
@@ -3260,5 +3406,181 @@ return JSON.stringify({ states, readyState: xhr.readyState, hasGlobal: typeof XM
         assert!(img_payload.window.should_detach());
         assert!(img_payload.window.is_always_on_top());
         assert_eq!(img_payload.window.show_pin, Some(false));
+    }
+
+    #[test]
+    fn fetch_enforces_timeout_on_stalled_server() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind stalled server");
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            if let Ok((_stream, _)) = listener.accept() {
+                std::thread::sleep(Duration::from_secs(3));
+            }
+        });
+
+        let opts = HashMap::new();
+        let inv = test_inv("hello", "hello", &opts);
+        let src = format!(
+            r#"
+            try {{
+                await mioclip.fetch("http://{addr}/stall", {{ timeout: 150 }});
+                return "unexpected-ok";
+            }} catch (e) {{
+                return "ERR:" + String(e);
+            }}
+            "#
+        );
+        let t0 = Instant::now();
+        let out = run_outcome(&ScriptSource::Inline(src), None, None, &inv).unwrap();
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "expected prompt timeout, took {elapsed:?}"
+        );
+        assert!(
+            out.text.as_deref().unwrap_or("").starts_with("ERR:"),
+            "expected timeout error, got {:?}",
+            out.text
+        );
+        drop(handle);
+    }
+
+    #[test]
+    fn fetch_stream_enforces_idle_timeout_after_initial_chunk() {
+        use std::io::Write as _;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind stream stall server");
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req = [0u8; 1024];
+                let _ = std::io::Read::read(&mut stream, &mut req);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n",
+                );
+                let _ = stream.flush();
+                std::thread::sleep(Duration::from_secs(3));
+            }
+        });
+
+        let opts = HashMap::new();
+        let inv = test_inv("hello", "hello", &opts);
+        let src = format!(
+            r#"
+            var got = "";
+            try {{
+                await mioclip.fetch("http://{addr}/stream", {{
+                    timeout: 1500,
+                    idleTimeout: 180,
+                    onChunk: function(c) {{ got += c; }}
+                }});
+                return "unexpected-ok:" + got;
+            }} catch (e) {{
+                return got + "|" + String(e);
+            }}
+            "#
+        );
+        let t0 = Instant::now();
+        let out = run_outcome(&ScriptSource::Inline(src), None, None, &inv).unwrap();
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "expected prompt idle timeout, took {elapsed:?}"
+        );
+        let text = out.text.unwrap_or_default();
+        assert!(
+            text.starts_with("hello|") && text.contains("Stream idle timeout"),
+            "unexpected result: {text}"
+        );
+        drop(handle);
+    }
+
+    #[test]
+    fn fetch_stream_resets_idle_timeout_on_each_chunk() {
+        use std::io::Write as _;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind chunked server");
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req = [0u8; 1024];
+                let _ = std::io::Read::read(&mut stream, &mut req);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n",
+                );
+                let _ = stream.flush();
+                for part in ["a", "b", "c", "d"] {
+                    let _ = stream.write_all(format!("1\r\n{part}\r\n").as_bytes());
+                    let _ = stream.flush();
+                    std::thread::sleep(Duration::from_millis(80));
+                }
+                let _ = stream.write_all(b"0\r\n\r\n");
+                let _ = stream.flush();
+            }
+        });
+
+        let opts = HashMap::new();
+        let inv = test_inv("hello", "hello", &opts);
+        let src = format!(
+            r#"
+            var got = "";
+            var res = await mioclip.fetch("http://{addr}/chunks", {{
+                timeout: 1500,
+                idleTimeout: 200,
+                onChunk: function(c) {{ got += c; }}
+            }});
+            return got + ":" + res.status;
+            "#
+        );
+        let out = run_outcome(&ScriptSource::Inline(src), None, None, &inv).unwrap();
+        assert_eq!(out.text.as_deref(), Some("abcd:200"));
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn fetch_stream_honors_cancel_promptly() {
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicBool;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind cancel server");
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            if let Ok((_stream, _)) = listener.accept() {
+                std::thread::sleep(Duration::from_secs(3));
+            }
+        });
+
+        let flag = Arc::new(AtomicBool::new(false));
+        let flag_flip = Arc::clone(&flag);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            flag_flip.store(true, Ordering::Release);
+        });
+
+        let opts = HashMap::new();
+        let inv = test_inv("hello", "hello", &opts);
+        let src = format!(
+            r#"await mioclip.fetch("http://{addr}/cancel", {{ timeout: 5000, onChunk: function() {{}} }});"#
+        );
+        let t0 = Instant::now();
+        let err = crate::with_cancel(flag, || {
+            run_outcome(&ScriptSource::Inline(src), None, None, &inv)
+        })
+        .err()
+        .expect("expected Cancelled error");
+        let elapsed = t0.elapsed();
+        assert!(
+            matches!(err, ExecError::Cancelled),
+            "expected Cancelled, got {err:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "expected prompt cancel, took {elapsed:?}"
+        );
+        drop(handle);
     }
 }

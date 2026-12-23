@@ -506,6 +506,7 @@ impl Model {
 
     fn dismiss(&mut self) {
         let was_active = self.source != 0 || !self.buttons.is_empty();
+        let had_running = self.active_cancel.is_some();
         self.buttons.clear();
         self.button_roots.clear();
         self.current_labels.clear();
@@ -513,7 +514,7 @@ impl Model {
         clear_and_cancel(&mut self.active_cancel);
         self.shared.set_bar_hwnd(0);
         mioclip_core::hook::MouseHook::set_bar_active(false);
-        if was_active {
+        if was_active || had_running {
             self.event = "hide".into();
             EVENT_WAITER.notify();
         } else {
@@ -1215,8 +1216,8 @@ impl Model {
                     self.button_roots.clear();
                     self.current_labels.clear();
                     self.source = 0;
-                    self.shared.set_bar_hwnd(0);
-                    mioclip_core::hook::MouseHook::set_bar_active(false);
+                    // Keep bar_hwnd & BAR_ACTIVE while this async module runs so Esc / outside
+                    // clicks cancel the loading pill while clicks on its `x` stay on_bar.
                     if self.event == "hide" {
                         self.event.clear();
                     }
@@ -1267,8 +1268,15 @@ impl Model {
             self.button_roots.clear();
             self.current_labels.clear();
             self.source = 0;
-            self.shared.set_bar_hwnd(0);
-            mioclip_core::hook::MouseHook::set_bar_active(false);
+            let is_async_job = job
+                .inline_offer
+                .as_deref()
+                .or_else(|| job.actions.get(job.index))
+                .is_some_and(|o| is_async_script_action(&o.action));
+            if !(needs_deferred_wait || is_async_job) {
+                self.shared.set_bar_hwnd(0);
+                mioclip_core::hook::MouseHook::set_bar_active(false);
+            }
             if self.event == "hide" {
                 self.event.clear();
             }
@@ -2532,6 +2540,19 @@ impl AppBackend for LiveBackend {
                                 );
                             });
                         });
+                        if !feedback_delivered.load(Ordering::Acquire) && !stay {
+                            let mut m = MODEL.lock().unwrap();
+                            if m.active_cancel
+                                .as_ref()
+                                .is_some_and(|a| Arc::ptr_eq(a, &c_done))
+                            {
+                                m.active_cancel = None;
+                            }
+                            if m.source == 0 && m.buttons.is_empty() {
+                                m.shared.set_bar_hwnd(0);
+                                mioclip_core::hook::MouseHook::set_bar_active(false);
+                            }
+                        }
                         let code = if c_done.load(Ordering::Acquire) {
                             "cancelled"
                         } else if feedback_delivered.load(Ordering::Acquire) {
@@ -2661,6 +2682,19 @@ impl AppBackend for LiveBackend {
                                 );
                             });
                         });
+                        if !feedback_delivered.load(Ordering::Acquire) && !stay {
+                            let mut m = MODEL.lock().unwrap();
+                            if m.active_cancel
+                                .as_ref()
+                                .is_some_and(|a| Arc::ptr_eq(a, &c_done))
+                            {
+                                m.active_cancel = None;
+                            }
+                            if m.source == 0 && m.buttons.is_empty() {
+                                m.shared.set_bar_hwnd(0);
+                                mioclip_core::hook::MouseHook::set_bar_active(false);
+                            }
+                        }
                         if !sent.swap(true, Ordering::AcqRel) {
                             let code = if c_done.load(Ordering::Acquire) {
                                 "cancelled"
