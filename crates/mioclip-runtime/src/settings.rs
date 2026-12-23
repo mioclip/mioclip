@@ -335,6 +335,9 @@ pub struct Settings {
     pub ui_scale: UiScale,
     /// Selected cloud sync provider tab: 0 = WebDAV (default), 1 = S3 (stored in `local/locals.json`).
     pub cloud_provider: CloudProvider,
+    /// When `true`, records `INFO`/`DEBUG` diagnostic logs (console.log, script stderr, timings).
+    /// Stored strictly in `local/locals.json`; default `false` (only `WARN`/`ERROR` recorded).
+    pub verbose_diagnostic_log: bool,
     /// Machine-local/per-OS extension app filters (empty when unused; pruned from `settings.json`).
     pub extension_app_filters: std::collections::HashMap<String, ExtensionAppFilter>,
     /// Preserved extension app filters belonging to other operating systems.
@@ -387,6 +390,7 @@ impl Default for Settings {
             bar_max_items: 0,
             ui_scale: UiScale::default(),
             cloud_provider: CloudProvider::default(),
+            verbose_diagnostic_log: false,
             extension_app_filters: std::collections::HashMap::new(),
             other_platform_extension_app_filters: std::collections::HashMap::new(),
             extra: Map::new(),
@@ -423,6 +427,7 @@ const KNOWN: &[&str] = &[
     "bar max items",
     "ui scale",
     "cloud provider",
+    "verbose diagnostic log",
     "extension app filters",
 ];
 
@@ -587,6 +592,10 @@ impl Settings {
         boolean("clipboard fallback", &mut settings.clipboard_fallback);
         boolean("start with windows", &mut settings.start_with_windows);
         boolean("hold trigger", &mut settings.hold_trigger);
+        boolean(
+            "verbose diagnostic log",
+            &mut settings.verbose_diagnostic_log,
+        );
 
         let mut string_list = |key: &str, target: &mut Vec<String>| match map.get(key) {
             None => {}
@@ -1045,6 +1054,7 @@ impl Settings {
             "bar max items": self.bar_max_items,
             "ui scale": self.ui_scale.as_u8(),
             "cloud provider": self.cloud_provider.as_u8(),
+            "verbose diagnostic log": self.verbose_diagnostic_log,
         }) {
             Value::Object(map) => map,
             _ => unreachable!("json! of an object literal"),
@@ -1815,6 +1825,7 @@ mod tests {
             bar_max_items: 10,
             ui_scale: UiScale::Scale120,
             cloud_provider: CloudProvider::S3,
+            verbose_diagnostic_log: true,
             extra: Map::new(),
         };
         original.extra.insert("scratch".into(), json!(7));
@@ -2497,5 +2508,19 @@ mod legacy_migration_tests {
                 .get(other_os)
                 .is_some()
         );
+    }
+
+    #[test]
+    fn verbose_diagnostic_log_serializes_in_locals_only() {
+        let def = Settings::default();
+        assert!(!def.verbose_diagnostic_log);
+        assert_eq!(def.local_value()["verbose diagnostic log"], json!(false));
+        assert!(def.sync_value().get("verbose diagnostic log").is_none());
+
+        let (parsed, warnings) = Settings::from_value(&json!({ "verbose diagnostic log": true }));
+        assert!(warnings.is_empty(), "warnings: {warnings:?}");
+        assert!(parsed.verbose_diagnostic_log);
+        assert_eq!(parsed.local_value()["verbose diagnostic log"], json!(true));
+        assert!(parsed.sync_value().get("verbose diagnostic log").is_none());
     }
 }

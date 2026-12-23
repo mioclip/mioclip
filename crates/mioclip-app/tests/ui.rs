@@ -64,6 +64,8 @@ struct MockState {
     store_return_stale_once: bool,
     source_views: HashMap<String, ExtensionSourceView>,
     opened_extension_folders: Vec<String>,
+    diag_log_path: Option<std::path::PathBuf>,
+    copied_texts: Vec<String>,
 }
 
 struct MockBackend {
@@ -108,6 +110,7 @@ fn sample_snapshot() -> AppSnapshot {
         accent: "blue".to_owned(),
         material: "window".to_owned(),
         silent_start: false,
+        verbose_diag_log: false,
         auto: true,
         hold: true,
         fallback: true,
@@ -400,6 +403,7 @@ impl AppBackend for MockBackend {
             "hold" => st.snapshot.hold = enabled,
             "fallback" => st.snapshot.fallback = enabled,
             "silentStart" => st.snapshot.silent_start = enabled,
+            "verboseDiagLog" => st.snapshot.verbose_diag_log = enabled,
             "clickFeedback" => st.snapshot.click_feedback = value.parse().unwrap_or(1),
             "tooltipSpeed" => st.snapshot.tooltip_speed = value.parse().unwrap_or(3),
             "barSize" => st.snapshot.bar_size = value.parse().unwrap_or(1),
@@ -1281,6 +1285,53 @@ impl AppBackend for MockBackend {
             .unwrap()
             .opened_extension_folders
             .push(id.to_owned());
+        Ok(())
+    }
+
+    fn copy_text(&self, text: &str) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .copied_texts
+            .push(text.to_owned());
+        true
+    }
+
+    fn diagnostic_log_path(&self) -> String {
+        self.state
+            .lock()
+            .unwrap()
+            .diag_log_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    }
+
+    fn read_diagnostic_log(
+        &self,
+        max_bytes: usize,
+        min_level: Option<&str>,
+        scope: Option<&str>,
+        query: Option<&str>,
+    ) -> Result<mioclip_core::diag_log::DiagnosticLogPage, String> {
+        let Some(path) = self.state.lock().unwrap().diag_log_path.clone() else {
+            return Ok(mioclip_core::diag_log::DiagnosticLogPage {
+                path: String::new(),
+                total_bytes: 0,
+                loaded_bytes: 0,
+                start_offset: 0,
+                has_more: false,
+                truncated_by_line_cap: false,
+                lines: Vec::new(),
+            });
+        };
+        mioclip_core::diag_log::read_log_tail(&path, max_bytes, min_level, scope, query)
+    }
+
+    fn clear_diagnostic_log(&self) -> Result<(), String> {
+        if let Some(path) = self.state.lock().unwrap().diag_log_path.clone() {
+            mioclip_core::diag_log::clear_log_file(&path);
+        }
         Ok(())
     }
 }
@@ -4577,5 +4628,131 @@ fn loading_pill_replaces_bar_blocks_submenu_and_cancels_cleanly() -> Result<(), 
     app.press("id:trigger-result")?;
     app.wait_for("id:result-bubble")?;
     app.wait_for("text:open_len:0 loading:false")?;
+    Ok(())
+}
+
+#[test]
+fn diagnostic_log_modal_filters_copies_clears_and_scopes_to_extension() -> Result<(), String> {
+    use mioclip_core::diag_log::{DiagLogWriter, MAX_DIAGNOSTIC_LOG_BYTES};
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("mioclip_ui_diag_{nanos}"));
+    let log_path = dir.join("diagnostic.log");
+    let seed_logs = |path: &std::path::PathBuf| {
+        let mut w = DiagLogWriter::new(path.clone(), MAX_DIAGNOSTIC_LOG_BYTES);
+        w.open_fresh().unwrap();
+        w.write_entry("INFO", "ext:cloud.translate", "translate started");
+        w.write_entry("WARN", "ext:cloud.translate", "slow upstream timeout");
+        w.write_entry(
+            "ERROR",
+            "ext:cloud.translate",
+            "translate failed\n  at run (main.js:10:2)",
+        );
+        w.write_entry("ERROR", "ext:demo.other", "other ext boom");
+        w
+    };
+    let mut live_writer = seed_logs(&log_path);
+
+    let state = MockBackend::with_sample_data();
+    {
+        let mut st = state.lock().unwrap();
+        st.diag_log_path = Some(log_path.clone());
+        st.snapshot.appearance = 2; // verify Light mode contrast/rendering as well
+    }
+    let driver = Arc::new(MockUpdateDriver {
+        available: Mutex::new(None),
+        installed: AtomicBool::new(false),
+    });
+
+    // 1. Open global diagnostic log from Preferences.
+    let mut app = start_app_with(state.clone(), driver.clone(), 4);
+    app.wait_for("id:prefs-view-diag-log")?;
+    app.press("id:prefs-view-diag-log")?;
+    app.wait_for("id:diag-log-modal")?;
+    app.wait_for("id:diag-log-verbose-switch")?;
+    app.wait_for("text:/translate started/")?;
+    app.wait_for("text:/other ext boom/")?;
+
+    // Toggle verbose logging switch in header and verify backend received `verboseDiagLog`.
+    app.wait_for("label:详细日志")?;
+    app.press("label:详细日志")?;
+    app.settle();
+    assert!(
+        state
+            .lock()
+            .unwrap()
+            .changes
+            .iter()
+            .any(|(k, _, en)| k == "verboseDiagLog" && *en),
+        "expected verboseDiagLog=true change"
+    );
+
+    // Live auto-refresh detects LOG_REVISION changes while modal stays open.
+    live_writer.write_entry("INFO", "ext:cloud.translate", "live-auto-refresh-marker");
+    app.wait_for("text:/live-auto-refresh-marker/")?;
+
+    // 2. Filter to Errors only: INFO/WARN disappear, ERROR + stack continuation remain.
+    app.press("id:diag-log-level-error")?;
+    app.wait_for("text:/translate failed/")?;
+    app.wait_for("text:/main.js:10:2/")?;
+    app.wait_for("text:/other ext boom/")?;
+
+    // 3. Copy visible filtered lines.
+    app.press("id:diag-log-copy-btn")?;
+    app.settle();
+    let copied = state
+        .lock()
+        .unwrap()
+        .copied_texts
+        .last()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        copied.contains("translate failed")
+            && copied.contains("other ext boom")
+            && !copied.contains("translate started"),
+        "unexpected copied text: {copied}"
+    );
+
+    // 4. Switch back to All, search inside the source picker popover, pick `Translate`, then widen back.
+    app.press("id:diag-log-level-all")?;
+    app.wait_for("text:/translate started/")?;
+    app.press("id:diag-log-source-trigger")?;
+    app.wait_for("id:diag-log-source-popover")?;
+    app.wait_for("id:diag-log-source-search")?;
+    app.type_text("id:diag-log-source-search", "trans")?;
+    app.wait_for("text:Translate")?;
+    app.press("text:Translate")?;
+    app.settle();
+    app.press("id:diag-log-copy-btn")?;
+    app.settle();
+    let scoped_copy = state
+        .lock()
+        .unwrap()
+        .copied_texts
+        .last()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        scoped_copy.contains("translate started") && !scoped_copy.contains("other ext boom"),
+        "scoped log leaked another extension: {scoped_copy}"
+    );
+
+    // Widen back to all sources.
+    app.press("id:diag-log-source-trigger")?;
+    app.wait_for("id:diag-log-source-popover")?;
+    app.wait_for("text:全部来源")?;
+    app.press("text:全部来源")?;
+    app.wait_for("text:/other ext boom/")?;
+
+    // 5. Clear log file cleanly.
+    app.press("id:diag-log-clear-btn")?;
+    app.wait_for("id:diag-log-empty")?;
+    app.press("id:diag-log-close-btn")?;
+
+    let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }

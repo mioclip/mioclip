@@ -1,4 +1,5 @@
 pub mod detect;
+pub mod diag_log;
 pub mod hook;
 pub mod html;
 pub mod manifest;

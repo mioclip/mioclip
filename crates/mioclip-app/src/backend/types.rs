@@ -322,6 +322,8 @@ pub struct AppSnapshot {
     #[serde(default)]
     pub silent_start: bool,
     #[serde(default)]
+    pub verbose_diag_log: bool,
+    #[serde(default)]
     pub auto: bool,
     #[serde(default)]
     pub hold: bool,
@@ -411,6 +413,7 @@ impl Default for AppSnapshot {
             accent: default_accent(),
             material: default_material(),
             silent_start: false,
+            verbose_diag_log: false,
             auto: false,
             hold: false,
             fallback: true,

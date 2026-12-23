@@ -337,7 +337,7 @@ fn render_extension_modal_card(
 
     view()
         .test_id("ext-settings-modal")
-        .w(px(440.0))
+        .w(px(500.0))
         .max_w(relative(0.92))
         .rounded(px(12.0))
         .border_1()

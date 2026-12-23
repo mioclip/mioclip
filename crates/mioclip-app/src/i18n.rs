@@ -395,6 +395,32 @@ fn translate_en(key: &str) -> Option<&'static str> {
         "添加至少一个应用后生效" => "Add at least one app to take effect",
         "暂无运行中的可见应用" => "No visible running apps",
         "例如 code.exe" => "e.g. code.exe",
+        "诊断日志" => "Diagnostic Log",
+        "记录本会话内的扩展运行与错误信息（单文件上限 5 MiB，每次启动自动重置）。" => {
+            "Records extension runs and errors for this session (5 MiB cap, reset on launch)."
+        }
+        "默认仅记录警告与错误（单文件上限 5 MiB，每次启动自动重置），可在日志窗口开启详细日志。" => {
+            "Logs warnings and errors by default (5 MiB cap, reset on launch). Toggle verbose logging in the viewer."
+        }
+        "详细日志" => "Verbose",
+        "开启后记录 Info/Debug、console.log、脚本 stderr 与耗时；关闭时仅记录警告与错误" => {
+            "Record Info/Debug, console.log, script stderr, and timings; otherwise warnings and errors only"
+        }
+        "查看日志" => "View log",
+        "打开文件" => "Open file",
+        "运行日志" => "Run logs",
+        "来源筛选" => "Source filter",
+        "全部来源" => "All sources",
+        "系统核心" => "System core",
+        "搜索来源或扩展…" => "Search sources or extensions…",
+        "未找到匹配来源" => "No matching sources",
+        "加载更早日志" => "Load earlier entries",
+        "警告+" => "Warn+",
+        "仅错误" => "Errors",
+        "搜索关键词…" => "Filter logs…",
+        "暂无日志记录" => "No diagnostic logs yet",
+        "清空" => "Clear",
+        "刷新" => "Refresh",
         _ => return None,
     })
 }

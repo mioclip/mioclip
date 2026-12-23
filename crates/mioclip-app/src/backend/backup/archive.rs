@@ -9,7 +9,7 @@
 //! - `extensions/...`: installed extension directories
 //!
 //! Machine-local data under `local/` (`locals.json`, `cloud_sync.json`, `stats.json`,
-//! `mioclip.log`, `rules_cache/`) is never included in backups or overwritten on restore.
+//! `mioclip.log`, `diagnostic.log`, `rules_cache/`) is never included in backups or overwritten on restore.
 //! `local/secrets.json` is restored/cleared only when the archive has `includesSecrets: true`.
 
 use std::collections::HashSet;

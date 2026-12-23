@@ -232,6 +232,9 @@ where
         paste_shortcut: job.policy.paste_shortcut,
         paste_settle_ms: job.policy.paste_settle_ms,
     };
+    let started = std::time::Instant::now();
+    let diag_scope = format!("ext:{}", offer.extension_id);
+    let is_builtin = offer.extension_id.starts_with("builtin.");
     let run_result = mioclip_exec::with_extension_scope(
         crate::settings::storage_dir(),
         crate::settings::extension_data_dir(),
@@ -241,6 +244,16 @@ where
     match run_result {
         Ok(mioclip_exec::Effect::None) => {
             tracing::info!(action = %action.title, "action completed successfully");
+            if !is_builtin {
+                mioclip_core::diag_log::info(
+                    &diag_scope,
+                    &format!(
+                        "action `{}` completed ({}ms)",
+                        action.title,
+                        started.elapsed().as_millis()
+                    ),
+                );
+            }
         }
         Ok(mioclip_exec::Effect::ShowResult {
             text,
@@ -257,6 +270,17 @@ where
                 preview,
                 "action produced UI result"
             );
+            if !is_builtin {
+                mioclip_core::diag_log::info(
+                    &diag_scope,
+                    &format!(
+                        "action `{}` returned result ({} chars, {}ms)",
+                        action.title,
+                        text.chars().count(),
+                        started.elapsed().as_millis()
+                    ),
+                );
+            }
             on_feedback(ActionFeedback::Result {
                 text,
                 pastable,
@@ -283,6 +307,16 @@ where
                 height,
                 "action produced UI image card"
             );
+            if !is_builtin {
+                mioclip_core::diag_log::info(
+                    &diag_scope,
+                    &format!(
+                        "action `{}` returned image ({}ms)",
+                        action.title,
+                        started.elapsed().as_millis()
+                    ),
+                );
+            }
             on_feedback(ActionFeedback::Image {
                 svg,
                 data_uri,
@@ -295,6 +329,14 @@ where
         }
         Ok(mioclip_exec::Effect::ShowStatus { ok: false }) => {
             tracing::info!(action = %action.title, "action requested failure status pill");
+            mioclip_core::diag_log::warn(
+                &diag_scope,
+                &format!(
+                    "action `{}` returned failure status ({}ms)",
+                    action.title,
+                    started.elapsed().as_millis()
+                ),
+            );
             on_feedback(ActionFeedback::Error {
                 message: String::new(),
             });
@@ -312,9 +354,25 @@ where
         Ok(effect) => tracing::info!(action = %action.title, ?effect, "action returned effect"),
         Err(mioclip_exec::ExecError::Cancelled) => {
             tracing::info!(action = %action.title, "action cancelled by user");
+            mioclip_core::diag_log::info(
+                &diag_scope,
+                &format!(
+                    "action `{}` cancelled ({}ms)",
+                    action.title,
+                    started.elapsed().as_millis()
+                ),
+            );
         }
         Err(e) => {
             tracing::error!(action = %action.title, error = %e, "action execution failed");
+            mioclip_core::diag_log::error(
+                &diag_scope,
+                &format!(
+                    "action `{}` failed ({}ms): {e}",
+                    action.title,
+                    started.elapsed().as_millis()
+                ),
+            );
             on_feedback(ActionFeedback::Error {
                 message: e.to_string(),
             });
@@ -364,6 +422,8 @@ pub fn run_module_action_with_callbacks<E>(
         paste_shortcut: policy.paste_shortcut,
         paste_settle_ms: policy.paste_settle_ms,
     };
+    let started = std::time::Instant::now();
+    let diag_scope = format!("ext:{}", target.extension_id);
     let run_result = mioclip_exec::with_extension_scope(
         crate::settings::storage_dir(),
         crate::settings::extension_data_dir(),
@@ -388,6 +448,15 @@ pub fn run_module_action_with_callbacks<E>(
             preview,
             window,
         }) => {
+            mioclip_core::diag_log::info(
+                &diag_scope,
+                &format!(
+                    "action `{}` returned result ({} chars, {}ms)",
+                    target.title,
+                    text.chars().count(),
+                    started.elapsed().as_millis()
+                ),
+            );
             on_feedback(ActionFeedback::Result {
                 text,
                 pastable,
@@ -405,6 +474,14 @@ pub fn run_module_action_with_callbacks<E>(
             height,
             window,
         }) => {
+            mioclip_core::diag_log::info(
+                &diag_scope,
+                &format!(
+                    "action `{}` returned image ({}ms)",
+                    target.title,
+                    started.elapsed().as_millis()
+                ),
+            );
             on_feedback(ActionFeedback::Image {
                 svg,
                 data_uri,
@@ -416,6 +493,14 @@ pub fn run_module_action_with_callbacks<E>(
             });
         }
         Ok(mioclip_exec::Effect::ShowStatus { ok: false }) => {
+            mioclip_core::diag_log::warn(
+                &diag_scope,
+                &format!(
+                    "action `{}` returned failure status ({}ms)",
+                    target.title,
+                    started.elapsed().as_millis()
+                ),
+            );
             on_feedback(ActionFeedback::Error {
                 message: String::new(),
             });
@@ -428,12 +513,39 @@ pub fn run_module_action_with_callbacks<E>(
         Ok(mioclip_exec::Effect::Reappear) => {
             on_feedback(ActionFeedback::Reappear);
         }
-        Ok(_) => {}
+        Ok(_) => {
+            if !target.extension_id.starts_with("builtin.") {
+                mioclip_core::diag_log::info(
+                    &diag_scope,
+                    &format!(
+                        "action `{}` completed ({}ms)",
+                        target.title,
+                        started.elapsed().as_millis()
+                    ),
+                );
+            }
+        }
         Err(mioclip_exec::ExecError::Cancelled) => {
             tracing::info!(title = %target.title, "module action cancelled by user");
+            mioclip_core::diag_log::info(
+                &diag_scope,
+                &format!(
+                    "action `{}` cancelled ({}ms)",
+                    target.title,
+                    started.elapsed().as_millis()
+                ),
+            );
         }
         Err(e) => {
             tracing::error!(title = %target.title, error = %e, "module action failed");
+            mioclip_core::diag_log::error(
+                &diag_scope,
+                &format!(
+                    "action `{}` failed ({}ms): {e}",
+                    target.title,
+                    started.elapsed().as_millis()
+                ),
+            );
             on_feedback(ActionFeedback::Error {
                 message: e.to_string(),
             });

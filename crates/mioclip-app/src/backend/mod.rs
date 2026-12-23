@@ -66,6 +66,40 @@ pub trait AppBackend: Send + Sync + 'static {
     fn open_extension_folder(&self, _id: &str) -> Result<(), String> {
         Err("不支持打开扩展目录".into())
     }
+    /// Path to the active bounded diagnostic log file.
+    fn diagnostic_log_path(&self) -> String {
+        String::new()
+    }
+    /// Read a filtered tail window of the diagnostic log file.
+    fn read_diagnostic_log(
+        &self,
+        _max_bytes: usize,
+        _min_level: Option<&str>,
+        _scope: Option<&str>,
+        _query: Option<&str>,
+    ) -> Result<mioclip_core::diag_log::DiagnosticLogPage, String> {
+        Ok(mioclip_core::diag_log::DiagnosticLogPage {
+            path: String::new(),
+            total_bytes: 0,
+            loaded_bytes: 0,
+            start_offset: 0,
+            has_more: false,
+            truncated_by_line_cap: false,
+            lines: Vec::new(),
+        })
+    }
+    /// Clear the diagnostic log file cleanly (closing open handles first).
+    fn clear_diagnostic_log(&self) -> Result<(), String> {
+        Ok(())
+    }
+    /// Monotonic revision counter bumped whenever the diagnostic log changes.
+    fn diagnostic_log_revision(&self) -> u64 {
+        mioclip_core::diag_log::log_revision()
+    }
+    /// Open the diagnostic log file (or its parent folder) with the system handler.
+    fn open_diagnostic_log(&self) -> Result<(), String> {
+        Ok(())
+    }
     /// Duplicate a non-builtin extension bundle with a new identifier.
     fn duplicate_extension(&self, _id: &str) -> Result<String, String> {
         Err("不支持复制扩展".into())
@@ -398,10 +432,14 @@ fn sync_extension_language(lang_mode: u8) {
 
 pub(crate) static MODEL: LazyLock<Mutex<Model>> = LazyLock::new(|| {
     init_tracing();
+    if let Some(dir) = settings::local_dir() {
+        mioclip_core::diag_log::init_for_local_dir(&dir);
+    }
     protocol::register_if_packaged();
     let mut prefs = settings::config_path()
         .map(|path| Settings::load(&path).0)
         .unwrap_or_default();
+    mioclip_core::diag_log::set_verbose(prefs.verbose_diagnostic_log);
     sync_extension_language(prefs.language);
     let subs = SubscriptionManager::load();
     let compiled_rules = Arc::new(subs.compile(&prefs));
@@ -621,6 +659,7 @@ impl Model {
             bar_max_items: self.prefs.bar_max_items,
             ui_scale: self.prefs.ui_scale.as_u8(),
             cloud_provider: self.prefs.cloud_provider.as_u8(),
+            verbose_diag_log: self.prefs.verbose_diagnostic_log,
             offset: self.prefs.bar_offset,
             offset_x: self.prefs.bar_offset_x,
             hotkey: self.prefs.hotkey.clone(),
@@ -711,6 +750,9 @@ impl Model {
             }
             "silentStart" => {
                 next.extra.insert("silent start".into(), json!(enabled));
+            }
+            "verboseDiagLog" => {
+                next.verbose_diagnostic_log = enabled;
             }
             "separator" => {
                 if enabled {
@@ -934,6 +976,7 @@ impl Model {
         }
         next.save(&settings::config_path().ok_or("找不到配置目录")?)
             .map_err(|e| e.to_string())?;
+        mioclip_core::diag_log::set_verbose(next.verbose_diagnostic_log);
         if let Some(prev) = before_layout {
             self.undo_stack.push(prev);
             if self.undo_stack.len() > 30 {
@@ -3156,6 +3199,52 @@ impl AppBackend for LiveBackend {
             Ok(())
         } else {
             Err("无法打开扩展目录".into())
+        }
+    }
+
+    fn diagnostic_log_path(&self) -> String {
+        mioclip_core::diag_log::primary_log_path()
+            .or_else(|| settings::local_dir().map(|d| d.join("diagnostic.log")))
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    }
+
+    fn read_diagnostic_log(
+        &self,
+        max_bytes: usize,
+        min_level: Option<&str>,
+        scope: Option<&str>,
+        query: Option<&str>,
+    ) -> Result<mioclip_core::diag_log::DiagnosticLogPage, String> {
+        let path = mioclip_core::diag_log::primary_log_path()
+            .or_else(|| settings::local_dir().map(|d| d.join("diagnostic.log")))
+            .ok_or_else(|| "找不到日志目录".to_owned())?;
+        mioclip_core::diag_log::read_log_tail(&path, max_bytes, min_level, scope, query)
+    }
+
+    fn clear_diagnostic_log(&self) -> Result<(), String> {
+        let path = mioclip_core::diag_log::primary_log_path()
+            .or_else(|| settings::local_dir().map(|d| d.join("diagnostic.log")))
+            .ok_or_else(|| "找不到日志目录".to_owned())?;
+        mioclip_core::diag_log::clear_log_file(&path);
+        Ok(())
+    }
+
+    fn open_diagnostic_log(&self) -> Result<(), String> {
+        let path = mioclip_core::diag_log::primary_log_path()
+            .or_else(|| settings::local_dir().map(|d| d.join("diagnostic.log")))
+            .ok_or_else(|| "找不到日志目录".to_owned())?;
+        let opened = if path.exists() {
+            mioclip_exec::open_path_in_default_app(&path.to_string_lossy())
+        } else if let Some(parent) = path.parent() {
+            mioclip_exec::open_dir_in_default_manager(parent.to_path_buf())
+        } else {
+            false
+        };
+        if opened {
+            Ok(())
+        } else {
+            Err("无法打开日志文件".into())
         }
     }
 

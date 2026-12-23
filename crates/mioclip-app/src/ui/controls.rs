@@ -1085,6 +1085,7 @@ pub fn apple_select(
         .gap_2()
         .border_1()
         .shadow_2xs()
+        .overflow_hidden()
         .bg(move || {
             if is_win_acrylic() {
                 AdaptiveColor::new(rgb(0xFFFFFF).opacity(0.58), rgb(0xFFFFFF).opacity(0.10))
@@ -1120,11 +1121,17 @@ pub fn apple_select(
             .text_size(px(12.5))
             .font_weight(FontWeight::MEDIUM)
             .text_color(text_primary)
-            .number_of_lines(1),
+            .flex_1()
+            .min_w(px(0.0))
+            .truncate(),
         )
-        .child(icon(IconName::ChevronDown, 13.0, 1.8, move || {
-            theme().muted_foreground
-        }));
+        .child(
+            view()
+                .flex_shrink_0()
+                .child(icon(IconName::ChevronDown, 13.0, 1.8, move || {
+                    theme().muted_foreground
+                })),
+        );
 
     if let Some(w) = width {
         trigger_view = trigger_view.w(px(w));
@@ -1179,14 +1186,25 @@ pub fn apple_select(
                 .justify_between()
                 .gap(px(12.0 * sc))
                 .w_full()
+                .min_w(px(0.0))
+                .overflow_hidden()
                 .child(
                     text(item.title.clone())
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .truncate()
                         .text_size(px(12.5 * sc))
                         .text_color(text_primary),
                 )
                 .child(when(
                     move || val_check() == item_val,
-                    move || icon(IconName::Check, 13.0 * sc, 1.8, move || theme().primary),
+                    move || {
+                        view()
+                            .flex_shrink_0()
+                            .child(icon(IconName::Check, 13.0 * sc, 1.8, move || {
+                                theme().primary
+                            }))
+                    },
                 ))
         })
 }

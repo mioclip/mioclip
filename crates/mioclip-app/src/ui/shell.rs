@@ -36,6 +36,7 @@ use crate::{
             pinned_result_bubble, result_bubble_size_for, selection_bar_overlay,
             work_area_max_bar_width,
         },
+        diagnostic_log_modal::{DiagnosticLogController, diagnostic_log_modal},
         extensions::{ExtensionListParams, extensions_page},
         installer::InstallerController,
         overview::{OverviewParams, overview_page},
@@ -272,6 +273,7 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
     };
     let tab = signal(cfg.initial_tab.min(PAGES.len() - 1));
     let open_ext_settings = signal(None::<String>);
+    let diag_log = DiagnosticLogController::new();
     let prefs_tab = signal(SharedString::from(initial_prefs_tab));
     let stats_tick = signal(0_u64);
     let main_open = signal(!silent_launch);
@@ -2131,13 +2133,21 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
                                             active_tab: prefs_tab,
                                             updater,
                                             has_update: hu_prefs.clone(),
+                                            diag_log,
                                         })
                                     }
                                 })),
                         ),
                 ))
                 .child(inst_dialogs.dialogs())
-                .child(sub_dialogs.dialogs());
+                .child(sub_dialogs.dialogs())
+                .child(diagnostic_log_modal(
+                    diag_log,
+                    backend_c.clone(),
+                    move || snapshot.with(|s| s.extensions.clone()),
+                    move || snapshot.with(|s| s.verbose_diag_log),
+                    on_change_c.clone(),
+                ));
 
             let ch_root_key = on_change_c.clone();
             let root_view = view()
@@ -2148,6 +2158,7 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
                 .on_key_down(move |ev: &nsh_core::keyboard::KeyEvent| {
                     if tab.get_untracked() != 1
                         || open_ext_settings.get_untracked().is_some()
+                        || diag_log.open.get_untracked()
                         || !ev.modifiers.ctrl
                         || ev.modifiers.alt
                         || ev.modifiers.cmd

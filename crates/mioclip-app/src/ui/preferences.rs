@@ -17,6 +17,7 @@ use crate::{
         controls::{
             SegmentedOption, apple_number_input, apple_segmented, apple_select, choice, setting_row,
         },
+        diagnostic_log_modal::DiagnosticLogController,
         icons::IconName,
         shortcut_dialog::{keycap_badges, shortcut_recorder_dialog},
         surface::{apple_card_spaced, style_card_surface, text_muted, text_primary},
@@ -76,6 +77,7 @@ pub struct PreferencesParams<F> {
     pub active_tab: Signal<SharedString>,
     pub updater: UpdaterController,
     pub has_update: Rc<dyn Fn() -> bool>,
+    pub diag_log: DiagnosticLogController,
 }
 
 pub fn preferences_page<F>(params: PreferencesParams<F>) -> impl IntoElement
@@ -149,8 +151,10 @@ where
     let gs_off_y = gs_off.clone();
     let gs_off_x = gs_off;
     let gs_delay_items = gs_delay.clone();
-    let backend_backup = params.backend;
+    let backend_backup = params.backend.clone();
+    let backend_diag_open = params.backend;
     let refresh_backup = params.on_refresh_snapshot;
+    let diag_log = params.diag_log;
 
     let general_section = view()
         .gap(px(12.0))
@@ -538,7 +542,65 @@ where
                         hk_dlg,
                     )),
             )
-        });
+        })
+        // 3. Diagnostic Log card
+        .child(
+            style_card_surface(view()).child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .px(px(14.0))
+                    .py(px(12.0))
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .gap(px(2.0))
+                            .child(
+                                text(|| t_owned("诊断日志"))
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(move || theme().foreground),
+                            )
+                            .child(
+                                text(|| t_owned("默认仅记录警告与错误（单文件上限 5 MiB，每次启动自动重置），可在日志窗口开启详细日志。"))
+                                    .text_size(px(11.5))
+                                    .text_color(move || theme().muted_foreground),
+                            ),
+                    )
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .flex_shrink_0()
+                            .child(
+                                choice(
+                                    Some(IconName::FileText),
+                                    || t_owned("查看日志"),
+                                    false,
+                                    false,
+                                    move || diag_log.open_all(),
+                                )
+                                .test_id("prefs-view-diag-log"),
+                            )
+                            .child(
+                                choice(
+                                    Some(IconName::ExternalLink),
+                                    || t_owned("打开文件"),
+                                    false,
+                                    false,
+                                    move || {
+                                        let _ = backend_diag_open.open_diagnostic_log();
+                                    },
+                                )
+                                .test_id("prefs-open-diag-log"),
+                            ),
+                    ),
+            ),
+        );
 
     let trigger_section = view()
         .gap(px(12.0))

@@ -9,6 +9,7 @@ pub mod about;
 pub mod action_bar;
 pub mod backup;
 pub mod controls;
+pub mod diagnostic_log_modal;
 pub mod extensions;
 pub mod icon_picker;
 pub mod icons;

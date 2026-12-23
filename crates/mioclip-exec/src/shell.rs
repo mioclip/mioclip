@@ -145,8 +145,8 @@ pub(super) fn run(
         .unwrap_or_default();
     let _ = stdin_handle.and_then(|h| h.join().ok());
 
+    let stderr_text = String::from_utf8_lossy(&stderr).trim().to_string();
     if !status.success() {
-        let stderr_text = String::from_utf8_lossy(&stderr).trim().to_string();
         let detail = if stderr_text.is_empty() {
             None
         } else {
@@ -156,6 +156,13 @@ pub(super) fn run(
             code: status.code().unwrap_or(-1),
             detail,
         });
+    }
+    if !stderr_text.is_empty() && mioclip_core::diag_log::is_verbose() {
+        let scope = format!(
+            "ext:{}",
+            crate::current_extension_id().unwrap_or_else(|| "shell".into())
+        );
+        mioclip_core::diag_log::info(&scope, &format!("stderr: {stderr_text}"));
     }
 
     let text = String::from_utf8_lossy(&stdout);
@@ -479,5 +486,45 @@ mod tests {
         let result = run(&source, None, Some("{popclip text}"), None, None, &inv)
             .expect("large stdin stream completes without pipe deadlock");
         assert_eq!(result.as_deref(), Some(expected_len.as_str()));
+    }
+
+    #[test]
+    fn shell_stderr_on_success_is_recorded_in_diag_log() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let log_path = std::env::temp_dir()
+            .join(format!("mioclip_shell_stderr_{nanos}"))
+            .join("diagnostic.log");
+        mioclip_core::diag_log::init_for_path(log_path.clone());
+        mioclip_core::diag_log::set_verbose(true);
+
+        #[cfg(windows)]
+        let script = "[Console]::Error.WriteLine('shell-diag-stderr'); Write-Output 'ok'";
+        #[cfg(not(windows))]
+        let script = "echo shell-diag-stderr >&2; echo ok";
+        let options = HashMap::new();
+        let inv = invocation("hi", &options);
+        let result = crate::with_extension_scope(None, None, "demo.shell".to_owned(), || {
+            run(
+                &ScriptSource::Inline(script.into()),
+                None,
+                None,
+                None,
+                None,
+                &inv,
+            )
+        })
+        .expect("script should succeed");
+        assert_eq!(result.as_deref(), Some("ok"));
+        mioclip_core::diag_log::flush_log_file(&log_path);
+        mioclip_core::diag_log::set_verbose(false);
+
+        let content = std::fs::read_to_string(&log_path).unwrap();
+        assert!(content.contains("[ext:demo.shell] stderr: shell-diag-stderr"));
+        if let Some(parent) = log_path.parent() {
+            let _ = std::fs::remove_dir_all(parent);
+        }
     }
 }

@@ -342,6 +342,10 @@ pub(crate) fn current_data_dir_target() -> Option<(std::path::PathBuf, String)> 
     })
 }
 
+pub(crate) fn current_extension_id() -> Option<String> {
+    ACTIVE_EXTENSION_SCOPE.with(|slot| slot.borrow().as_ref().map(|s| s.extension_id.clone()))
+}
+
 /// Runs `f` with a cooperative cancellation flag active on the current worker thread.
 pub fn with_cancel<R>(
     flag: std::sync::Arc<std::sync::atomic::AtomicBool>,

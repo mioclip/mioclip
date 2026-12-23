@@ -39,6 +39,22 @@ const MAX_TOTAL_SCRIPT_TIMEOUT: Duration = Duration::from_secs(180);
 /// Poll interval for cooperative cancellation during blocking HTTP operations.
 const HTTP_CANCEL_POLL: Duration = Duration::from_millis(80);
 
+/// Per-run quota for `console.*` calls routed into the persistent diagnostic log.
+const MAX_JS_LOG_ENTRIES_PER_RUN: usize = 50;
+const MAX_JS_LOG_BYTES_PER_RUN: usize = 16 * 1024;
+
+pub(crate) fn make_js_log_scope(identifier: Option<&str>) -> String {
+    let raw = crate::current_extension_id()
+        .or_else(|| {
+            identifier
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| "script".to_owned());
+    format!("ext:{raw}")
+}
+
 /// Memory limit for QuickJS runtime (32 MB).
 const MEMORY_LIMIT: usize = 32 * 1024 * 1024;
 
@@ -774,6 +790,7 @@ pub(super) fn run_outcome(
     })));
 
     let context = Context::full(&runtime).map_err(|e| ExecError::JavaScript(e.to_string()))?;
+    let js_log_scope = make_js_log_scope(identifier);
 
     // Track text passed to showText / showSuccess if script doesn't explicitly return
     let last_shown_text: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
@@ -1096,6 +1113,7 @@ pub(super) fn run_outcome(
 
         // 7. Native fetch: handles HTTP requests (sync & streaming) with clamped timeout & preserves 4xx/5xx status
         let fetch_deadline = Arc::clone(&deadline_ms);
+        let fetch_log_scope = js_log_scope.clone();
         let fetch_fn = Function::new(
             ctx.clone(),
             move |url: String, opts_json: String| -> String {
@@ -1123,6 +1141,10 @@ pub(super) fn run_outcome(
                     }
                     Err(e) => {
                         tracing::warn!(url = %log_url, error = %e, "fetch transport error");
+                        mioclip_core::diag_log::warn(
+                            &fetch_log_scope,
+                            &format!("fetch failed ({log_url}): {e}"),
+                        );
                         serde_json::json!({
                             "status": 500,
                             "statusText": e,
@@ -1141,6 +1163,7 @@ pub(super) fn run_outcome(
             .map_err(|e| ExecError::JavaScript(e.to_string()))?;
 
         let stream_deadline = Arc::clone(&deadline_ms);
+        let stream_log_scope = js_log_scope.clone();
         let fetch_stream_fn = Function::new(
             ctx.clone(),
             move |url: String, opts_json: String, on_chunk: Function<'_>| -> String {
@@ -1161,6 +1184,10 @@ pub(super) fn run_outcome(
                     Ok(pair) => pair,
                     Err(e) => {
                         tracing::warn!(url = %log_url, error = %e, "fetch stream transport error");
+                        mioclip_core::diag_log::warn(
+                            &stream_log_scope,
+                            &format!("stream fetch failed ({log_url}): {e}"),
+                        );
                         return serde_json::json!({
                             "status": 500,
                             "statusText": e,
@@ -1289,6 +1316,10 @@ pub(super) fn run_outcome(
                 tracing::info!(url = %log_url, status = status_u16, body_len = full_body.len(), "fetch stream completed");
 
                 if let Some(err) = callback_error {
+                    mioclip_core::diag_log::warn(
+                        &stream_log_scope,
+                        &format!("stream fetch failed ({log_url}): {err}"),
+                    );
                     serde_json::json!({
                         "status": status_u16,
                         "statusText": status_text,
@@ -1568,13 +1599,46 @@ pub(super) fn run_outcome(
             .set("__mioclip_native_open_html", open_html_fn)
             .map_err(|e| ExecError::JavaScript(e.to_string()))?;
 
-        // 9. Native logger: routes console.log/warn/error to tracing
-        let log_fn = Function::new(ctx.clone(), |level: String, msg: String| {
-            match level.as_str() {
-                "error" => tracing::error!(target: "mioclip_js", "{msg}"),
-                "warn" => tracing::warn!(target: "mioclip_js", "{msg}"),
-                _ => tracing::info!(target: "mioclip_js", "{msg}"),
+        // 9. Native logger: routes console.log/warn/error to tracing + bounded diagnostic log
+        let log_quota = Rc::new(std::cell::Cell::new((0usize, 0usize, false)));
+        let console_scope = js_log_scope.clone();
+        let log_fn = Function::new(ctx.clone(), move |level: String, msg: String| {
+            let diag_level = match level.as_str() {
+                "error" => {
+                    tracing::error!(target: "mioclip_js", "{msg}");
+                    "ERROR"
+                }
+                "warn" => {
+                    tracing::warn!(target: "mioclip_js", "{msg}");
+                    "WARN"
+                }
+                "debug" => {
+                    tracing::info!(target: "mioclip_js", "{msg}");
+                    "DEBUG"
+                }
+                _ => {
+                    tracing::info!(target: "mioclip_js", "{msg}");
+                    "INFO"
+                }
+            };
+            if !matches!(diag_level, "WARN" | "ERROR") && !mioclip_core::diag_log::is_verbose() {
+                return;
             }
+            let (count, bytes, warned) = log_quota.get();
+            if count >= MAX_JS_LOG_ENTRIES_PER_RUN
+                || bytes.saturating_add(msg.len()) > MAX_JS_LOG_BYTES_PER_RUN
+            {
+                if !warned {
+                    log_quota.set((count, bytes, true));
+                    mioclip_core::diag_log::warn(
+                        &console_scope,
+                        "console log quota exceeded for this run; further console output suppressed",
+                    );
+                }
+                return;
+            }
+            log_quota.set((count + 1, bytes.saturating_add(msg.len()), false));
+            mioclip_core::diag_log::log_entry(diag_level, &console_scope, &msg);
         })
         .map_err(|e| ExecError::JavaScript(e.to_string()))?;
         globals
@@ -3582,5 +3646,48 @@ return JSON.stringify({ states, readyState: xhr.readyState, hasGlobal: typeof XM
             "expected prompt cancel, took {elapsed:?}"
         );
         drop(handle);
+    }
+
+    #[test]
+    fn js_console_log_enforces_per_run_quota_against_flood() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let log_path = std::env::temp_dir()
+            .join(format!("mioclip_js_quota_{nanos}"))
+            .join("diagnostic.log");
+        mioclip_core::diag_log::init_for_path(log_path.clone());
+        mioclip_core::diag_log::set_verbose(true);
+
+        let opts = HashMap::new();
+        let inv = test_inv("hello", "hello", &opts);
+        let src = r#"
+            for (var i = 0; i < 300; i++) {
+                console.log("loop-msg-" + i);
+            }
+            return "done";
+        "#;
+        let out = run_outcome(
+            &ScriptSource::Inline(src.into()),
+            None,
+            Some("flood.ext"),
+            &inv,
+        )
+        .unwrap();
+        assert_eq!(out.text.as_deref(), Some("done"));
+        mioclip_core::diag_log::flush_log_file(&log_path);
+        mioclip_core::diag_log::set_verbose(false);
+
+        let content = std::fs::read_to_string(&log_path).unwrap();
+        assert!(content.contains("console log quota exceeded for this run"));
+        let logged = content.matches("loop-msg-").count();
+        assert!(
+            logged <= MAX_JS_LOG_ENTRIES_PER_RUN,
+            "expected <= {MAX_JS_LOG_ENTRIES_PER_RUN} logged lines, got {logged}"
+        );
+        if let Some(parent) = log_path.parent() {
+            let _ = std::fs::remove_dir_all(parent);
+        }
     }
 }
