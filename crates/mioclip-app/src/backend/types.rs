@@ -474,6 +474,10 @@ pub struct ResultPayload {
     #[serde(default)]
     pub image_height: Option<u16>,
     #[serde(default)]
+    pub bubble_id: u64,
+    #[serde(flatten)]
+    pub window: mioclip_exec::BubbleWindowOpts,
+    #[serde(default)]
     pub work_area: Option<[f32; 4]>,
 }
 

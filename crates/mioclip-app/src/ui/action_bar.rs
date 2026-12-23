@@ -2,7 +2,7 @@
 
 use std::{cell::RefCell, rc::Rc, time::Duration};
 
-use nsh_base::{button, theme};
+use nsh_base::{MarkdownOptions, TextViewLinks, button, text_view, theme};
 use nsh_core::canvas::LineCap;
 use nsh_core::element::{AnimatedValue, ImageSrc, Painter, Radians};
 use nsh_core::prelude::*;
@@ -185,6 +185,8 @@ pub struct ResultBubbleState {
     pub image_data_uri: Option<String>,
     pub image_file_path: Option<String>,
     pub image_size: Option<(f32, f32)>,
+    pub bubble_id: u64,
+    pub window: mioclip_exec::BubbleWindowOpts,
     pub work_area: Option<[f32; 4]>,
 }
 
@@ -839,11 +841,112 @@ fn truncate_result_text(raw: &str, max_chars: usize, max_lines: usize) -> String
     out
 }
 
+const RESULT_BUBBLE_SAFETY_CHARS: usize = 32_000;
+
+#[cfg(test)]
 fn result_display_text(raw: &str) -> String {
     truncate_result_text(raw, RESULT_MAX_DISPLAY_CHARS, RESULT_MAX_DISPLAY_LINES)
 }
 
+fn result_full_text(raw: &str) -> String {
+    if raw.chars().count() <= RESULT_BUBBLE_SAFETY_CHARS {
+        raw.to_owned()
+    } else {
+        let mut out: String = raw.chars().take(RESULT_BUBBLE_SAFETY_CHARS).collect();
+        out.push('…');
+        out
+    }
+}
+
+/// Returns `true` when `raw` appears to contain common Markdown syntax so the
+/// result bubble should render it with `nsh_base::text_view()`.
+pub fn should_render_markdown(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.contains("```") {
+        return true;
+    }
+    for line in trimmed.lines() {
+        let l = line.trim_start();
+        if l.is_empty() {
+            continue;
+        }
+        // Thematic breaks: --- / *** / ___
+        if l.len() >= 3
+            && (l.chars().all(|c| c == '-' || c == ' ')
+                || l.chars().all(|c| c == '*' || c == ' ')
+                || l.chars().all(|c| c == '_' || c == ' '))
+            && l.chars().filter(|c| !c.is_whitespace()).count() >= 3
+        {
+            return true;
+        }
+        // ATX heading: # .. ###### followed by space
+        let hashes = l.bytes().take_while(|&b| b == b'#').count();
+        if (1..=6).contains(&hashes) && l.as_bytes().get(hashes) == Some(&b' ') {
+            return true;
+        }
+        // Blockquote
+        if l.starts_with("> ") {
+            return true;
+        }
+        // Unordered list item
+        if let Some(rest) = l
+            .strip_prefix("- ")
+            .or_else(|| l.strip_prefix("* "))
+            .or_else(|| l.strip_prefix("+ "))
+            && !rest.trim().is_empty()
+        {
+            return true;
+        }
+        // Ordered list item: `1. foo`
+        let digits = l.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if (1..=3).contains(&digits) && l[digits..].starts_with(". ") {
+            return true;
+        }
+    }
+    // Inline bold: **...**
+    if let Some(start) = trimmed.find("**")
+        && let Some(end_rel) = trimmed[start + 2..].find("**")
+        && end_rel > 0
+        && !trimmed[start + 2..start + 2 + end_rel].contains('\n')
+    {
+        return true;
+    }
+    // Inline code: `...`
+    if let Some(start) = trimmed.find('`')
+        && let Some(end_rel) = trimmed[start + 1..].find('`')
+        && end_rel > 0
+        && !trimmed[start + 1..start + 1 + end_rel].contains('\n')
+    {
+        return true;
+    }
+    // Inline link: [label](http://...) or [label](https://...)
+    if let Some(mid) = trimmed
+        .find("](http://")
+        .or_else(|| trimmed.find("](https://"))
+        && trimmed[..mid].contains('[')
+        && trimmed[mid + 2..].contains(')')
+    {
+        return true;
+    }
+    false
+}
+
+fn result_uses_top_bar(state: &ResultBubbleState, display_text: &str, pinned: bool) -> bool {
+    pinned
+        || state.preview
+        || (state.ok && should_render_markdown(display_text))
+        || display_text.contains('\n')
+        || display_text.chars().count() > 48
+}
+
 pub fn result_bubble_size(state: &ResultBubbleState) -> (f32, f32) {
+    result_bubble_size_for(state, false)
+}
+
+pub fn result_bubble_size_for(state: &ResultBubbleState, detached: bool) -> (f32, f32) {
     if !state.ok && state.text.trim().is_empty() {
         return (104.0, 35.0);
     }
@@ -908,21 +1011,23 @@ pub fn result_bubble_size(state: &ResultBubbleState) -> (f32, f32) {
         return (card_w, card_h);
     }
 
-    let (max_chars, max_lines, max_w, base_max_h): (usize, usize, f32, f32) = if state.preview {
-        (
-            PREVIEW_MAX_DISPLAY_CHARS,
-            PREVIEW_MAX_DISPLAY_LINES,
-            480.0,
-            440.0,
-        )
-    } else {
-        (
-            RESULT_MAX_DISPLAY_CHARS,
-            RESULT_MAX_DISPLAY_LINES,
-            400.0,
-            320.0,
-        )
-    };
+    let is_md = state.ok && should_render_markdown(&state.text);
+    let (max_chars, max_lines, max_w, base_max_h): (usize, usize, f32, f32) =
+        if state.preview || is_md {
+            (
+                PREVIEW_MAX_DISPLAY_CHARS,
+                PREVIEW_MAX_DISPLAY_LINES,
+                if is_md { 520.0 } else { 480.0 },
+                440.0,
+            )
+        } else {
+            (
+                RESULT_MAX_DISPLAY_CHARS,
+                RESULT_MAX_DISPLAY_LINES,
+                400.0,
+                320.0,
+            )
+        };
     let display = truncate_result_text(&state.text, max_chars, max_lines);
     let mut max_line_px = 0.0_f32;
     let mut explicit_lines = 0usize;
@@ -935,12 +1040,28 @@ pub fn result_bubble_size(state: &ResultBubbleState) -> (f32, f32) {
         max_line_px = max_line_px.max(line_px);
     }
     explicit_lines = explicit_lines.max(1);
-    let extra_w = if state.ok {
-        if state.pastable { 114.0 } else { 102.0 }
+    let has_top_bar = result_uses_top_bar(state, &state.text, detached);
+    let extra_w = if has_top_bar {
+        if state.ok {
+            if state.pastable { 114.0 } else { 102.0 }
+        } else {
+            96.0
+        }
+    } else if state.ok {
+        if state.pastable { 138.0 } else { 110.0 }
     } else {
         96.0
     };
-    let card_w = (max_line_px + extra_w).ceil().clamp(176.0, max_w);
+    let mut min_w = 176.0_f32;
+    if detached {
+        let min_detached_w: f32 = if state.pastable { 256.0 } else { 232.0 };
+        let avail_max_w = state
+            .work_area
+            .map(|[wl, _, wr, _]| (wr - wl) - BAR_PAD_X * 2.0 - 24.0)
+            .unwrap_or(max_w);
+        min_w = min_w.max(min_detached_w.min(avail_max_w.max(176.0)));
+    }
+    let card_w = (max_line_px + extra_w).ceil().clamp(min_w, max_w);
     let content_w = (card_w - extra_w).max(80.0);
     let wrap_w = (content_w * 0.88).max(80.0);
     let mut wrapped_lines = 0usize;
@@ -952,15 +1073,12 @@ pub fn result_bubble_size(state: &ResultBubbleState) -> (f32, f32) {
         wrapped_lines += ((line_px / wrap_w).ceil() as usize).max(1);
     }
     let total_lines = wrapped_lines.max(explicit_lines).max(1);
-    let paste_hint_h = if state.ok && state.pastable {
-        24.0
+    let natural_h = if has_top_bar {
+        (total_lines as f32 * 22.0 + 24.0 + 36.0).max(84.0)
+    } else if total_lines == 1 {
+        BAR_HEIGHT
     } else {
-        0.0
-    };
-    let natural_h = if total_lines == 1 {
-        BAR_HEIGHT + paste_hint_h
-    } else {
-        (total_lines as f32 * 22.0 + 24.0 + paste_hint_h).max(BAR_HEIGHT)
+        (total_lines as f32 * 22.0 + 24.0).max(BAR_HEIGHT)
     };
     let max_card_h = if let Some([_, wt, _, wb]) = state.work_area {
         let avail = (wb - wt) - BAR_PAD_TOP - BAR_PAD_BOTTOM - 24.0;
@@ -982,11 +1100,12 @@ fn bubble_icon_btn(
             .test_id(tid)
             .accessibility_label(tip.clone())
             .tooltip(button_tooltip(tip))
-            .w(px(28.0))
-            .h(px(28.0))
+            .w(px(26.0))
+            .h(px(26.0))
+            .flex_row()
             .items_center()
             .justify_center()
-            .rounded(px(7.0))
+            .rounded(px(6.0))
             .hover(|s| {
                 s.bg(AdaptiveColor::new(
                     rgb(0x000000).opacity(0.07),
@@ -1015,14 +1134,134 @@ pub enum ResultCopyPayload {
     },
 }
 
+fn pin_toggle_btn(
+    always_on_top: Signal<bool>,
+    dark_surface: bool,
+    on_toggle_top: Rc<dyn Fn()>,
+) -> View {
+    let tip_pin: SharedString = if english() {
+        "Always on top"
+    } else {
+        "置顶窗口"
+    }
+    .into();
+    let tip_unpin: SharedString = if english() {
+        "Unpin (keep window)"
+    } else {
+        "取消置顶"
+    }
+    .into();
+    let hover_bg = if dark_surface {
+        AdaptiveColor::from(rgb(0xFFFFFF).opacity(0.14))
+    } else {
+        AdaptiveColor::new(rgb(0x000000).opacity(0.07), rgb(0xFFFFFF).opacity(0.12))
+    };
+    let active_bg = if dark_surface {
+        AdaptiveColor::from(rgb(0xFFFFFF).opacity(0.20))
+    } else {
+        AdaptiveColor::new(rgb(0x000000).opacity(0.13), rgb(0xFFFFFF).opacity(0.18))
+    };
+    view().child(
+        button()
+            .test_id("result-pin-btn")
+            .accessibility_label(move || {
+                if always_on_top.get() {
+                    tip_unpin.clone()
+                } else {
+                    tip_pin.clone()
+                }
+            })
+            .w(px(26.0))
+            .h(px(26.0))
+            .flex_row()
+            .items_center()
+            .justify_center()
+            .rounded(px(6.0))
+            .style_with(move |s| {
+                if always_on_top.get() {
+                    s.bg(move || {
+                        theme()
+                            .primary
+                            .opacity(if dark_surface { 0.28 } else { 0.14 })
+                    })
+                } else {
+                    s
+                }
+            })
+            .hover(move |s| s.bg(hover_bg))
+            .active(move |s| s.bg(active_bg))
+            .on_press(move || on_toggle_top())
+            .child(icon(IconName::Pin, 14.5, 2.0, move || {
+                if always_on_top.get() {
+                    theme().primary
+                } else if dark_surface {
+                    rgb(0xFFFFFF).into()
+                } else {
+                    theme().popover_foreground
+                }
+            })),
+    )
+}
+
 pub fn result_bubble(
     state: ResultBubbleState,
     on_copy: impl Fn(ResultCopyPayload) + 'static,
     on_paste: impl Fn(String) + 'static,
+    on_pin: impl Fn(ResultBubbleState) + 'static,
     on_close: impl Fn() + 'static,
     anim: Option<&Motion>,
 ) -> View {
-    let (card_w, card_h) = result_bubble_size(&state);
+    render_result_bubble_inner(
+        state,
+        false,
+        None,
+        None,
+        Rc::new(on_copy),
+        Rc::new(on_paste),
+        Some(Rc::new(on_pin)),
+        None,
+        Rc::new(on_close),
+        anim,
+    )
+}
+
+pub fn pinned_result_bubble(
+    state: ResultBubbleState,
+    feedback: Signal<Option<SharedString>>,
+    always_on_top: Signal<bool>,
+    on_toggle_top: impl Fn() + 'static,
+    on_copy: impl Fn(ResultCopyPayload) + 'static,
+    on_paste: impl Fn(String) + 'static,
+    on_close: impl Fn() + 'static,
+) -> View {
+    render_result_bubble_inner(
+        state,
+        true,
+        Some(feedback),
+        Some(always_on_top),
+        Rc::new(on_copy),
+        Rc::new(on_paste),
+        None,
+        Some(Rc::new(on_toggle_top)),
+        Rc::new(on_close),
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_result_bubble_inner(
+    state: ResultBubbleState,
+    detached: bool,
+    feedback: Option<Signal<Option<SharedString>>>,
+    always_on_top: Option<Signal<bool>>,
+    on_copy: Rc<dyn Fn(ResultCopyPayload)>,
+    on_paste: Rc<dyn Fn(String)>,
+    on_pin: Option<Rc<dyn Fn(ResultBubbleState)>>,
+    on_toggle_top: Option<Rc<dyn Fn()>>,
+    on_close: Rc<dyn Fn()>,
+    anim: Option<&Motion>,
+) -> View {
+    let (card_w, card_h) = result_bubble_size_for(&state, detached);
     let en = english();
     let copy_tip: SharedString = if en { "Copy" } else { "复制" }.into();
     let paste_tip: SharedString = if en {
@@ -1031,30 +1270,30 @@ pub fn result_bubble(
         "点击直接粘贴"
     }
     .into();
+    let pin_tip: SharedString = if en { "Pin" } else { "钉住" }.into();
+    let pinned_lbl: SharedString = if en { "Pinned" } else { "已置顶" }.into();
+    let detached_lbl: SharedString = if en { "Detached" } else { "独立窗口" }.into();
+    let result_lbl: SharedString = if en { "Result" } else { "结果" }.into();
     let close_tip: SharedString = if en { "Close" } else { "关闭" }.into();
+    let allow_pin_btn = state.window.allow_pin_button(detached);
     let is_fail_pill = !state.ok && state.text.trim().is_empty();
     let is_large = state.large && state.ok;
     let is_image = state.ok
         && (state.image_svg.is_some()
             || state.image_data_uri.is_some()
             || state.image_file_path.is_some());
+    let state_for_pin = state.clone();
     let image_svg = state.image_svg.clone();
     let image_data_uri = state.image_data_uri.clone();
     let image_file_path = state.image_file_path.clone();
     let image_size = state.image_size;
     let display_text = if is_large {
         truncate_result_text(&state.text, 400, 6)
-    } else if state.preview {
-        truncate_result_text(
-            &state.text,
-            PREVIEW_MAX_DISPLAY_CHARS,
-            PREVIEW_MAX_DISPLAY_LINES,
-        )
     } else {
-        result_display_text(&state.text)
+        result_full_text(&state.text)
     };
     let text_to_copy = state.text.clone();
-    let text_to_paste = state.text;
+    let text_to_paste = state.text.clone();
 
     let shake_motion = motion();
     if !state.ok && !reduce_motion() {
@@ -1104,6 +1343,38 @@ pub fn result_bubble(
                     .text_color(move || theme().destructive),
             )
     } else if is_large {
+        let on_copy_lg = Rc::clone(&on_copy);
+        let on_pin_lg = on_pin.clone();
+        let on_tog_lg = on_toggle_top.clone();
+        let on_close_lg = Rc::clone(&on_close);
+        let pin_state_lg = state_for_pin.clone();
+        let show_copy_lg = state.window.allow_copy_button(state.ok);
+        let pin_btn_lg = if !allow_pin_btn {
+            None
+        } else if detached {
+            always_on_top
+                .zip(on_tog_lg)
+                .map(|(sig, tg)| pin_toggle_btn(sig, true, tg))
+        } else {
+            on_pin_lg.map(|cb| {
+                view().child(
+                    button()
+                        .test_id("result-pin-btn")
+                        .accessibility_label(pin_tip.clone())
+                        .tooltip(button_tooltip(pin_tip))
+                        .w(px(28.0))
+                        .h(px(28.0))
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(7.0))
+                        .hover(|s| s.bg(rgb(0xFFFFFF).opacity(0.14)))
+                        .on_press(move || cb(pin_state_lg.clone()))
+                        .child(icon(IconName::Pin, 14.5, 2.0, || {
+                            AdaptiveColor::from(rgb(0xFFFFFF))
+                        })),
+                )
+            })
+        };
         view()
             .test_id("result-bubble")
             .w(px(card_w))
@@ -1123,6 +1394,7 @@ pub fn result_bubble(
                 view()
                     .flex_1()
                     .min_w(px(0.0))
+                    .window_drag(detached)
                     .items_center()
                     .justify_center()
                     .child(
@@ -1138,7 +1410,7 @@ pub fn result_bubble(
                     .flex_shrink_0()
                     .gap(px(4.0))
                     .items_center()
-                    .child(state.ok.then(|| {
+                    .child(show_copy_lg.then(|| {
                         button()
                             .test_id("result-copy-btn")
                             .accessibility_label(copy_tip.clone())
@@ -1150,12 +1422,13 @@ pub fn result_bubble(
                             .rounded(px(7.0))
                             .hover(|s| s.bg(rgb(0xFFFFFF).opacity(0.14)))
                             .on_press(move || {
-                                on_copy(ResultCopyPayload::Text(text_to_copy.clone()))
+                                on_copy_lg(ResultCopyPayload::Text(text_to_copy.clone()))
                             })
                             .child(icon(IconName::Copy, 14.5, 2.0, || {
                                 AdaptiveColor::from(rgb(0xFFFFFF))
                             }))
                     }))
+                    .child(pin_btn_lg)
                     .child(
                         button()
                             .test_id("result-close-btn")
@@ -1167,7 +1440,7 @@ pub fn result_bubble(
                             .justify_center()
                             .rounded(px(7.0))
                             .hover(|s| s.bg(rgb(0xFFFFFF).opacity(0.14)))
-                            .on_press(on_close)
+                            .on_press(move || on_close_lg())
                             .child(icon(IconName::X, 14.5, 2.0, || {
                                 AdaptiveColor::from(rgb(0xFFFFFF))
                             })),
@@ -1185,6 +1458,25 @@ pub fn result_bubble(
         let copy_file_path = image_file_path.clone();
         let copy_img_tip: SharedString = if en { "Copy image" } else { "复制图片" }.into();
         let caption_text = truncate_result_text(&text_to_copy, 120, 1);
+        let on_copy_img = Rc::clone(&on_copy);
+        let on_pin_img = on_pin.clone();
+        let on_tog_img = on_toggle_top.clone();
+        let on_close_img = Rc::clone(&on_close);
+        let pin_state_img = state_for_pin.clone();
+        let show_copy_img = state.window.allow_copy_button(true);
+        let pin_btn_img = if !allow_pin_btn {
+            None
+        } else if detached {
+            always_on_top
+                .zip(on_tog_img)
+                .map(|(sig, tg)| pin_toggle_btn(sig, false, tg))
+        } else {
+            on_pin_img.map(|cb| {
+                bubble_icon_btn(IconName::Pin, pin_tip, "result-pin-btn", move || {
+                    cb(pin_state_img.clone());
+                })
+            })
+        };
         let media_el: AnyElement = if let Some(markup) = image_svg {
             svg(ImageSrc::svg_markup(&markup))
                 .w(px(img_w))
@@ -1205,6 +1497,50 @@ pub fn result_bubble(
         } else {
             view().into_element()
         };
+        let drag_header = detached.then(|| {
+            let p_lbl = pinned_lbl.clone();
+            let d_lbl = detached_lbl.clone();
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .overflow_hidden()
+                .flex_row()
+                .items_center()
+                .gap(px(5.0))
+                .window_drag(true)
+                .pb(px(2.0))
+                .child(icon(IconName::Pin, 12.0, 2.0, move || {
+                    if always_on_top.is_some_and(|s| s.get()) {
+                        theme().primary
+                    } else {
+                        theme().muted_foreground
+                    }
+                }))
+                .child(
+                    text(move || {
+                        feedback.and_then(|sig| sig.get()).unwrap_or_else(|| {
+                            if always_on_top.is_some_and(|s| s.get()) {
+                                p_lbl.clone()
+                            } else {
+                                d_lbl.clone()
+                            }
+                        })
+                    })
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(move || {
+                        if feedback.and_then(|sig| sig.get()).is_some() {
+                            theme().primary
+                        } else {
+                            theme().muted_foreground
+                        }
+                    })
+                    .number_of_lines(1)
+                    .truncate(),
+                )
+        });
         view()
             .test_id("result-bubble")
             .w(px(card_w))
@@ -1216,6 +1552,7 @@ pub fn result_bubble(
             .border_1()
             .border_color(move || theme().border)
             .shadow_xl()
+            .child(drag_header)
             .child(
                 view()
                     .w_full()
@@ -1255,80 +1592,51 @@ pub fn result_bubble(
                             .flex_row()
                             .items_center()
                             .gap(px(2.0))
-                            .child(bubble_icon_btn(
-                                IconName::Copy,
-                                copy_img_tip,
-                                "result-copy-btn",
-                                move || {
-                                    on_copy(ResultCopyPayload::Image {
-                                        svg: copy_svg.clone(),
-                                        data_uri: copy_data_uri.clone(),
-                                        file_path: copy_file_path.clone(),
-                                        size: image_size,
-                                    });
-                                },
-                            ))
+                            .child(show_copy_img.then(|| {
+                                bubble_icon_btn(
+                                    IconName::Copy,
+                                    copy_img_tip,
+                                    "result-copy-btn",
+                                    move || {
+                                        on_copy_img(ResultCopyPayload::Image {
+                                            svg: copy_svg.clone(),
+                                            data_uri: copy_data_uri.clone(),
+                                            file_path: copy_file_path.clone(),
+                                            size: image_size,
+                                        });
+                                    },
+                                )
+                            }))
+                            .child(pin_btn_img)
                             .child(bubble_icon_btn(
                                 IconName::X,
                                 close_tip,
                                 "result-close-btn",
-                                on_close,
+                                move || on_close_img(),
                             )),
                     ),
             )
     } else {
-        let text_area: AnyElement = if state.ok && state.pastable {
-            let hint_lbl = paste_tip.clone();
-            button()
-                .test_id("result-paste-btn")
-                .accessibility_label(paste_tip.clone())
-                .tooltip(button_tooltip(paste_tip))
-                .flex_1()
-                .min_w(px(0.0))
-                .px(px(6.0))
-                .py(px(4.0))
-                .rounded(px(7.0))
-                .items_start()
-                .justify_center()
-                .hover(|s| {
-                    s.bg(AdaptiveColor::new(
-                        rgb(0x000000).opacity(0.05),
-                        rgb(0xFFFFFF).opacity(0.08),
-                    ))
-                })
-                .active(|s| {
-                    s.bg(AdaptiveColor::new(
-                        rgb(0x000000).opacity(0.09),
-                        rgb(0xFFFFFF).opacity(0.13),
-                    ))
-                })
-                .on_press(move || on_paste(text_to_paste.clone()))
-                .child(
-                    view()
-                        .w_full()
-                        .gap(px(4.0))
-                        .child(
-                            text(display_text)
-                                .text_size(px(14.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(text_primary),
-                        )
-                        .child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(4.0))
-                                .child(icon(IconName::Clipboard, 11.0, 2.0, move || {
-                                    theme().primary.opacity(0.88)
-                                }))
-                                .child(
-                                    text(hint_lbl)
-                                        .text_size(px(11.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(move || theme().primary.opacity(0.88)),
-                                ),
-                        ),
-                )
+        let use_top_bar = result_uses_top_bar(&state, &display_text, detached);
+        let use_md = state.ok && should_render_markdown(&display_text);
+        let body_el: AnyElement = if use_md {
+            let md_opts = MarkdownOptions {
+                math: false,
+                html: false,
+                alerts: true,
+                links: true,
+                images: false,
+                frontmatter: false,
+                mdx: false,
+                preserve_line_breaks: true,
+                streaming: true,
+            };
+            text_view()
+                .test_id("result-markdown-view")
+                .markdown(SharedString::from(display_text))
+                .options(md_opts)
+                .selectable(true)
+                .links(TextViewLinks::Open)
                 .into_element()
         } else {
             text(display_text)
@@ -1346,57 +1654,201 @@ pub fn result_bubble(
                 .into_element()
         };
 
-        let max_text_h = (card_h - 16.0).max(24.0);
-        let text_scroll = scroll()
-            .flex_1()
-            .min_w(px(0.0))
-            .max_h(px(max_text_h))
-            .child(text_area);
+        let on_paste_btn = Rc::clone(&on_paste);
+        let on_copy_btn = Rc::clone(&on_copy);
+        let on_close_btn = Rc::clone(&on_close);
+        let on_tog_txt = on_toggle_top.clone();
+        let pin_state_btn = state_for_pin.clone();
+        let show_copy_txt = state.window.allow_copy_button(state.ok);
+        let pin_btn_txt = if !state.ok || !allow_pin_btn {
+            None
+        } else if detached {
+            always_on_top
+                .zip(on_tog_txt)
+                .map(|(sig, tg)| pin_toggle_btn(sig, false, tg))
+        } else {
+            on_pin.map(|cb| {
+                bubble_icon_btn(IconName::Pin, pin_tip, "result-pin-btn", move || {
+                    cb(pin_state_btn.clone());
+                })
+            })
+        };
 
-        view()
-            .test_id("result-bubble")
-            .w(px(card_w))
-            .min_h(px(BAR_HEIGHT))
-            .max_h(px(card_h))
-            .px(px(12.0))
-            .py(px(7.0))
-            .rounded(px(11.0))
-            .bg(AdaptiveColor::new(
-                rgb(0xFFFFFF).opacity(0.96),
-                rgb(0x242426).opacity(0.95),
-            ))
-            .border_1()
-            .border_color(AdaptiveColor::new(
-                rgb(0x000000).opacity(0.08),
-                rgb(0xFFFFFF).opacity(0.13),
-            ))
-            .shadow_xl()
+        let action_buttons = view()
             .flex_row()
             .items_center()
-            .gap(px(6.0))
-            .child((!state.ok).then(|| {
-                view()
-                    .w(px(16.0))
-                    .h(px(16.0))
-                    .flex_shrink_0()
-                    .rounded_full()
-                    .bg(AdaptiveColor::rgb(0xFF3B30, 0xFF453A))
-                    .items_center()
-                    .justify_center()
-                    .child(icon(IconName::X, 10.0, 2.8, rgb(0xFFFFFF)))
+            .gap(px(2.0))
+            .flex_shrink_0()
+            .child((state.ok && state.pastable).then(|| {
+                bubble_icon_btn(
+                    IconName::Clipboard,
+                    paste_tip,
+                    "result-paste-btn",
+                    move || on_paste_btn(text_to_paste.clone()),
+                )
             }))
-            .child(text_scroll)
-            .child(state.ok.then(|| {
+            .child(show_copy_txt.then(|| {
                 bubble_icon_btn(IconName::Copy, copy_tip, "result-copy-btn", move || {
-                    on_copy(ResultCopyPayload::Text(text_to_copy.clone()));
+                    on_copy_btn(ResultCopyPayload::Text(text_to_copy.clone()));
                 })
             }))
+            .child(pin_btn_txt)
             .child(bubble_icon_btn(
                 IconName::X,
                 close_tip,
                 "result-close-btn",
-                on_close,
-            ))
+                move || on_close_btn(),
+            ));
+
+        if use_top_bar {
+            let max_body_h = (card_h - 38.0).max(40.0);
+            let p_lbl = pinned_lbl.clone();
+            let d_lbl = detached_lbl.clone();
+            let r_lbl = result_lbl.clone();
+            let header_row = view()
+                .h(px(34.0))
+                .px(px(10.0))
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(6.0))
+                .border_b_1()
+                .border_color(move || theme().border.opacity(0.6))
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .overflow_hidden()
+                        .h_full()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(5.0))
+                        .window_drag(detached)
+                        .child(if !state.ok {
+                            view()
+                                .w(px(14.0))
+                                .h(px(14.0))
+                                .flex_shrink_0()
+                                .rounded_full()
+                                .bg(AdaptiveColor::rgb(0xFF3B30, 0xFF453A))
+                                .items_center()
+                                .justify_center()
+                                .child(icon(IconName::X, 9.0, 2.8, rgb(0xFFFFFF)))
+                                .into_element()
+                        } else if detached {
+                            icon(IconName::Pin, 12.0, 2.0, move || {
+                                if always_on_top.is_some_and(|s| s.get()) {
+                                    theme().primary
+                                } else {
+                                    theme().muted_foreground
+                                }
+                            })
+                            .into_element()
+                        } else {
+                            view().into_element()
+                        })
+                        .child(
+                            text(move || {
+                                feedback.and_then(|sig| sig.get()).unwrap_or_else(|| {
+                                    if detached {
+                                        if always_on_top.is_some_and(|s| s.get()) {
+                                            p_lbl.clone()
+                                        } else {
+                                            d_lbl.clone()
+                                        }
+                                    } else {
+                                        r_lbl.clone()
+                                    }
+                                })
+                            })
+                            .test_id("result-header-title")
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(move || {
+                                if feedback.and_then(|sig| sig.get()).is_some() {
+                                    theme().primary
+                                } else {
+                                    theme().muted_foreground
+                                }
+                            })
+                            .number_of_lines(1)
+                            .truncate(),
+                        ),
+                )
+                .child(action_buttons);
+
+            view()
+                .test_id("result-bubble")
+                .w(px(card_w))
+                .min_h(px(BAR_HEIGHT + 34.0))
+                .max_h(px(card_h))
+                .rounded(px(12.0))
+                .bg(AdaptiveColor::new(
+                    rgb(0xFFFFFF).opacity(0.96),
+                    rgb(0x242426).opacity(0.95),
+                ))
+                .border_1()
+                .border_color(AdaptiveColor::new(
+                    rgb(0x000000).opacity(0.08),
+                    rgb(0xFFFFFF).opacity(0.13),
+                ))
+                .shadow_xl()
+                .overflow_hidden()
+                .child(header_row)
+                .child(
+                    scroll()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .max_h(px(max_body_h))
+                        .px(px(12.0))
+                        .py(px(8.0))
+                        .child(body_el),
+                )
+        } else {
+            let max_text_h = (card_h - 14.0).max(24.0);
+            let text_scroll = scroll()
+                .flex_1()
+                .min_w(px(0.0))
+                .max_h(px(max_text_h))
+                .child(body_el);
+
+            view()
+                .test_id("result-bubble")
+                .w(px(card_w))
+                .min_h(px(BAR_HEIGHT))
+                .max_h(px(card_h))
+                .px(px(12.0))
+                .py(px(7.0))
+                .rounded(px(11.0))
+                .bg(AdaptiveColor::new(
+                    rgb(0xFFFFFF).opacity(0.96),
+                    rgb(0x242426).opacity(0.95),
+                ))
+                .border_1()
+                .border_color(AdaptiveColor::new(
+                    rgb(0x000000).opacity(0.08),
+                    rgb(0xFFFFFF).opacity(0.13),
+                ))
+                .shadow_xl()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child((!state.ok).then(|| {
+                    view()
+                        .w(px(16.0))
+                        .h(px(16.0))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .bg(AdaptiveColor::rgb(0xFF3B30, 0xFF453A))
+                        .items_center()
+                        .justify_center()
+                        .child(icon(IconName::X, 10.0, 2.8, rgb(0xFFFFFF)))
+                }))
+                .child(text_scroll)
+                .child(action_buttons)
+        }
     };
 
     if !state.ok {
@@ -2489,6 +2941,7 @@ pub fn selection_bar_overlay(
     on_cancel: impl Fn() + 'static,
     on_copy_result: impl Fn(ResultCopyPayload) + 'static,
     on_paste_result: impl Fn(String) + 'static,
+    on_pin_result: impl Fn(ResultBubbleState) + 'static,
     on_close_result: impl Fn() + 'static,
 ) -> View {
     let click_feedback: Rc<dyn Fn() -> u8> = Rc::new(click_feedback);
@@ -2499,6 +2952,7 @@ pub fn selection_bar_overlay(
     let on_cancel: Rc<dyn Fn()> = Rc::new(on_cancel);
     let on_copy_result: Rc<dyn Fn(ResultCopyPayload)> = Rc::new(on_copy_result);
     let on_paste_result: Rc<dyn Fn(String)> = Rc::new(on_paste_result);
+    let on_pin_result: Rc<dyn Fn(ResultBubbleState)> = Rc::new(on_pin_result);
     let on_close_result: Rc<dyn Fn()> = Rc::new(on_close_result);
 
     let overlay_owner = Owner::current();
@@ -2772,12 +3226,14 @@ pub fn selection_bar_overlay(
                 let on_cn = on_cancel.clone();
                 let on_cp = on_copy_result.clone();
                 let on_ps = on_paste_result.clone();
+                let on_pn = on_pin_result.clone();
                 let on_cl = on_close_result.clone();
                 dynamic(move || {
                     let cur_scale = sc_fn();
                     if let Some(res) = result.get() {
                         let cp = on_cp.clone();
                         let ps = on_ps.clone();
+                        let pn = on_pn.clone();
                         let cl = on_cl.clone();
                         let align_bottom = res.place == BarPlace::Above;
                         let (cw, ch) = result_bubble_size(&res);
@@ -2785,6 +3241,7 @@ pub fn selection_bar_overlay(
                             res,
                             move |payload| cp(payload),
                             move |txt| ps(txt),
+                            move |pinned_res| pn(pinned_res),
                             move || cl(),
                             Some(&bar_motion),
                         );
@@ -3093,6 +3550,8 @@ mod tests {
             image_data_uri: None,
             image_file_path: None,
             image_size: None,
+            bubble_id: 0,
+            window: Default::default(),
             work_area: Some([0.0, 0.0, 1920.0, 1080.0]),
         };
         let (w, h) = result_bubble_size(&state);
@@ -3149,6 +3608,37 @@ mod tests {
         let (tw, th) = result_bubble_size(&img_tiny);
         assert!(tw <= 344.0);
         assert!(th <= 190.0);
+    }
+
+    #[test]
+    fn should_render_markdown_detects_rich_syntax_and_skips_plain_text() {
+        assert!(should_render_markdown("# Heading\nbody"));
+        assert!(should_render_markdown("Here is **bold** text"));
+        assert!(should_render_markdown("- item 1\n- item 2"));
+        assert!(should_render_markdown("1. first\n2. second"));
+        assert!(should_render_markdown("```js\nconsole.log(1)\n```"));
+        assert!(should_render_markdown("Use `mioclip` now"));
+        assert!(should_render_markdown(
+            "[MioClip](https://mioclip.github.io)"
+        ));
+        assert!(should_render_markdown("a\n---\nb"));
+        assert!(should_render_markdown("> quoted line"));
+
+        assert!(!should_render_markdown("408"));
+        assert!(!should_render_markdown("hello world"));
+        assert!(!should_render_markdown("Line 0\nLine 1\nLine 2"));
+        assert!(!should_render_markdown("price: $12.34"));
+    }
+
+    #[test]
+    fn result_full_text_preserves_long_text_up_to_safety_cap() {
+        let long_ok = "汉".repeat(4_000);
+        assert_eq!(result_full_text(&long_ok), long_ok);
+
+        let too_long = "a".repeat(RESULT_BUBBLE_SAFETY_CHARS + 50);
+        let capped = result_full_text(&too_long);
+        assert!(capped.ends_with('…'));
+        assert_eq!(capped.chars().count(), RESULT_BUBBLE_SAFETY_CHARS + 1);
     }
 
     #[test]

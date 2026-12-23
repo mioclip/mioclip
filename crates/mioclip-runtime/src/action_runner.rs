@@ -40,13 +40,14 @@ pub fn is_direct_keystroke_builtin(action: &CompiledAction, policy: &ProcessActi
 }
 
 /// UI-visible outcome produced by executing an extension action.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ActionFeedback {
     Result {
         text: String,
         pastable: bool,
         large: bool,
         preview: bool,
+        window: mioclip_exec::BubbleWindowOpts,
     },
     Image {
         svg: Option<String>,
@@ -55,6 +56,7 @@ pub enum ActionFeedback {
         caption: String,
         width: u16,
         height: u16,
+        window: mioclip_exec::BubbleWindowOpts,
     },
     OpenSettings {
         extension_id: String,
@@ -245,6 +247,7 @@ where
             pastable,
             large,
             preview,
+            window,
         }) => {
             tracing::info!(
                 action = %action.title,
@@ -259,6 +262,7 @@ where
                 pastable,
                 large,
                 preview,
+                window,
             });
         }
         Ok(mioclip_exec::Effect::ShowImage {
@@ -268,6 +272,7 @@ where
             caption,
             width,
             height,
+            window,
         }) => {
             tracing::info!(
                 action = %action.title,
@@ -285,6 +290,7 @@ where
                 caption,
                 width,
                 height,
+                window,
             });
         }
         Ok(mioclip_exec::Effect::ShowStatus { ok: false }) => {
@@ -380,12 +386,14 @@ pub fn run_module_action_with_callbacks<E>(
             pastable,
             large,
             preview,
+            window,
         }) => {
             on_feedback(ActionFeedback::Result {
                 text,
                 pastable,
                 large,
                 preview,
+                window,
             });
         }
         Ok(mioclip_exec::Effect::ShowImage {
@@ -395,6 +403,7 @@ pub fn run_module_action_with_callbacks<E>(
             caption,
             width,
             height,
+            window,
         }) => {
             on_feedback(ActionFeedback::Image {
                 svg,
@@ -403,6 +412,7 @@ pub fn run_module_action_with_callbacks<E>(
                 caption,
                 width,
                 height,
+                window,
             });
         }
         Ok(mioclip_exec::Effect::ShowStatus { ok: false }) => {

@@ -1902,6 +1902,7 @@ exports.actions = (input, options) => {
                 pastable,
                 large,
                 preview,
+                ..
             } => {
                 assert_eq!(text, "RES:408:TOP_SECRET");
                 assert!(!pastable);

@@ -236,6 +236,7 @@ pub fn SelectionBarOverlayFixture(_props: EmptyProps, _cx: Scope<NoEvent>) -> im
                     || {},
                     |_| {},
                     |_| {},
+                    |_| {},
                     || {},
                 )
             },
@@ -317,11 +318,19 @@ pub fn PopClipParityOverlayFixture(_props: EmptyProps, _cx: Scope<NoEvent>) -> i
     let last_action: Signal<Option<u32>> = signal(None);
     let last_copied: Signal<String> = signal(String::new());
     let last_pasted: Signal<String> = signal(String::new());
+    let last_pinned: Signal<String> = signal(String::new());
     let ctrl = SelectionBarController::new();
     let preview_lines = (0..15)
         .map(|i| format!("Line {i}"))
         .collect::<Vec<_>>()
         .join("\n");
+    let md_sample = format!(
+        "# Summary\n\nThis has **bold** and `code`.\n\n{}",
+        (0..22)
+            .map(|i| format!("- Item {i}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
 
     view()
         .w(px(640.0))
@@ -349,6 +358,8 @@ pub fn PopClipParityOverlayFixture(_props: EmptyProps, _cx: Scope<NoEvent>) -> i
                                 image_data_uri: None,
                                 image_file_path: None,
                                 image_size: None,
+                                bubble_id: 0,
+                                window: Default::default(),
                                 work_area: Some([0.0, 0.0, 1920.0, 1080.0]),
                             }));
                         })
@@ -372,6 +383,8 @@ pub fn PopClipParityOverlayFixture(_props: EmptyProps, _cx: Scope<NoEvent>) -> i
                                 image_data_uri: None,
                                 image_file_path: None,
                                 image_size: None,
+                                bubble_id: 0,
+                                window: Default::default(),
                                 work_area: Some([0.0, 0.0, 1920.0, 1080.0]),
                             }));
                         })
@@ -395,17 +408,48 @@ pub fn PopClipParityOverlayFixture(_props: EmptyProps, _cx: Scope<NoEvent>) -> i
                                 image_data_uri: None,
                                 image_file_path: None,
                                 image_size: None,
+                                bubble_id: 0,
+                                window: Default::default(),
                                 work_area: Some([0.0, 0.0, 1920.0, 1080.0]),
                             }));
                         })
                         .child(text("ShowFailPill")),
+                )
+                .child(
+                    nsh_base::button()
+                        .test_id("show-md-btn")
+                        .on_press(move || {
+                            result.set(Some(ResultBubbleState {
+                                x: 200.0,
+                                y: 120.0,
+                                rev: 5,
+                                place: BarPlace::Below,
+                                text: md_sample.clone(),
+                                ok: true,
+                                pastable: true,
+                                large: false,
+                                preview: true,
+                                image_svg: None,
+                                image_data_uri: None,
+                                image_file_path: None,
+                                image_size: None,
+                                bubble_id: 0,
+                                window: mioclip_exec::BubbleWindowOpts {
+                                    show_pin: Some(true),
+                                    ..Default::default()
+                                },
+                                work_area: Some([0.0, 0.0, 1920.0, 1080.0]),
+                            }));
+                        })
+                        .child(text("ShowMarkdown")),
                 )
                 .child(text(move || match last_action.get() {
                     Some(id) => format!("last-action:{id}"),
                     None => "last-action:none".to_owned(),
                 }))
                 .child(text(move || format!("copied:{}", last_copied.get())))
-                .child(text(move || format!("pasted:{}", last_pasted.get()))),
+                .child(text(move || format!("pasted:{}", last_pasted.get())))
+                .child(text(move || format!("pinned:{}", last_pinned.get()))),
         )
         .child(selection_bar_overlay(
             actions,
@@ -425,6 +469,7 @@ pub fn PopClipParityOverlayFixture(_props: EmptyProps, _cx: Scope<NoEvent>) -> i
                 }
             },
             move |txt| last_pasted.set(txt),
+            move |res| last_pinned.set(res.text),
             move || result.set(None),
         ))
 }
@@ -495,6 +540,32 @@ mod tests {
             granted: None,
         };
         assert!(allowed.check_window(WindowKind::Overlay, &attrs, 1).is_ok());
+
+        let mut pin_attrs = WindowAttributes::for_kind(WindowKind::Panel);
+        pin_attrs.transparent = Some(true);
+        pin_attrs.shadow = Some(false);
+        pin_attrs.frame = Some(WindowFrameStyle::None);
+        pin_attrs.backdrop = Some(Backdrop::None);
+        pin_attrs.level = Some(WindowLevel::Floating);
+        pin_attrs.taskbar = Some(false);
+        pin_attrs.activate = Some(false);
+        pin_attrs.focusable = Some(true);
+        pin_attrs.movable = Some(true);
+        pin_attrs.resizable = Some(false);
+        assert!(
+            allowed
+                .check_window(WindowKind::Panel, &pin_attrs, 2)
+                .is_ok()
+        );
+
+        let mut detached_attrs = pin_attrs;
+        detached_attrs.level = Some(WindowLevel::Normal);
+        detached_attrs.taskbar = Some(true);
+        assert!(
+            allowed
+                .check_window(WindowKind::Panel, &detached_attrs, 3)
+                .is_ok()
+        );
     }
 
     #[test]

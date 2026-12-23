@@ -429,6 +429,7 @@ if (typeof __target.keyCombo === "string" && __target.keyCombo.trim()) {{
             caption: img.caption,
             width: img.width,
             height: img.height,
+            window: img.window,
         });
     }
     match fallback_after {
@@ -441,6 +442,7 @@ if (typeof __target.keyCombo === "string" && __target.keyCombo.trim()) {{
                     pastable: outcome.show_preview && inv.can_paste,
                     large: outcome.show_large,
                     preview: outcome.show_preview,
+                    window: outcome.show_window,
                 }))
         }
         None => Ok(Effect::None),
@@ -520,6 +522,7 @@ defineExtension({
                 pastable: false,
                 large: true,
                 preview: false,
+                window: Default::default(),
             }
         );
     }
@@ -554,6 +557,7 @@ exports.actions = (input) => [{
                 pastable: false,
                 large: false,
                 preview: false,
+                window: Default::default(),
             }
         );
     }

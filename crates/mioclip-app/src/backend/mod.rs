@@ -307,6 +307,7 @@ pub(crate) struct Model {
     pub(crate) last_anchor: Option<PopupAnchor>,
     pub(crate) last_scale: f64,
     pub(crate) active_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    pub(crate) next_bubble_id: u64,
     pub(crate) undo_stack: Vec<LayoutSnapshot>,
     pub(crate) redo_stack: Vec<LayoutSnapshot>,
     pub(crate) event: String,
@@ -439,6 +440,7 @@ pub(crate) static MODEL: LazyLock<Mutex<Model>> = LazyLock::new(|| {
         last_anchor: None,
         last_scale: 1.0,
         active_cancel: None,
+        next_bubble_id: 0,
         undo_stack: Vec::new(),
         redo_stack: Vec::new(),
         event: String::new(),
@@ -1299,6 +1301,17 @@ fn deliver_feedback(
     cancel: &std::sync::atomic::AtomicBool,
     feedback: action_runner::ActionFeedback,
 ) -> bool {
+    deliver_feedback_with_bubble(anchor, _prev_view, _parent_index, 0, cancel, feedback)
+}
+
+fn deliver_feedback_with_bubble(
+    anchor: Option<PopupAnchor>,
+    _prev_view: Option<BarFrame>,
+    _parent_index: usize,
+    bubble_id: u64,
+    cancel: &std::sync::atomic::AtomicBool,
+    feedback: action_runner::ActionFeedback,
+) -> bool {
     if cancel.load(Ordering::Acquire) {
         return false;
     }
@@ -1315,6 +1328,7 @@ fn deliver_feedback(
             pastable,
             large,
             preview,
+            window,
         } => {
             let mut m = MODEL.lock().unwrap();
             if cancel.load(Ordering::Acquire) {
@@ -1330,6 +1344,7 @@ fn deliver_feedback(
             }
             m.source = source_hwnd;
             mioclip_core::hook::MouseHook::set_bar_active(true);
+            let w = window.normalized();
             m.event = json!({
                 "kind": "result",
                 "x": x,
@@ -1341,6 +1356,12 @@ fn deliver_feedback(
                 "pastable": pastable,
                 "large": large,
                 "preview": preview,
+                "bubbleId": bubble_id,
+                "detach": w.detach,
+                "alwaysOnTop": w.always_on_top,
+                "pinned": w.pinned,
+                "showCopy": w.show_copy,
+                "showPin": w.show_pin,
                 "workArea": work_area,
             })
             .to_string();
@@ -1354,6 +1375,7 @@ fn deliver_feedback(
             caption,
             width,
             height,
+            window,
         } => {
             let mut m = MODEL.lock().unwrap();
             if cancel.load(Ordering::Acquire) {
@@ -1369,6 +1391,7 @@ fn deliver_feedback(
             }
             m.source = source_hwnd;
             mioclip_core::hook::MouseHook::set_bar_active(true);
+            let w = window.normalized();
             m.event = json!({
                 "kind": "result",
                 "x": x,
@@ -1380,6 +1403,12 @@ fn deliver_feedback(
                 "pastable": false,
                 "large": false,
                 "preview": false,
+                "bubbleId": bubble_id,
+                "detach": w.detach,
+                "alwaysOnTop": w.always_on_top,
+                "pinned": w.pinned,
+                "showCopy": w.show_copy,
+                "showPin": w.show_pin,
                 "imageSvg": svg,
                 "imageDataUri": data_uri,
                 "imageFilePath": file_path,
@@ -2325,7 +2354,7 @@ impl AppBackend for LiveBackend {
                     let c_fb = Arc::clone(&cancel);
                     let c_live = Arc::clone(&cancel);
                     let live_cb: mioclip_exec::LiveShowCallback =
-                        Arc::new(move |text, pastable, large, preview| {
+                        Arc::new(move |text, pastable, large, preview, window| {
                             let _ = deliver_feedback(
                                 anchor,
                                 None,
@@ -2336,6 +2365,7 @@ impl AppBackend for LiveBackend {
                                     pastable,
                                     large,
                                     preview,
+                                    window,
                                 },
                             );
                         });
@@ -2375,7 +2405,7 @@ impl AppBackend for LiveBackend {
                     let c_fb = Arc::clone(&cancel);
                     let c_live = Arc::clone(&cancel);
                     let live_cb: mioclip_exec::LiveShowCallback =
-                        Arc::new(move |text, pastable, large, preview| {
+                        Arc::new(move |text, pastable, large, preview, window| {
                             let _ = deliver_feedback(
                                 anchor,
                                 None,
@@ -2386,6 +2416,7 @@ impl AppBackend for LiveBackend {
                                     pastable,
                                     large,
                                     preview,
+                                    window,
                                 },
                             );
                         });
@@ -2419,11 +2450,13 @@ impl AppBackend for LiveBackend {
             m.prepare_action(revision, index).map(|prep| {
                 let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
                 m.active_cancel = Some(Arc::clone(&flag));
-                (prep, flag)
+                m.next_bubble_id = m.next_bubble_id.wrapping_add(1).max(1);
+                let bubble_id = m.next_bubble_id;
+                (prep, flag, bubble_id)
             })
         };
         Box::pin(async move {
-            let Some((prepared, cancel)) = prepared else {
+            let Some((prepared, cancel, bubble_id)) = prepared else {
                 return "ignored".into();
             };
             match prepared {
@@ -2454,17 +2487,19 @@ impl AppBackend for LiveBackend {
                         let c_live = Arc::clone(&cancel);
                         let fb_live = Arc::clone(&feedback_delivered);
                         let live_cb: mioclip_exec::LiveShowCallback =
-                            Arc::new(move |text, pastable, large, preview| {
-                                if deliver_feedback(
+                            Arc::new(move |text, pastable, large, preview, window| {
+                                if deliver_feedback_with_bubble(
                                     anchor,
                                     None,
                                     parent_index,
+                                    bubble_id,
                                     &c_live,
                                     action_runner::ActionFeedback::Result {
                                         text,
                                         pastable,
                                         large,
                                         preview,
+                                        window,
                                     },
                                 ) {
                                     fb_live.store(true, Ordering::Release);
@@ -2483,7 +2518,14 @@ impl AppBackend for LiveBackend {
                                     policy,
                                     modifiers,
                                     move |fb| {
-                                        if deliver_feedback(anchor, pv, parent_index, &c_fb, fb) {
+                                        if deliver_feedback_with_bubble(
+                                            anchor,
+                                            pv,
+                                            parent_index,
+                                            bubble_id,
+                                            &c_fb,
+                                            fb,
+                                        ) {
                                             fb_flag.store(true, Ordering::Release);
                                         }
                                     },
@@ -2524,17 +2566,19 @@ impl AppBackend for LiveBackend {
                             let c_fb = Arc::clone(&cancel);
                             let c_live = Arc::clone(&cancel);
                             let live_cb: mioclip_exec::LiveShowCallback =
-                                Arc::new(move |text, pastable, large, preview| {
-                                    let _ = deliver_feedback(
+                                Arc::new(move |text, pastable, large, preview, window| {
+                                    let _ = deliver_feedback_with_bubble(
                                         anchor,
                                         None,
                                         parent_index,
+                                        bubble_id,
                                         &c_live,
                                         action_runner::ActionFeedback::Result {
                                             text,
                                             pastable,
                                             large,
                                             preview,
+                                            window,
                                         },
                                     );
                                 });
@@ -2545,10 +2589,11 @@ impl AppBackend for LiveBackend {
                                         modifiers,
                                         |_| {},
                                         move |fb| {
-                                            let _ = deliver_feedback(
+                                            let _ = deliver_feedback_with_bubble(
                                                 anchor,
                                                 pv,
                                                 parent_index,
+                                                bubble_id,
                                                 &c_fb,
                                                 fb,
                                             );
@@ -2573,17 +2618,19 @@ impl AppBackend for LiveBackend {
                         let c_live = Arc::clone(&cancel);
                         let fb_live = Arc::clone(&feedback_delivered);
                         let live_cb: mioclip_exec::LiveShowCallback =
-                            Arc::new(move |text, pastable, large, preview| {
-                                if deliver_feedback(
+                            Arc::new(move |text, pastable, large, preview, window| {
+                                if deliver_feedback_with_bubble(
                                     anchor,
                                     None,
                                     parent_index,
+                                    bubble_id,
                                     &c_live,
                                     action_runner::ActionFeedback::Result {
                                         text,
                                         pastable,
                                         large,
                                         preview,
+                                        window,
                                     },
                                 ) {
                                     fb_live.store(true, Ordering::Release);
@@ -2600,7 +2647,14 @@ impl AppBackend for LiveBackend {
                                         }
                                     },
                                     move |fb| {
-                                        if deliver_feedback(anchor, pv, parent_index, &c_fb, fb) {
+                                        if deliver_feedback_with_bubble(
+                                            anchor,
+                                            pv,
+                                            parent_index,
+                                            bubble_id,
+                                            &c_fb,
+                                            fb,
+                                        ) {
                                             fb_flag.store(true, Ordering::Release);
                                         }
                                     },

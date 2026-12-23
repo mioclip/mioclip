@@ -191,6 +191,7 @@ pub fn after(
                 pastable: step == Step::PreviewResult && inv.can_paste,
                 large: false,
                 preview: step == Step::PreviewResult,
+                window: Default::default(),
             }
         }
 

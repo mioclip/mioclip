@@ -70,6 +70,7 @@ pub enum IconName {
     Bookmark,
     BookOpen,
     MapPin,
+    Pin,
     ShoppingBag,
     Film,
     Music,
@@ -204,6 +205,7 @@ impl IconName {
             Self::Bookmark => "bookmark",
             Self::BookOpen => "bookOpen",
             Self::MapPin => "mapPin",
+            Self::Pin => "pin",
             Self::ShoppingBag => "shoppingBag",
             Self::Film => "film",
             Self::Music => "music",
@@ -320,6 +322,7 @@ impl IconName {
             Self::Heart => "喜欢 收藏 点赞",
             Self::Bookmark => "书签 稍后阅读",
             Self::MapPin => "地图 定位 坐标",
+            Self::Pin => "钉住 置顶 固定 pin",
             Self::Flag => "标记 旗帜",
             Self::Tag => "标签 分类",
             Self::Bell => "提醒 通知",
@@ -446,6 +449,7 @@ pub const ICON_CATEGORIES: &[IconCategory] = &[
             IconName::Heart,
             IconName::Bookmark,
             IconName::MapPin,
+            IconName::Pin,
             IconName::Flag,
             IconName::Tag,
             IconName::Bell,
@@ -679,6 +683,9 @@ fn icon_body(name: IconName) -> &'static str {
         }
         IconName::MapPin => {
             r##"<path d="M20 10c0 4.993-5.539 10.193-7.399 11.799a1 1 0 0 1-1.202 0C9.539 20.193 4 14.993 4 10a8 8 0 0 1 16 0"/><circle cx="12" cy="10" r="3"/>"##
+        }
+        IconName::Pin => {
+            r##"<path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/>"##
         }
         IconName::ShoppingBag => {
             r##"<path d="M6 2 3 6v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6l-3-4Z"/><path d="M3 6h18"/><path d="M16 10a4 4 0 0 1-8 0"/>"##
@@ -984,6 +991,7 @@ pub fn lookup_exact_icon(lower: &str) -> Option<IconName> {
         "bookmark" => IconName::Bookmark,
         "bookopen" | "book-open" => IconName::BookOpen,
         "mappin" | "map-pin" => IconName::MapPin,
+        "pin" => IconName::Pin,
         "shoppingbag" | "shopping-bag" => IconName::ShoppingBag,
         "film" => IconName::Film,
         "music" => IconName::Music,

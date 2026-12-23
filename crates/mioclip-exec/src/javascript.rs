@@ -372,9 +372,19 @@ pub(super) struct JsOutcome {
     pub explicit_show: bool,
     pub show_large: bool,
     pub show_preview: bool,
+    pub show_window: crate::BubbleWindowOpts,
     pub show_image: Option<crate::ImagePayload>,
     pub show_settings: bool,
     pub failure_status: bool,
+}
+
+fn parse_window_opts(raw: &str) -> crate::BubbleWindowOpts {
+    if raw.trim().is_empty() {
+        return crate::BubbleWindowOpts::default();
+    }
+    serde_json::from_str::<crate::BubbleWindowOpts>(raw)
+        .map(crate::BubbleWindowOpts::normalized)
+        .unwrap_or_default()
 }
 
 fn clean_path_candidate(raw: &str) -> &str {
@@ -663,6 +673,8 @@ pub(super) fn run_outcome(
     let explicit_show: Rc<RefCell<bool>> = Rc::new(RefCell::new(false));
     let show_large: Rc<RefCell<bool>> = Rc::new(RefCell::new(false));
     let show_preview: Rc<RefCell<bool>> = Rc::new(RefCell::new(false));
+    let show_window: Rc<RefCell<crate::BubbleWindowOpts>> =
+        Rc::new(RefCell::new(crate::BubbleWindowOpts::default()));
     let show_image: Rc<RefCell<Option<crate::ImagePayload>>> = Rc::new(RefCell::new(None));
     let show_settings: Rc<RefCell<bool>> = Rc::new(RefCell::new(false));
     let explicit_failure: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
@@ -1300,16 +1312,30 @@ pub(super) fn run_outcome(
         let explicit_show_slot = Rc::clone(&explicit_show);
         let large_slot = Rc::clone(&show_large);
         let preview_slot = Rc::clone(&show_preview);
+        let win_slot = Rc::clone(&show_window);
         let can_paste = inv.can_paste;
         let show_text_fn = Function::new(
             ctx.clone(),
-            move |text: String, is_explicit: bool, large: bool, preview: bool| -> String {
+            move |text: String,
+                  is_explicit: bool,
+                  large: bool,
+                  preview: bool,
+                  win_json: String|
+                  -> String {
                 *shown_slot.borrow_mut() = Some(text.clone());
                 if is_explicit && !text.is_empty() {
+                    let window = parse_window_opts(&win_json);
                     *explicit_show_slot.borrow_mut() = true;
                     *large_slot.borrow_mut() = large;
                     *preview_slot.borrow_mut() = preview;
-                    crate::emit_live_show(text.clone(), preview && can_paste, large, preview);
+                    *win_slot.borrow_mut() = window;
+                    crate::emit_live_show(
+                        text.clone(),
+                        preview && can_paste,
+                        large,
+                        preview,
+                        window,
+                    );
                 }
                 text
             },
@@ -1331,7 +1357,12 @@ pub(super) fn run_outcome(
         let show_image_slot = Rc::clone(&show_image);
         let show_image_fn = Function::new(
             ctx.clone(),
-            move |src: String, caption: String, width: f64, height: f64| -> bool {
+            move |src: String,
+                  caption: String,
+                  width: f64,
+                  height: f64,
+                  win_json: String|
+                  -> bool {
                 match crate::media::resolve_image_source(&src) {
                     Ok(resolved) => {
                         let w = if width.is_finite() && width > 0.0 {
@@ -1349,6 +1380,7 @@ pub(super) fn run_outcome(
                             crate::media::ResolvedImage::DataUri(u) => (None, Some(u), None),
                             crate::media::ResolvedImage::FilePath(p) => (None, None, Some(p)),
                         };
+                        let window = parse_window_opts(&win_json);
                         *show_image_slot.borrow_mut() = Some(crate::ImagePayload {
                             svg,
                             data_uri,
@@ -1356,6 +1388,7 @@ pub(super) fn run_outcome(
                             caption,
                             width: w,
                             height: h,
+                            window,
                         });
                         true
                     }
@@ -1515,6 +1548,17 @@ pub(super) fn run_outcome(
     globalThis.print = function() {{
         __mioclip_native_log("info", formatLogArgs(arguments));
     }};
+    globalThis.__mioclip_window_opts = function(o) {{
+        if (!o || typeof o !== "object") return "";
+        var w = {{}};
+        var any = false;
+        if (typeof o.detach === "boolean") {{ w.detach = o.detach; any = true; }}
+        if (typeof o.alwaysOnTop === "boolean") {{ w.alwaysOnTop = o.alwaysOnTop; any = true; }}
+        if (typeof o.pinned === "boolean") {{ w.pinned = o.pinned; any = true; }}
+        if (typeof o.showCopy === "boolean") {{ w.showCopy = o.showCopy; any = true; }}
+        if (typeof o.showPin === "boolean") {{ w.showPin = o.showPin; any = true; }}
+        return any ? JSON.stringify(w) : "";
+    }};
 }})();
 
 // MioClip & PopClip runtime objects
@@ -1564,11 +1608,11 @@ globalThis.mioclip = {{
         var o = (opts && typeof opts === "object") ? opts : null;
         var large = !!(o && o.style === "large");
         var preview = !!(o && o.preview);
-        return __mioclip_native_show_text(String(text), true, large, preview);
+        return __mioclip_native_show_text(String(text), true, large, preview, __mioclip_window_opts(o));
     }},
     showSuccess: function(text) {{
         if (typeof text !== "undefined" && text !== null) {{
-            __mioclip_native_show_text(String(text), false, false, false);
+            __mioclip_native_show_text(String(text), false, false, false, "");
         }}
     }},
     showFailure: function(text) {{
@@ -1582,7 +1626,7 @@ globalThis.mioclip = {{
         var caption = (o && typeof o.caption !== "undefined" && o.caption !== null) ? String(o.caption) : "";
         var w = (o && typeof o.width === "number") ? o.width : 0;
         var h = (o && typeof o.height === "number") ? o.height : 0;
-        return !!__mioclip_native_show_image(String(src || ""), caption, w, h);
+        return !!__mioclip_native_show_image(String(src || ""), caption, w, h, __mioclip_window_opts(o));
     }},
     sleep: function(ms) {{
         __mioclip_native_sleep(Number(ms) || 0);
@@ -1969,6 +2013,7 @@ globalThis.sleep = function(ms) {{
             explicit_show: *explicit_show.borrow(),
             show_large: *show_large.borrow(),
             show_preview: *show_preview.borrow(),
+            show_window: *show_window.borrow(),
             show_image: show_image.borrow().clone(),
             show_settings: *show_settings.borrow(),
             failure_status,
@@ -2715,6 +2760,7 @@ return JSON.stringify({ states, readyState: xhr.readyState, hasGlobal: typeof XM
                 pastable: true,
                 large: false,
                 preview: true,
+                window: Default::default(),
             }
         );
     }
@@ -2815,7 +2861,7 @@ return JSON.stringify({ states, readyState: xhr.readyState, hasGlobal: typeof XM
         let inv = test_inv("test", "test", &options);
         let updates = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let u_cb = Arc::clone(&updates);
-        let cb: crate::LiveShowCallback = Arc::new(move |text, _, _, _| {
+        let cb: crate::LiveShowCallback = Arc::new(move |text, _, _, _, _| {
             u_cb.lock().unwrap().push(text);
         });
         let code = ScriptSource::Inline(format!(
@@ -3180,5 +3226,39 @@ return JSON.stringify({ states, readyState: xhr.readyState, hasGlobal: typeof XM
             &[("outputMode", "preview")],
         );
         assert!(js.text.as_deref().unwrap().contains("\"count\": 3"));
+    }
+
+    #[test]
+    fn show_text_and_image_forward_window_opts() {
+        let opts = HashMap::new();
+        let inv = test_inv("hello", "hello", &opts);
+
+        let txt = run_outcome(
+            &ScriptSource::Inline(
+                r#"mioclip.showText("detached note", { preview: true, detach: true, showCopy: false });"#.into(),
+            ),
+            None,
+            None,
+            &inv,
+        )
+        .unwrap();
+        assert!(txt.explicit_show && txt.show_preview);
+        assert!(txt.show_window.should_detach());
+        assert!(!txt.show_window.is_always_on_top());
+        assert_eq!(txt.show_window.show_copy, Some(false));
+
+        let img = run_outcome(
+            &ScriptSource::Inline(
+                r#"mioclip.showImage('<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"></svg>', { pinned: true, showPin: false });"#.into(),
+            ),
+            None,
+            None,
+            &inv,
+        )
+        .unwrap();
+        let img_payload = img.show_image.expect("image payload");
+        assert!(img_payload.window.should_detach());
+        assert!(img_payload.window.is_always_on_top());
+        assert_eq!(img_payload.window.show_pin, Some(false));
     }
 }

@@ -11,7 +11,7 @@
   "singleInstance": true,
   "capabilities": {
     "windows": {
-      "max": 3,
+      "max": 10,
       "overlay": true
     },
     "application": true,

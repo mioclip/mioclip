@@ -151,7 +151,8 @@ MioClip 内置极速轻量 QuickJS 引擎，亚毫秒级冷启动，支持现代
 | `mioclip.paste(text?)` | `function(text?: string)` | 写入剪贴板并模拟粘贴快捷键输出到焦点光标处 |
 | `mioclip.openUrl(url)` | `function(url: string)` | 调用系统默认浏览器打开指定 URL |
 | `mioclip.pressKey(combo)` | `function(combo: string)` | 模拟硬件按键（如 `mioclip.pressKey("ctrl c")`） |
-| `mioclip.showText(text)` | `function(text: string)` | 在悬浮条上方弹出临时提示文本气泡 |
+| `mioclip.showText(text, opts?)` | `function(text: string, opts?)` | 弹出结果气泡（自动支持 Markdown、滚动；`opts` 支持 `style: "large"`, `preview`, `detach`, `alwaysOnTop`, `pinned`, `showCopy` 默认 `true`, `showPin` 瞬态默认 `false`） |
+| `mioclip.showImage(src, opts?)` | `function(src: string, opts?)` | 展示安全校验后的 SVG、data URI 或本地图片（同样支持 `detach` / `alwaysOnTop` / `pinned` / `showCopy` / `showPin`） |
 | `mioclip.showSuccess(text?)` | `function(text?: string)` | 标记成功并展示可选提示文本 |
 | `mioclip.showFailure(text?)` | `function(text?: string)` | 中止动作并将失败原因返回/记录到日志 |
 | `mioclip.run(cmd, args?, opts?)` | `function` | 同步执行本地命令，返回 `{ stdout, stderr, code }` |

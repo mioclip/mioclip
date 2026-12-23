@@ -2592,6 +2592,8 @@ mioclip.fetch({url_json}, {{
                     image_data_uri: None,
                     image_file_path: None,
                     image_size: None,
+                    bubble_id: 0,
+                    window: Default::default(),
                     work_area: Some([0.0, 0.0, 1920.0, 1080.0]),
                 }));
             }
@@ -2615,7 +2617,7 @@ mioclip.fetch({url_json}, {{
                 std::thread::spawn(move || {
                     let c_live = Arc::clone(&cancel);
                     let live_cb: mioclip_exec::LiveShowCallback =
-                        Arc::new(move |text, pastable, large, preview| {
+                        Arc::new(move |text, pastable, large, preview, _window| {
                             if c_live.load(Ordering::Acquire) {
                                 return;
                             }
@@ -2745,6 +2747,7 @@ mioclip.fetch({url_json}, {{
                     }
                     result.set(None);
                 },
+                |_| {},
                 |_| {},
                 move || {
                     let _ = active_cancel.try_with(|slot| {
@@ -2921,6 +2924,7 @@ fn show_image_e2e_local_file_data_uri_svg_4096_limit_and_async_copy() -> Result<
             caption,
             width: 320,
             height: 240,
+            ..
         } => {
             assert_eq!(caption, "JPG-FILE");
             p
@@ -3029,6 +3033,8 @@ fn show_image_e2e_local_file_data_uri_svg_4096_limit_and_async_copy() -> Result<
             image_data_uri: None,
             image_file_path: Some(jpg_resolved_path.clone()),
             image_size: Some((320.0, 240.0)),
+            bubble_id: 0,
+            window: Default::default(),
             work_area: Some([0.0, 0.0, 1920.0, 1080.0]),
         },
         ResultBubbleState {
@@ -3045,6 +3051,8 @@ fn show_image_e2e_local_file_data_uri_svg_4096_limit_and_async_copy() -> Result<
             image_data_uri: None,
             image_file_path: Some(gif_resolved_path.clone()),
             image_size: Some((160.0, 160.0)),
+            bubble_id: 0,
+            window: Default::default(),
             work_area: Some([0.0, 0.0, 1920.0, 1080.0]),
         },
         ResultBubbleState {
@@ -3061,6 +3069,8 @@ fn show_image_e2e_local_file_data_uri_svg_4096_limit_and_async_copy() -> Result<
             image_data_uri: Some(uri_resolved.clone()),
             image_file_path: None,
             image_size: Some((200.0, 150.0)),
+            bubble_id: 0,
+            window: Default::default(),
             work_area: Some([0.0, 0.0, 1920.0, 1080.0]),
         },
         ResultBubbleState {
@@ -3077,6 +3087,8 @@ fn show_image_e2e_local_file_data_uri_svg_4096_limit_and_async_copy() -> Result<
             image_data_uri: None,
             image_file_path: None,
             image_size: Some((220.0, 220.0)),
+            bubble_id: 0,
+            window: Default::default(),
             work_area: Some([0.0, 0.0, 1920.0, 1080.0]),
         },
     ];
@@ -3133,6 +3145,7 @@ fn show_image_e2e_local_file_data_uri_svg_4096_limit_and_async_copy() -> Result<
                     copies_cb.lock().unwrap().push(payload);
                     result.set(None);
                 },
+                |_| {},
                 |_| {},
                 move || result.set(None),
             ))
@@ -3754,6 +3767,7 @@ fn toolbar_overflow_setting_and_dispatch() -> Result<(), String> {
                 || {},
                 |_| {},
                 |_| {},
+                |_| {},
                 || {},
             ))
             .into_element()
@@ -3988,5 +4002,406 @@ fn extension_source_viewer_back_open_folder_and_reload() -> Result<(), String> {
     app.press("id:source-back-btn")?;
     app.wait_for_gone("id:ext-source-viewer", Duration::from_secs(1))?;
     app.wait_for("id:ext-settings-modal")?;
+    Ok(())
+}
+
+#[test]
+fn result_bubble_markdown_scroll_top_bar_and_pin_callback() -> Result<(), String> {
+    let mut app = start_viewport::<mioclip_app::PopClipParityOverlayFixture>();
+    app.wait_for("id:show-md-btn")?;
+
+    app.press("id:show-md-btn")?;
+    app.wait_for("id:result-bubble")?;
+    app.wait_for("id:result-markdown-view")?;
+    app.wait_for("id:result-paste-btn")?;
+    app.wait_for("id:result-copy-btn")?;
+    app.wait_for("id:result-pin-btn")?;
+    app.wait_for("id:result-close-btn")?;
+
+    // Header buttons sit above the body markdown view (top action bar).
+    let screen = app.screen();
+    let copy_layout = screen
+        .layout("id:result-copy-btn")?
+        .ok_or("missing result-copy-btn")?;
+    let pin_layout = screen
+        .layout("id:result-pin-btn")?
+        .ok_or("missing result-pin-btn")?;
+    let md_layout = screen
+        .layout("id:result-markdown-view")?
+        .ok_or("missing result-markdown-view")?;
+    assert!(
+        copy_layout.bounds.origin.y < md_layout.bounds.origin.y
+            && pin_layout.bounds.origin.y < md_layout.bounds.origin.y,
+        "expected top action bar above markdown body: copy={:?} pin={:?} md={:?}",
+        copy_layout.bounds.origin.y,
+        pin_layout.bounds.origin.y,
+        md_layout.bounds.origin.y
+    );
+
+    // Pin passes the full un-truncated Markdown text (including final item).
+    app.press("id:result-pin-btn")?;
+    app.wait_for("text:/pinned:# Summary/")?;
+    app.wait_for("text:/- Item 21/")?;
+
+    app.press("id:result-close-btn")?;
+    app.wait_for_gone("id:result-bubble", Duration::from_secs(1))?;
+    Ok(())
+}
+
+#[test]
+fn result_bubble_markdown_overflow_normal_and_tiny_work_area() -> Result<(), String> {
+    use mioclip_app::ui::action_bar::{BarPlace, ResultBubbleState, result_bubble};
+    use nsh_core::prelude::*;
+
+    let md_body = format!(
+        "# Audit\n\nhttps://example.com/{}\n\n```rust\nlet very_long_line = \"{}\";\n```\n\n{}",
+        "x".repeat(200),
+        "y".repeat(160),
+        (0..40)
+            .map(|i| format!("- Item {i}: some markdown text"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    for (case_name, wa, max_w, max_h) in [
+        ("normal_1080p", [0.0f32, 0.0, 1920.0, 1080.0], 520.0, 440.0),
+        ("tiny_260h", [0.0f32, 0.0, 800.0, 260.0], 520.0, 220.0),
+    ] {
+        let md_text = md_body.clone();
+        let fixture_id = register_test_fixture(move || {
+            mioclip_app::i18n::set_language(0);
+            let state = ResultBubbleState {
+                x: 100.0,
+                y: 80.0,
+                rev: 1,
+                place: BarPlace::Below,
+                text: md_text.clone(),
+                ok: true,
+                pastable: true,
+                large: false,
+                preview: true,
+                image_svg: None,
+                image_data_uri: None,
+                image_file_path: None,
+                image_size: None,
+                bubble_id: 202,
+                window: mioclip_exec::BubbleWindowOpts {
+                    show_pin: Some(true),
+                    ..Default::default()
+                },
+                work_area: Some(wa),
+            };
+            view()
+                .p(px(16.0))
+                .w(px(760.0))
+                .h(px(640.0))
+                .child(result_bubble(state, |_| {}, |_| {}, |_| {}, || {}, None))
+                .into_element()
+        });
+        let mut app = Headless::start(desktop_config(windowed_root_with::<TestHost>(move || {
+            TestHostProps { id: fixture_id }
+        })))
+        .expect("start md bubble app");
+
+        app.wait_for("id:result-bubble")?;
+        app.wait_for("id:result-markdown-view")?;
+        let screen = app.screen();
+        let bubble = screen
+            .layout("id:result-bubble")?
+            .ok_or("missing md result-bubble")?;
+        let bw = bubble.bounds.size.width.0;
+        let bh = bubble.bounds.size.height.0;
+        let bx0 = bubble.bounds.origin.x.0;
+        let bx1 = bx0 + bw;
+        let md_node = screen
+            .layout("id:result-markdown-view")?
+            .ok_or("missing result-markdown-view")?;
+        assert!(bw <= max_w + 1.0, "[md:{case_name}] width {bw} > {max_w}");
+        assert!(bh <= max_h + 1.0, "[md:{case_name}] height {bh} > {max_h}");
+        assert!(
+            bh >= max_h - 40.0,
+            "[md:{case_name}] bubble collapsed: height {bh} < {}",
+            max_h - 40.0
+        );
+        let mut prev_right = bx0;
+        for id in [
+            "result-paste-btn",
+            "result-copy-btn",
+            "result-pin-btn",
+            "result-close-btn",
+        ] {
+            let btn = screen
+                .layout(&format!("id:{id}"))?
+                .ok_or_else(|| format!("missing {id}"))?;
+            let x0 = btn.bounds.origin.x.0;
+            let x1 = x0 + btn.bounds.size.width.0;
+            let y0 = btn.bounds.origin.y.0;
+            assert!(x0 >= bx0 - 0.5 && x1 <= bx1 + 0.5, "{id} escaped bubble x");
+            assert!(x0 >= prev_right - 0.5, "{id} overlaps previous button");
+            assert!(y0 < md_node.bounds.origin.y.0, "{id} not above markdown");
+            prev_right = x1;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn result_bubble_window_opts_hide_copy_pin_but_always_keep_close() -> Result<(), String> {
+    use mioclip_app::ui::action_bar::{BarPlace, ResultBubbleState, result_bubble};
+    use mioclip_exec::BubbleWindowOpts;
+    use nsh_core::prelude::*;
+
+    let closed_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let closed_txt = Arc::clone(&closed_count);
+
+    let fid = register_test_fixture(move || {
+        mioclip_app::i18n::set_language(0);
+        let default_state = ResultBubbleState {
+            x: 80.0,
+            y: 80.0,
+            rev: 1,
+            place: BarPlace::Below,
+            text: "# Default\n\nPin should be off".into(),
+            ok: true,
+            pastable: false,
+            large: false,
+            preview: true,
+            image_svg: None,
+            image_data_uri: None,
+            image_file_path: None,
+            image_size: None,
+            bubble_id: 401,
+            window: BubbleWindowOpts::default(),
+            work_area: Some([0.0, 0.0, 1920.0, 1080.0]),
+        };
+        let hidden_state = ResultBubbleState {
+            x: 80.0,
+            y: 80.0,
+            rev: 2,
+            place: BarPlace::Below,
+            text: "# Hidden\n\nBody text".into(),
+            ok: true,
+            pastable: false,
+            large: false,
+            preview: true,
+            image_svg: None,
+            image_data_uri: None,
+            image_file_path: None,
+            image_size: None,
+            bubble_id: 402,
+            window: BubbleWindowOpts {
+                show_copy: Some(false),
+                show_pin: Some(false),
+                ..Default::default()
+            },
+            work_area: Some([0.0, 0.0, 1920.0, 1080.0]),
+        };
+        let c1 = Arc::clone(&closed_txt);
+        view()
+            .p(px(16.0))
+            .w(px(640.0))
+            .h(px(640.0))
+            .gap(px(16.0))
+            .child(view().test_id("default-wrap").child(result_bubble(
+                default_state,
+                |_| {},
+                |_| {},
+                |_| {},
+                || {},
+                None,
+            )))
+            .child(view().test_id("txt-wrap").child(result_bubble(
+                hidden_state,
+                |_| {},
+                |_| {},
+                |_| {},
+                move || {
+                    c1.fetch_add(1, Ordering::AcqRel);
+                },
+                None,
+            )))
+            .into_element()
+    });
+
+    let mut app = Headless::start(desktop_config(windowed_root_with::<TestHost>(move || {
+        TestHostProps { id: fid }
+    })))
+    .expect("start window opts app");
+
+    app.wait_for("id:default-wrap >> id:result-copy-btn")?;
+    app.wait_for("id:default-wrap >> id:result-close-btn")?;
+    assert!(
+        !app.screen()
+            .matches("id:default-wrap >> id:result-pin-btn")?,
+        "showPin should default to false on transient bubbles"
+    );
+
+    app.wait_for("id:txt-wrap >> id:result-close-btn")?;
+    assert!(!app.screen().matches("id:txt-wrap >> id:result-copy-btn")?);
+    assert!(!app.screen().matches("id:txt-wrap >> id:result-pin-btn")?);
+    app.press("id:txt-wrap >> id:result-close-btn")?;
+    assert_eq!(closed_count.load(Ordering::Acquire), 1);
+    Ok(())
+}
+
+#[test]
+fn detached_bubble_toggles_always_on_top() -> Result<(), String> {
+    use mioclip_app::ui::action_bar::{BarPlace, ResultBubbleState, pinned_result_bubble};
+    use mioclip_exec::BubbleWindowOpts;
+    use nsh_core::prelude::*;
+
+    let closed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let closed_cb = Arc::clone(&closed);
+
+    let fid = register_test_fixture(move || {
+        mioclip_app::i18n::set_language(0);
+        let fb = signal(None::<SharedString>);
+        let top = signal(false);
+        let state = ResultBubbleState {
+            x: 80.0,
+            y: 80.0,
+            rev: 1,
+            place: BarPlace::Below,
+            text: "# Detached Note\n\nStill visible".into(),
+            ok: true,
+            pastable: false,
+            large: false,
+            preview: true,
+            image_svg: None,
+            image_data_uri: None,
+            image_file_path: None,
+            image_size: None,
+            bubble_id: 501,
+            window: BubbleWindowOpts {
+                detach: true,
+                ..Default::default()
+            }
+            .normalized(),
+            work_area: Some([0.0, 0.0, 1920.0, 1080.0]),
+        };
+        let c = Arc::clone(&closed_cb);
+        view()
+            .p(px(16.0))
+            .w(px(640.0))
+            .h(px(480.0))
+            .child(pinned_result_bubble(
+                state,
+                fb,
+                top,
+                move || {
+                    let next = !top.get_untracked();
+                    let _ = top.try_set(next);
+                },
+                |_| {},
+                |_| {},
+                move || {
+                    c.fetch_add(1, Ordering::AcqRel);
+                },
+            ))
+            .into_element()
+    });
+
+    let mut app = Headless::start(desktop_config(windowed_root_with::<TestHost>(move || {
+        TestHostProps { id: fid }
+    })))
+    .expect("start detached bubble app");
+
+    app.wait_for("text:/Detached/")?;
+    app.press("id:result-pin-btn")?;
+    app.wait_for("text:/Pinned/")?;
+    app.press("id:result-pin-btn")?;
+    app.wait_for("text:/Detached/")?;
+    assert_eq!(closed.load(Ordering::Acquire), 0);
+    Ok(())
+}
+
+#[test]
+fn detached_short_text_bubble_header_never_overlaps_buttons() -> Result<(), String> {
+    use mioclip_app::ui::action_bar::{BarPlace, ResultBubbleState, pinned_result_bubble};
+    use mioclip_exec::BubbleWindowOpts;
+    use nsh_core::prelude::*;
+
+    let fid = register_test_fixture(move || {
+        mioclip_app::i18n::set_language(1); // Chinese: "已置顶"
+        let fb = signal(None::<SharedString>);
+        let top = signal(true);
+        let state = ResultBubbleState {
+            x: 80.0,
+            y: 80.0,
+            rev: 1,
+            place: BarPlace::Below,
+            text: "Up".into(),
+            ok: true,
+            pastable: false,
+            large: false,
+            preview: false,
+            image_svg: None,
+            image_data_uri: None,
+            image_file_path: None,
+            image_size: None,
+            bubble_id: 601,
+            window: BubbleWindowOpts {
+                pinned: true,
+                ..Default::default()
+            }
+            .normalized(),
+            work_area: Some([0.0, 0.0, 1920.0, 1080.0]),
+        };
+        view()
+            .p(px(16.0))
+            .w(px(520.0))
+            .h(px(300.0))
+            .child(pinned_result_bubble(
+                state,
+                fb,
+                top,
+                || {},
+                |_| {},
+                |_| {},
+                || {},
+            ))
+            .into_element()
+    });
+
+    let mut app = Headless::start(desktop_config(windowed_root_with::<TestHost>(move || {
+        TestHostProps { id: fid }
+    })))
+    .expect("start short detached bubble app");
+
+    app.wait_for("id:result-bubble")?;
+    app.wait_for("id:result-header-title")?;
+    app.wait_for("id:result-copy-btn")?;
+    app.wait_for("id:result-pin-btn")?;
+    app.wait_for("id:result-close-btn")?;
+
+    let screen = app.screen();
+    let bubble = screen.layout("id:result-bubble")?.ok_or("missing bubble")?;
+    let title = screen
+        .layout("id:result-header-title")?
+        .ok_or("missing header title")?;
+    let copy = screen.layout("id:result-copy-btn")?.ok_or("missing copy")?;
+    let pin = screen.layout("id:result-pin-btn")?.ok_or("missing pin")?;
+    let close = screen
+        .layout("id:result-close-btn")?
+        .ok_or("missing close")?;
+
+    let bw = bubble.bounds.size.width.0;
+    assert!(bw >= 230.0, "expected detached min width >= 230, got {bw}");
+    let bx1 = bubble.bounds.origin.x.0 + bw;
+    let title_right = title.bounds.origin.x.0 + title.bounds.size.width.0;
+    let copy_left = copy.bounds.origin.x.0;
+    let copy_right = copy_left + copy.bounds.size.width.0;
+    let pin_left = pin.bounds.origin.x.0;
+    let pin_right = pin_left + pin.bounds.size.width.0;
+    let close_left = close.bounds.origin.x.0;
+    let close_right = close_left + close.bounds.size.width.0;
+
+    assert!(
+        title_right <= copy_left + 0.5,
+        "header title overlaps copy btn: title_right={title_right:.1} copy_left={copy_left:.1}"
+    );
+    assert!(
+        copy_right <= pin_left + 0.5 && pin_right <= close_left + 0.5 && close_right <= bx1 + 0.5,
+        "header buttons overlap or overflow: copy=[{copy_left:.1}..{copy_right:.1}] pin=[{pin_left:.1}..{pin_right:.1}] close=[{close_left:.1}..{close_right:.1}] bx1={bx1:.1}"
+    );
     Ok(())
 }

@@ -32,8 +32,8 @@ use crate::{
             BAR_PAD_TOP, BAR_PAD_X, BarMetrics, BarPlace, CONFIRM_PILL_MIN_WIDTH, ExitRequest,
             ExitVariant, ResultBubbleState, SelectionBarController, aabb_distance_dip,
             collapse_overflow_actions, compute_overlay_layout_scaled, confirm_label_for,
-            find_menu_action, overlay_visual_aabb, result_bubble_size, selection_bar_overlay,
-            work_area_max_bar_width,
+            find_menu_action, overlay_visual_aabb, pinned_result_bubble, result_bubble_size_for,
+            selection_bar_overlay, work_area_max_bar_width,
         },
         extensions::{ExtensionListParams, extensions_page},
         installer::InstallerController,
@@ -90,7 +90,7 @@ pub(crate) enum ToolbarEvent {
     Empty,
     Hide,
     Show(ActionBarState),
-    Result(ResultBubbleState),
+    Result(Box<ResultBubbleState>),
     InstallSnippet(String),
     OpenSettings(String),
 }
@@ -132,7 +132,7 @@ pub(crate) fn parse_toolbar_event(raw: &str) -> ToolbarEvent {
         && val.get("kind").and_then(|v| v.as_str()) == Some("result")
     {
         if let Ok(res) = serde_json::from_value::<ResultPayload>(val) {
-            return ToolbarEvent::Result(ResultBubbleState {
+            return ToolbarEvent::Result(Box::new(ResultBubbleState {
                 x: res.x,
                 y: res.y,
                 rev: res.rev,
@@ -149,8 +149,10 @@ pub(crate) fn parse_toolbar_event(raw: &str) -> ToolbarEvent {
                     .image_width
                     .zip(res.image_height)
                     .map(|(w, h)| (w as f32, h as f32)),
+                bubble_id: res.bubble_id,
+                window: res.window.normalized(),
                 work_area: res.work_area,
-            });
+            }));
         }
         return ToolbarEvent::Empty;
     }
@@ -172,7 +174,16 @@ pub(crate) fn result_bubble_frame_scaled(
     bar_size: u8,
     ui_scale: f32,
 ) -> (f32, f32, f32, f32) {
-    let (raw_w, raw_h) = result_bubble_size(state);
+    result_bubble_frame_scaled_for(state, bar_size, ui_scale, false)
+}
+
+pub(crate) fn result_bubble_frame_scaled_for(
+    state: &ResultBubbleState,
+    bar_size: u8,
+    ui_scale: f32,
+    detached: bool,
+) -> (f32, f32, f32, f32) {
+    let (raw_w, raw_h) = result_bubble_size_for(state, detached);
     let card_w = (raw_w * ui_scale).round();
     let card_h = (raw_h * ui_scale).round();
     let total_w = (card_w + BAR_PAD_X * 2.0).max(CONFIRM_PILL_MIN_WIDTH + BAR_PAD_X * 2.0);
@@ -310,6 +321,19 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
 
     let bar_state = signal(ActionBarState::default());
     let result_state = signal(None::<ResultBubbleState>);
+    let last_result = signal(None::<ResultBubbleState>);
+    const MAX_DETACHED_WINDOWS: usize = 8;
+    struct DetachedBubbleEntry {
+        pin_id: u64,
+        bubble_id: u64,
+        win: WindowRef,
+        state_sig: Signal<ResultBubbleState>,
+        always_on_top: Signal<bool>,
+    }
+    let pinned_seq: Stored<u64> = stored(0);
+    let pinned_windows: Stored<Vec<DetachedBubbleEntry>> = stored(Vec::new());
+    type RecallResultSlot = Rc<RefCell<Option<Rc<dyn Fn(ResultBubbleState)>>>>;
+    let recall_slot: RecallResultSlot = Rc::new(RefCell::new(None));
     let open_path = signal(Vec::<usize>::new());
     let bar_ctrl = SelectionBarController::new();
     let bar_win: Stored<Option<WindowRef>> = stored(None);
@@ -731,9 +755,12 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
         let ch_d_hold = on_change.clone();
         let close_quit = close_selection_bar_immediate.clone();
         let backend_quit = backend.clone();
+        let backend_recall_eff = backend.clone();
+        let recall_slot_eff = Rc::clone(&recall_slot);
         effect(move || {
             let auto = tray_auto.get();
             let hold = tray_hold.get();
+            let has_last_result = last_result.with(|r| r.is_some());
             let _ = crate::i18n::language();
             let show_1 = show_t1.clone();
             let show_2 = show_t2.clone();
@@ -746,6 +773,10 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
             let ch_dh = ch_d_hold.clone();
             let close_q = close_quit.clone();
             let b_q = backend_quit.clone();
+            let b_recall = backend_recall_eff.clone();
+            let b_dock_recall = backend_recall_eff.clone();
+            let recall_slot_tray = Rc::clone(&recall_slot_eff);
+            let recall_slot_dock = Rc::clone(&recall_slot_eff);
             let tray_item = tray().icon(tray_icon()).tooltip("MioClip").menu([
                 MenuItem::new(t("显示主界面")).on_select(move || show_1()),
                 MenuItem::new(t("打开扩展中心")).on_select(move || {
@@ -753,6 +784,20 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
                     global_err.set(None);
                     show_2();
                 }),
+                MenuItem::new(t("显示上次结果"))
+                    .disabled(!has_last_result)
+                    .on_select(move || {
+                        if let Some(mut res) = last_result.get_untracked() {
+                            if let Some((cx, cy)) = b_recall.cursor_pos_dip() {
+                                res.x = cx as f64;
+                                res.y = cy as f64;
+                            }
+                            res.place = BarPlace::Below;
+                            if let Some(cb) = recall_slot_tray.borrow().as_ref() {
+                                cb(res);
+                            }
+                        }
+                    }),
                 MenuItem::separator(),
                 MenuItem::new(t("划词弹出"))
                     .checked(auto)
@@ -762,6 +807,11 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
                     .on_select(move || ch_h("hold", "", !hold)),
                 MenuItem::separator(),
                 MenuItem::new(t("退出")).on_select(move || {
+                    let _ = pinned_windows.try_with(|wins| {
+                        for entry in wins.drain(..) {
+                            entry.win.close();
+                        }
+                    });
                     close_q();
                     b_q.dismiss();
                     quit();
@@ -782,6 +832,20 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
                     global_err.set(None);
                     show_d2();
                 }),
+                MenuItem::new(t("显示上次结果"))
+                    .disabled(!has_last_result)
+                    .on_select(move || {
+                        if let Some(mut res) = last_result.get_untracked() {
+                            if let Some((cx, cy)) = b_dock_recall.cursor_pos_dip() {
+                                res.x = cx as f64;
+                                res.y = cy as f64;
+                            }
+                            res.place = BarPlace::Below;
+                            if let Some(cb) = recall_slot_dock.borrow().as_ref() {
+                                cb(res);
+                            }
+                        }
+                    }),
                 MenuItem::separator(),
                 MenuItem::new(t("划词弹出"))
                     .checked(auto)
@@ -837,10 +901,244 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
             }
         });
 
+        // Detach a result bubble into its own independent movable window (optionally always on top).
+        let open_detached_bubble: Rc<dyn Fn(ResultBubbleState, bool)> = {
+            let b_pin = backend.clone();
+            let close_imm = close_selection_bar_immediate.clone();
+            let owner_pin = owner;
+            Rc::new(move |res: ResultBubbleState, initial_on_top: bool| {
+                // If this streaming bubble_id already owns a detached window, update it in place.
+                if res.bubble_id != 0 {
+                    let existing = pinned_windows
+                        .try_with(|wins| {
+                            wins.iter()
+                                .find(|e| e.bubble_id == res.bubble_id)
+                                .map(|e| (e.state_sig, e.always_on_top, e.win.clone()))
+                        })
+                        .flatten();
+                    if let Some((st_sig, _top_sig, _wr)) = existing {
+                        let _ = st_sig.try_set(res);
+                        return;
+                    }
+                }
+
+                // Enforce safety cap on detached windows by recycling the oldest one.
+                let evicted: Vec<WindowRef> = pinned_windows
+                    .try_with(|wins| {
+                        let mut out = Vec::new();
+                        while wins.len() >= MAX_DETACHED_WINDOWS {
+                            out.push(wins.remove(0).win);
+                        }
+                        out
+                    })
+                    .unwrap_or_default();
+                for old_win in evicted {
+                    old_win.close();
+                }
+
+                let pin_id = pinned_seq
+                    .try_with(|s| {
+                        *s += 1;
+                        *s
+                    })
+                    .unwrap_or(1);
+                let bubble_id_for_entry = res.bubble_id;
+                let (cur_bar_size, cur_ui_scale) = snapshot.with_untracked(|s| {
+                    (
+                        s.bar_size,
+                        mioclip_runtime::settings::UiScale::factor_for_u8(s.ui_scale),
+                    )
+                });
+                let (wx, wy, tw, th) =
+                    result_bubble_frame_scaled_for(&res, cur_bar_size, cur_ui_scale, true);
+                let (cw, ch) = result_bubble_size_for(&res, true);
+
+                // Close the transient selection bar immediately so new selections stay unobstructed.
+                close_imm();
+                b_pin.dismiss();
+
+                let mut pin_attrs = WindowAttributes::for_kind(WindowKind::Panel);
+                pin_attrs.transparent = Some(true);
+                pin_attrs.shadow = Some(false);
+                pin_attrs.frame = Some(WindowFrameStyle::None);
+                pin_attrs.backdrop = Some(Backdrop::None);
+                pin_attrs.level = Some(if initial_on_top {
+                    WindowLevel::Floating
+                } else {
+                    WindowLevel::Normal
+                });
+                pin_attrs.taskbar = Some(!initial_on_top);
+                pin_attrs.activate = Some(false);
+                pin_attrs.focusable = Some(true);
+                pin_attrs.movable = Some(true);
+                pin_attrs.resizable = Some(false);
+
+                let state_sig_entry = owner_pin.run(|| signal(res.clone()));
+                let always_on_top_sig = owner_pin.run(|| signal(initial_on_top));
+
+                let b_copy = b_pin.clone();
+                let b_paste = b_pin.clone();
+                let opened = owner_pin.run(|| {
+                    open_window(
+                        app_window()
+                            .id(format!("pinned-result-{pin_id}"))
+                            .kind(WindowKind::Panel)
+                            .title("MioClip Result")
+                            .default_position(WindowPosition::At(point(px(wx), px(wy))))
+                            .default_size(size(px(tw), px(th)))
+                            .attributes(pin_attrs)
+                            .on_open_change(move |ev| {
+                                if !ev.open {
+                                    let _ = pinned_windows.try_with(|wins| {
+                                        wins.retain(|e| e.pin_id != pin_id);
+                                    });
+                                }
+                            })
+                            .content(move || {
+                                let feedback = signal(None::<SharedString>);
+                                let fb_gen = stored(0_u64);
+                                let flash = move |msg: SharedString| {
+                                    let tok = fb_gen
+                                        .try_with(|g| {
+                                            *g += 1;
+                                            *g
+                                        })
+                                        .unwrap_or(1);
+                                    let _ = feedback.try_set(Some(msg));
+                                    spawn(async move {
+                                        timer(Duration::from_millis(1200)).await;
+                                        if fb_gen.try_with(|g| *g == tok).unwrap_or(false) {
+                                            let _ = feedback.try_set(None);
+                                        }
+                                    });
+                                };
+                                let close_self = move || {
+                                    let wr = pinned_windows
+                                        .try_with(|wins| {
+                                            wins.iter()
+                                                .find(|e| e.pin_id == pin_id)
+                                                .map(|e| e.win.clone())
+                                        })
+                                        .flatten();
+                                    if let Some(w) = wr {
+                                        w.close();
+                                    }
+                                };
+                                let toggle_top = move || {
+                                    let next = !always_on_top_sig.get_untracked();
+                                    let _ = always_on_top_sig.try_set(next);
+                                    let wr = pinned_windows
+                                        .try_with(|wins| {
+                                            wins.iter()
+                                                .find(|e| e.pin_id == pin_id)
+                                                .map(|e| e.win.clone())
+                                        })
+                                        .flatten();
+                                    if let Some(w) = wr {
+                                        let mut attrs = WindowAttributes::default();
+                                        attrs.level = Some(if next {
+                                            WindowLevel::Floating
+                                        } else {
+                                            WindowLevel::Normal
+                                        });
+                                        attrs.taskbar = Some(!next);
+                                        w.set(attrs);
+                                    }
+                                    flash(t_owned(if next { "已置顶" } else { "已取消置顶" }));
+                                };
+
+                                let b_cp = b_copy.clone();
+                                let b_ps = b_paste.clone();
+                                let inner_el: AnyElement = dynamic(move || {
+                                    let cur_res = state_sig_entry.get();
+                                    let b_cp_d = b_cp.clone();
+                                    let b_ps_d = b_ps.clone();
+                                    pinned_result_bubble(
+                                        cur_res,
+                                        feedback,
+                                        always_on_top_sig,
+                                        toggle_top,
+                                        move |payload| {
+                                            let ok = match payload {
+                                                crate::ui::action_bar::ResultCopyPayload::Text(txt) => {
+                                                    b_cp_d.copy_text(&txt)
+                                                }
+                                                crate::ui::action_bar::ResultCopyPayload::Image {
+                                                    svg,
+                                                    data_uri,
+                                                    file_path,
+                                                    size,
+                                                } => b_cp_d.copy_image(
+                                                    svg.as_deref(),
+                                                    data_uri.as_deref(),
+                                                    file_path.as_deref(),
+                                                    size,
+                                                ),
+                                            };
+                                            if ok {
+                                                flash(t_owned("已复制"));
+                                            }
+                                        },
+                                        move |txt| {
+                                            if b_ps_d.paste_text(&txt) {
+                                                flash(t_owned("已粘贴"));
+                                            }
+                                        },
+                                        close_self,
+                                    )
+                                    .into_element()
+                                })
+                                .into_element();
+                                let inner: AnyElement = if (cur_ui_scale - 1.0).abs() < 0.001 {
+                                    inner_el
+                                } else {
+                                    scroll()
+                                        .w(px((cw * cur_ui_scale).round()))
+                                        .h(px((ch * cur_ui_scale).round()))
+                                        .scrollbar(nsh_core::ScrollbarSetting::Hidden)
+                                        .zoom_range(1.0, 2.0)
+                                        .zoom(cur_ui_scale)
+                                        .content_offset(point(px(0.0), px(0.0)))
+                                        .zoomable(false)
+                                        .bounces_zoom(false)
+                                        .center_content(false)
+                                        .child(inner_el)
+                                        .into_element()
+                                };
+                                view()
+                                    .flex_1()
+                                    .items_center()
+                                    .justify_center()
+                                    .pl(px(crate::ui::action_bar::BAR_PAD_X))
+                                    .pr(px(crate::ui::action_bar::BAR_PAD_X))
+                                    .pt(px(crate::ui::action_bar::BAR_PAD_TOP))
+                                    .pb(px(crate::ui::action_bar::BAR_PAD_BOTTOM))
+                                    .child(inner)
+                            }),
+                    )
+                });
+                if let Some(wr) = opened {
+                    let _ = pinned_windows.try_with(|wins| {
+                        wins.push(DetachedBubbleEntry {
+                            pin_id,
+                            bubble_id: bubble_id_for_entry,
+                            win: wr,
+                            state_sig: state_sig_entry,
+                            always_on_top: always_on_top_sig,
+                        });
+                    });
+                }
+            })
+        };
+        let pin_result_bubble: Rc<dyn Fn(ResultBubbleState)> = {
+            let open_det = Rc::clone(&open_detached_bubble);
+            Rc::new(move |res: ResultBubbleState| open_det(res, true))
+        };
+
         // Selection bar native event pump + dynamic overlay window lifecycle
         type ToolbarHandlerSlot = Rc<RefCell<Option<Weak<dyn Fn(String)>>>>;
         let weak_slot: ToolbarHandlerSlot = Rc::new(RefCell::new(None));
-        let handle_toolbar_event: Rc<dyn Fn(String)> = {
+        let apply_toolbar_event: Rc<dyn Fn(ToolbarEvent)> = {
             let b_show = backend.clone();
             let b_act = backend.clone();
             let ctrl_bar = bar_ctrl.clone();
@@ -851,124 +1149,140 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
             let weak_for_tasks = Rc::clone(&weak_slot);
             let show_main_ev = Rc::clone(&show_main);
             let installer_ev = installer.clone();
+            let pin_fn = Rc::clone(&pin_result_bubble);
+            let detach_fn = Rc::clone(&open_detached_bubble);
 
-            Rc::new(move |raw: String| {
-                let (win_x, win_y, total_w, total_h, next_place, err_rev, replay_enter) =
-                    match parse_toolbar_event(&raw) {
-                        ToolbarEvent::Empty => return,
-                        ToolbarEvent::InstallSnippet(snippet) => {
-                            let _ = open_path.try_set(Vec::new());
-                            dismiss_fn();
-                            tab.set(1);
-                            show_main_ev();
-                            installer_ev.prepare_snippet(snippet);
-                            return;
-                        }
-                        ToolbarEvent::OpenSettings(ext_id) => {
-                            let _ = open_path.try_set(Vec::new());
-                            dismiss_fn();
-                            tab.set(1);
-                            open_ext_settings.set(Some(ext_id));
-                            show_main_ev();
-                            return;
-                        }
-                        ToolbarEvent::Hide => {
-                            if untracked(|| bar_open.try_get()).unwrap_or(false) {
-                                let cur_rev = bar_state.get_untracked().rev;
-                                let pending_same = pending_action_exit_rev
-                                    .try_with(|r| *r == Some(cur_rev))
-                                    .unwrap_or(false);
-                                if pending_same {
-                                    return;
-                                }
+            Rc::new(move |ev: ToolbarEvent| {
+                let (win_x, win_y, total_w, total_h, next_place, err_rev, replay_enter) = match ev {
+                    ToolbarEvent::Empty => return,
+                    ToolbarEvent::InstallSnippet(snippet) => {
+                        let _ = open_path.try_set(Vec::new());
+                        dismiss_fn();
+                        tab.set(1);
+                        show_main_ev();
+                        installer_ev.prepare_snippet(snippet);
+                        return;
+                    }
+                    ToolbarEvent::OpenSettings(ext_id) => {
+                        let _ = open_path.try_set(Vec::new());
+                        dismiss_fn();
+                        tab.set(1);
+                        open_ext_settings.set(Some(ext_id));
+                        show_main_ev();
+                        return;
+                    }
+                    ToolbarEvent::Hide => {
+                        if untracked(|| bar_open.try_get()).unwrap_or(false) {
+                            let cur_rev = bar_state.get_untracked().rev;
+                            let pending_same = pending_action_exit_rev
+                                .try_with(|r| *r == Some(cur_rev))
+                                .unwrap_or(false);
+                            if pending_same {
+                                return;
                             }
-                            let _ = open_path.try_set(Vec::new());
-                            dismiss_fn();
-                            return;
                         }
-                        ToolbarEvent::Show(mut next_st) => {
-                            for label in &mut next_st.labels {
-                                label.title = t(&label.title).to_owned();
-                                localize_menu_entries(&mut label.submenu);
-                            }
-                            let _ = pending_action_exit_rev.try_with(|r| *r = None);
-                            let (cur_bar_size, cur_bar_max_items, cur_ui_scale) = snapshot
-                                .with_untracked(|s| {
-                                    (
-                                        s.bar_size,
-                                        s.bar_max_items,
-                                        mioclip_runtime::settings::UiScale::factor_for_u8(
-                                            s.ui_scale,
-                                        ),
-                                    )
-                                });
-                            let metrics = BarMetrics::for_size_scaled(cur_bar_size, cur_ui_scale);
-                            let max_w = work_area_max_bar_width(next_st.work_area);
-                            next_st.labels = collapse_overflow_actions(
-                                &next_st.labels,
-                                cur_bar_max_items,
-                                max_w,
-                                metrics,
-                            );
-                            let layout = compute_overlay_layout_scaled(
-                                &next_st,
-                                &[],
-                                cur_bar_size,
-                                cur_ui_scale,
-                            );
-                            let pl = next_st.place;
-
-                            ctrl_bar.cancel_exit();
-                            let _ = result_state.try_set(None);
-                            bar_state.set(next_st);
-                            let _ = open_path.try_set(Vec::new());
-                            bar_open.set(true);
-                            (
-                                layout.win_x,
-                                layout.win_y,
-                                layout.win_w,
-                                layout.win_h,
-                                pl,
-                                None,
-                                true,
-                            )
+                        let _ = open_path.try_set(Vec::new());
+                        dismiss_fn();
+                        return;
+                    }
+                    ToolbarEvent::Show(mut next_st) => {
+                        for label in &mut next_st.labels {
+                            label.title = t(&label.title).to_owned();
+                            localize_menu_entries(&mut label.submenu);
                         }
-                        ToolbarEvent::Result(res) => {
-                            let _ = pending_action_exit_rev.try_with(|r| *r = None);
-                            let _ = open_path.try_set(Vec::new());
-                            let already_showing_result =
-                                result_state.with_untracked(|cur| cur.is_some());
-                            let (cur_bar_size, cur_ui_scale) = snapshot.with_untracked(|s| {
+                        let _ = pending_action_exit_rev.try_with(|r| *r = None);
+                        let (cur_bar_size, cur_bar_max_items, cur_ui_scale) = snapshot
+                            .with_untracked(|s| {
                                 (
                                     s.bar_size,
+                                    s.bar_max_items,
                                     mioclip_runtime::settings::UiScale::factor_for_u8(s.ui_scale),
                                 )
                             });
-                            let (wx, wy, tw, th) =
-                                result_bubble_frame_scaled(&res, cur_bar_size, cur_ui_scale);
-                            let pl = res.place;
-                            let res_rev = res.rev;
-                            let is_err = !res.ok;
+                        let metrics = BarMetrics::for_size_scaled(cur_bar_size, cur_ui_scale);
+                        let max_w = work_area_max_bar_width(next_st.work_area);
+                        next_st.labels = collapse_overflow_actions(
+                            &next_st.labels,
+                            cur_bar_max_items,
+                            max_w,
+                            metrics,
+                        );
+                        let layout = compute_overlay_layout_scaled(
+                            &next_st,
+                            &[],
+                            cur_bar_size,
+                            cur_ui_scale,
+                        );
+                        let pl = next_st.place;
 
-                            ctrl_bar.cancel_exit();
-                            ctrl_bar.clear_pending();
-                            bar_state.update(|st| {
-                                st.rev = res_rev;
-                                st.place = pl;
-                            });
-                            let _ = result_state.try_set(Some(res));
-                            bar_open.set(true);
-                            (
-                                wx,
-                                wy,
-                                tw,
-                                th,
-                                pl,
-                                is_err.then_some(res_rev),
-                                !already_showing_result || is_err,
-                            )
+                        ctrl_bar.cancel_exit();
+                        let _ = result_state.try_set(None);
+                        bar_state.set(next_st);
+                        let _ = open_path.try_set(Vec::new());
+                        bar_open.set(true);
+                        (
+                            layout.win_x,
+                            layout.win_y,
+                            layout.win_w,
+                            layout.win_h,
+                            pl,
+                            None,
+                            true,
+                        )
+                    }
+                    ToolbarEvent::Result(res_box) => {
+                        let res = *res_box;
+                        let _ = pending_action_exit_rev.try_with(|r| *r = None);
+                        let _ = open_path.try_set(Vec::new());
+                        if res.ok
+                            && (!res.text.trim().is_empty()
+                                || res.image_svg.is_some()
+                                || res.image_data_uri.is_some()
+                                || res.image_file_path.is_some())
+                        {
+                            let _ = last_result.try_set(Some(res.clone()));
                         }
-                    };
+                        let owned_by_detached = res.bubble_id != 0
+                            && pinned_windows
+                                .try_with(|wins| wins.iter().any(|e| e.bubble_id == res.bubble_id))
+                                .unwrap_or(false);
+                        if res.ok && (res.window.should_detach() || owned_by_detached) {
+                            detach_fn(res.clone(), res.window.is_always_on_top());
+                            return;
+                        }
+                        let already_showing_result =
+                            result_state.with_untracked(|cur| cur.is_some());
+                        let (cur_bar_size, cur_ui_scale) = snapshot.with_untracked(|s| {
+                            (
+                                s.bar_size,
+                                mioclip_runtime::settings::UiScale::factor_for_u8(s.ui_scale),
+                            )
+                        });
+                        let (wx, wy, tw, th) =
+                            result_bubble_frame_scaled(&res, cur_bar_size, cur_ui_scale);
+                        let pl = res.place;
+                        let res_rev = res.rev;
+                        let is_err = !res.ok;
+
+                        ctrl_bar.cancel_exit();
+                        ctrl_bar.clear_pending();
+                        bar_state.update(|st| {
+                            st.rev = res_rev;
+                            st.place = pl;
+                        });
+                        let _ = result_state.try_set(Some(res));
+                        bar_open.set(true);
+                        (
+                            wx,
+                            wy,
+                            tw,
+                            th,
+                            pl,
+                            is_err.then_some(res_rev),
+                            !already_showing_result || is_err,
+                        )
+                    }
+                };
 
                 let existing = bar_win.try_with(|slot| slot.clone()).flatten();
                 if let Some(wr) = existing {
@@ -1004,6 +1318,7 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
                     let stop_act = stop_guard.clone();
                     let ref_in = ref_act.clone();
                     let owner_act = owner;
+                    let pin_for_win = Rc::clone(&pin_fn);
 
                     let opened = owner.run(|| {
                         open_window(
@@ -1044,6 +1359,7 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
                                     let close_res_dim = close_in.clone();
                                     let ctrl_res_dim = ctrl_done.clone();
                                     let stop_res_dim = stop_in.clone();
+                                    let pin_cb = Rc::clone(&pin_for_win);
                                     selection_bar_overlay(
                                         bar_state,
                                         result_state,
@@ -1290,6 +1606,9 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
                                                 on_done: Box::new(move || close_done()),
                                             });
                                         },
+                                        move |res_to_pin| {
+                                            pin_cb(res_to_pin);
+                                        },
                                         move || {
                                             b_res_close.dismiss();
                                             stop_res_dim();
@@ -1463,6 +1782,16 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
                     });
                 }
             })
+        };
+        {
+            let apply_for_recall = Rc::clone(&apply_toolbar_event);
+            *recall_slot.borrow_mut() = Some(Rc::new(move |res| {
+                apply_for_recall(ToolbarEvent::Result(Box::new(res)));
+            }));
+        }
+        let handle_toolbar_event: Rc<dyn Fn(String)> = {
+            let apply_ev = Rc::clone(&apply_toolbar_event);
+            Rc::new(move |raw: String| apply_ev(parse_toolbar_event(&raw)))
         };
         *weak_slot.borrow_mut() = Some(Rc::downgrade(&handle_toolbar_event));
 

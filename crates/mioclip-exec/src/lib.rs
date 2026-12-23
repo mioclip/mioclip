@@ -33,6 +33,8 @@ use mioclip_ext::model::Step;
 use mioclip_ext::runtime::{CompiledAction, CompiledKind};
 use mioclip_ext::url;
 
+use serde::{Deserialize, Serialize};
+
 pub use builtin::Builtin;
 pub use open::dir_in_default_manager as open_dir_in_default_manager;
 pub use open::{
@@ -86,11 +88,69 @@ pub struct Invocation<'a> {
     pub paste_settle_ms: Option<u32>,
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+/// Window detachment, always-on-top pinning, and host top-bar button visibility
+/// options shared by `showText` and `showImage`.
+///
+/// The host close button (`×`) is always rendered unconditionally and cannot be
+/// hidden by extensions.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BubbleWindowOpts {
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub detach: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub always_on_top: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub pinned: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub show_copy: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub show_pin: Option<bool>,
+}
+
+impl BubbleWindowOpts {
+    /// Normalizes shorthand flags so `pinned` implies `detach + always_on_top`
+    /// and `always_on_top` implies `detach`.
+    pub fn normalized(mut self) -> Self {
+        if self.pinned || self.always_on_top {
+            self.detach = true;
+        }
+        if self.pinned {
+            self.always_on_top = true;
+        }
+        self.pinned = self.always_on_top;
+        self
+    }
+
+    pub fn should_detach(&self) -> bool {
+        self.detach || self.pinned || self.always_on_top
+    }
+
+    pub fn is_always_on_top(&self) -> bool {
+        self.pinned || self.always_on_top
+    }
+
+    pub fn allow_copy_button(&self, default_visible: bool) -> bool {
+        self.show_copy.unwrap_or(default_visible)
+    }
+
+    /// Defaults to `false` on transient bubbles (opt-in via `showPin: true`),
+    /// and `true` inside detached windows so the user can toggle always-on-top
+    /// unless explicitly hidden with `showPin: false`.
+    pub fn allow_pin_button(&self, detached: bool) -> bool {
+        self.show_pin.unwrap_or(detached || self.should_detach())
+    }
+}
+
 /// What the UI must do once the action has run.
 ///
 /// Everything needing a window ends up here, because [`run`] is on a worker
 /// thread and Slint objects belong to the event loop.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Effect {
     None,
     /// Show the result. `pastable` means the window may offer click-to-paste.
@@ -99,6 +159,7 @@ pub enum Effect {
         pastable: bool,
         large: bool,
         preview: bool,
+        window: BubbleWindowOpts,
     },
     /// Show an inline SVG, base64 data URI, or local raster image card inside the floating bubble.
     ShowImage {
@@ -108,6 +169,7 @@ pub enum Effect {
         caption: String,
         width: u16,
         height: u16,
+        window: BubbleWindowOpts,
     },
     /// A tick or a cross.
     ShowStatus {
@@ -127,6 +189,7 @@ pub struct ImagePayload {
     pub caption: String,
     pub width: u16,
     pub height: u16,
+    pub window: BubbleWindowOpts,
 }
 
 #[derive(Default)]
@@ -135,6 +198,7 @@ struct PerformOutcome {
     explicit_show: bool,
     show_large: bool,
     show_preview: bool,
+    show_window: BubbleWindowOpts,
     show_image: Option<ImagePayload>,
     show_settings: bool,
     failure_status: bool,
@@ -179,7 +243,8 @@ pub enum ExecError {
 
 /// Callback invoked when JS calls `mioclip.showText(...)` so streaming responses
 /// can update the floating result bubble in real time before the script returns.
-pub type LiveShowCallback = std::sync::Arc<dyn Fn(String, bool, bool, bool) + Send + Sync>;
+pub type LiveShowCallback =
+    std::sync::Arc<dyn Fn(String, bool, bool, bool, BubbleWindowOpts) + Send + Sync>;
 
 #[derive(Clone)]
 struct ExtensionScope {
@@ -212,10 +277,16 @@ pub fn with_live_show<R>(cb: LiveShowCallback, f: impl FnOnce() -> R) -> R {
     f()
 }
 
-pub(crate) fn emit_live_show(text: String, pastable: bool, large: bool, preview: bool) {
+pub(crate) fn emit_live_show(
+    text: String,
+    pastable: bool,
+    large: bool,
+    preview: bool,
+    window: BubbleWindowOpts,
+) {
     ACTIVE_LIVE_SHOW.with(|slot| {
         if let Some(cb) = slot.borrow().as_ref() {
-            cb(text, pastable, large, preview);
+            cb(text, pastable, large, preview, window);
         }
     });
 }
@@ -322,6 +393,7 @@ pub fn run(action: &CompiledAction, inv: &Invocation<'_>) -> Result<Effect, Exec
             caption: img.caption,
             width: img.width,
             height: img.height,
+            window: img.window,
         });
     }
     match action.after {
@@ -339,6 +411,7 @@ pub fn run(action: &CompiledAction, inv: &Invocation<'_>) -> Result<Effect, Exec
                     pastable: outcome.show_preview && inv.can_paste,
                     large: outcome.show_large,
                     preview: outcome.show_preview,
+                    window: outcome.show_window,
                 }))
         }
         None => Ok(Effect::None),
@@ -410,6 +483,7 @@ fn perform(action: &CompiledAction, inv: &Invocation<'_>) -> Result<PerformOutco
                 explicit_show: out.explicit_show,
                 show_large: out.show_large,
                 show_preview: out.show_preview,
+                show_window: out.show_window,
                 show_image: out.show_image,
                 show_settings: out.show_settings,
                 failure_status: out.failure_status,
@@ -429,12 +503,14 @@ fn perform(action: &CompiledAction, inv: &Invocation<'_>) -> Result<PerformOutco
                     text,
                     large,
                     preview,
+                    window,
                     ..
                 } => Ok(PerformOutcome {
                     text: Some(text),
                     explicit_show: true,
                     show_large: large,
                     show_preview: preview,
+                    show_window: window,
                     ..Default::default()
                 }),
                 Effect::ShowImage {
@@ -444,6 +520,7 @@ fn perform(action: &CompiledAction, inv: &Invocation<'_>) -> Result<PerformOutco
                     caption,
                     width,
                     height,
+                    window,
                 } => Ok(PerformOutcome {
                     show_image: Some(ImagePayload {
                         svg,
@@ -452,6 +529,7 @@ fn perform(action: &CompiledAction, inv: &Invocation<'_>) -> Result<PerformOutco
                         caption,
                         width,
                         height,
+                        window,
                     }),
                     ..Default::default()
                 }),
@@ -567,7 +645,62 @@ mod tests {
                 pastable: false,
                 large: false,
                 preview: false,
+                window: Default::default(),
             }
         );
+    }
+
+    #[test]
+    fn bubble_window_opts_normalize_and_defaults_work() {
+        let detached = BubbleWindowOpts {
+            detach: true,
+            ..Default::default()
+        }
+        .normalized();
+        assert!(detached.should_detach());
+        assert!(!detached.is_always_on_top());
+        assert!(detached.allow_copy_button(true));
+        assert!(!detached.allow_copy_button(false));
+        assert!(detached.allow_pin_button(false));
+        assert!(detached.allow_pin_button(true));
+
+        let plain = BubbleWindowOpts::default();
+        assert!(!plain.allow_pin_button(false));
+        assert!(plain.allow_pin_button(true));
+        assert!(
+            BubbleWindowOpts {
+                show_pin: Some(true),
+                ..Default::default()
+            }
+            .allow_pin_button(false)
+        );
+        assert!(
+            !BubbleWindowOpts {
+                detach: true,
+                show_pin: Some(false),
+                ..Default::default()
+            }
+            .allow_pin_button(true)
+        );
+
+        let pinned = BubbleWindowOpts {
+            pinned: true,
+            ..Default::default()
+        }
+        .normalized();
+        assert!(pinned.should_detach());
+        assert!(pinned.is_always_on_top());
+
+        let top_only = BubbleWindowOpts {
+            always_on_top: true,
+            show_copy: Some(false),
+            show_pin: Some(false),
+            ..Default::default()
+        }
+        .normalized();
+        assert!(top_only.should_detach());
+        assert!(top_only.is_always_on_top());
+        assert!(!top_only.allow_copy_button(true));
+        assert!(!top_only.allow_pin_button(true));
     }
 }
