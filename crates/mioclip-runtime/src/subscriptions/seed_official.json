@@ -12,8 +12,8 @@
   },
   "author": "MioClip Team",
   "homepage": "https://github.com/mioclip/mioclip-rules",
-  "version": "1.3.1",
-  "updatedAt": "2026-12-24T10:48:00Z",
+  "version": "1.3.2",
+  "updatedAt": "2026-12-24T10:52:00Z",
   "minAppVersion": "0.1.0",
   "ttlSec": 43200,
   "rules": [
@@ -344,7 +344,6 @@
           "hidden",
           "custom"
         ],
-        "clientAreaOnly": true,
         "clientInsets": {
           "top": 40
         }

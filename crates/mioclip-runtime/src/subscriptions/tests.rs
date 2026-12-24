@@ -20,12 +20,12 @@ fn seed_official_manifest_parses_cleanly_with_zero_incompatibilities() {
     let manifest = &mgr.manifests[OFFICIAL_SUBSCRIPTION_ID];
     #[cfg(target_os = "linux")]
     {
-        assert_eq!(manifest.version, "1.3.1");
+        assert_eq!(manifest.version, "1.3.2");
         assert!(manifest.items.is_empty());
     }
     #[cfg(target_os = "macos")]
     {
-        assert_eq!(manifest.version, "1.3.1");
+        assert_eq!(manifest.version, "1.3.2");
         assert_eq!(manifest.items.len(), 5);
         assert!(manifest.items.iter().all(|i| i.status
             == mioclip_core::manifest::RuleSupportStatus::Supported
@@ -97,6 +97,7 @@ fn seed_official_manifest_parses_cleanly_with_zero_incompatibilities() {
                 .editable_cursors
                 .contains(&mioclip_core::manifest::CursorKind::Custom)
         );
+        assert!(!wt_profile.client_area_only);
         let wt_policy = compiled.action_policy_for_process("windowsterminal.exe");
         assert_eq!(
             wt_policy.copy_shortcut,
@@ -134,7 +135,7 @@ fn seed_official_manifest_macos_rules_compile_and_match() {
         RulePlatform::Macos,
     )
     .expect("seed_official.json should parse cleanly for macOS");
-    assert_eq!(parsed.version, "1.3.1");
+    assert_eq!(parsed.version, "1.3.2");
     assert_eq!(parsed.items.len(), 5);
     assert!(
         parsed
@@ -337,7 +338,7 @@ fn seed_upgrade_replaces_older_cached_official_and_blocks_remote_downgrade() {
 
     let mut mgr = SubscriptionManager::load_in(Some(dir.clone()));
     let manifest = &mgr.manifests[OFFICIAL_SUBSCRIPTION_ID];
-    assert_eq!(manifest.version, "1.3.1");
+    assert_eq!(manifest.version, "1.3.2");
     #[cfg(windows)]
     {
         assert!(manifest.items.iter().any(|i| i.id == "fork-git-client"));
@@ -363,7 +364,7 @@ fn seed_upgrade_replaces_older_cached_official_and_blocks_remote_downgrade() {
     }]);
 
     let after = SubscriptionManager::load_in(Some(dir.clone()));
-    assert_eq!(after.manifests[OFFICIAL_SUBSCRIPTION_ID].version, "1.3.1");
+    assert_eq!(after.manifests[OFFICIAL_SUBSCRIPTION_ID].version, "1.3.2");
     #[cfg(windows)]
     assert!(
         after.manifests[OFFICIAL_SUBSCRIPTION_ID]
