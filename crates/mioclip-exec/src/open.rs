@@ -64,15 +64,66 @@ pub fn url(target: &str) -> Result<(), crate::ExecError> {
         return Err(crate::ExecError::OpenFailed(String::new()));
     }
     let normalized = mioclip_ext::detect::normalize_url(target);
+    let arg = if normalized.starts_with('-') {
+        safe_open_arg(Path::new(&normalized))
+            .to_string_lossy()
+            .into_owned()
+    } else {
+        normalized.clone()
+    };
     #[cfg(target_os = "macos")]
     let program = "open";
     #[cfg(not(target_os = "macos"))]
     let program = "xdg-open";
-    std::process::Command::new(program)
-        .arg(&normalized)
+    let mut child = std::process::Command::new(program)
+        .arg(&arg)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .spawn()
-        .map(|_| ())
-        .map_err(|_| crate::ExecError::OpenFailed(normalized))
+        .map_err(|_| crate::ExecError::OpenFailed(normalized))?;
+    let _ = std::thread::Builder::new()
+        .name("reap-open-url".to_string())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+    Ok(())
+}
+
+#[allow(dead_code)]
+fn is_macos_package_bundle(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "app"
+                    | "bundle"
+                    | "pkg"
+                    | "framework"
+                    | "kext"
+                    | "plugin"
+                    | "prefpane"
+                    | "xpc"
+                    | "xcodeproj"
+                    | "xcworkspace"
+            )
+        })
+}
+
+#[allow(dead_code)]
+fn macos_reveal_uses_flag_r(path: &Path, is_file: bool) -> bool {
+    is_file || is_macos_package_bundle(path)
+}
+
+#[allow(dead_code)]
+fn safe_open_arg(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if path.is_relative() && raw.starts_with('-') {
+        Path::new(".").join(path)
+    } else {
+        path.to_path_buf()
+    }
 }
 
 fn clean_path_input(raw: &str) -> &str {
@@ -415,25 +466,57 @@ fn open_path_blocking(path: &Path) {
     let program = "open";
     #[cfg(not(target_os = "macos"))]
     let program = "xdg-open";
-    if let Err(err) = std::process::Command::new(program).arg(path).spawn() {
-        tracing::warn!(
-            "打开路径失败: program={program} path={} err={err}",
-            path.display()
-        );
+    let arg = safe_open_arg(path);
+    match std::process::Command::new(program)
+        .arg(&arg)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+    {
+        Ok(status) if status.success() => {}
+        Ok(status) => {
+            tracing::warn!(
+                "打开路径退出异常: program={program} path={} status={status}",
+                path.display()
+            );
+        }
+        Err(err) => {
+            tracing::warn!(
+                "打开路径失败: program={program} path={} err={err}",
+                path.display()
+            );
+        }
     }
 }
 
 #[cfg(target_os = "macos")]
 fn reveal_in_default_manager_blocking(path: &Path) {
     let mut cmd = std::process::Command::new("open");
-    if path.is_file() {
+    if macos_reveal_uses_flag_r(path, path.is_file()) {
         cmd.arg("-R");
     }
-    if let Err(err) = cmd.arg(path).spawn() {
-        tracing::warn!(
-            "Finder 打开/定位路径失败: path={} err={err}",
-            path.display()
-        );
+    let arg = safe_open_arg(path);
+    match cmd
+        .arg(&arg)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+    {
+        Ok(status) if status.success() => {}
+        Ok(status) => {
+            tracing::warn!(
+                "Finder 打开/定位路径退出异常: path={} status={status}",
+                path.display()
+            );
+        }
+        Err(err) => {
+            tracing::warn!(
+                "Finder 打开/定位路径失败: path={} err={err}",
+                path.display()
+            );
+        }
     }
 }
 
@@ -542,7 +625,10 @@ pub fn reveal_in_default_manager(target: &str) -> bool {
 mod tests {
     #[cfg(windows)]
     use super::normalize_path_for_shell;
-    use super::{extract_exe_from_shell_command, file_uri_from_path, resolve_existing_path};
+    use super::{
+        extract_exe_from_shell_command, file_uri_from_path, is_macos_package_bundle,
+        macos_reveal_uses_flag_r, resolve_existing_path, safe_open_arg,
+    };
     use std::path::Path;
     #[cfg(windows)]
     use std::path::PathBuf;
@@ -601,6 +687,36 @@ mod tests {
         assert_eq!(
             file_uri_from_path(Path::new("/home/user/my docs/中文.txt")),
             "file:///home/user/my%20docs/%E4%B8%AD%E6%96%87.txt"
+        );
+    }
+
+    #[test]
+    fn test_macos_bundle_reveal_and_safe_open_arg() {
+        assert!(is_macos_package_bundle(Path::new(
+            "/Applications/Safari.app"
+        )));
+        assert!(is_macos_package_bundle(Path::new("/tmp/Demo.APP")));
+        assert!(is_macos_package_bundle(Path::new("/tmp/Installer.pkg")));
+        assert!(!is_macos_package_bundle(Path::new("/tmp/folder")));
+
+        assert!(macos_reveal_uses_flag_r(
+            Path::new("/Applications/Safari.app"),
+            false
+        ));
+        assert!(macos_reveal_uses_flag_r(Path::new("/tmp/notes.txt"), true));
+        assert!(!macos_reveal_uses_flag_r(Path::new("/tmp/folder"), false));
+
+        assert_eq!(
+            safe_open_arg(Path::new("-flag.txt")),
+            Path::new("./-flag.txt")
+        );
+        assert_eq!(
+            safe_open_arg(Path::new("normal.txt")),
+            Path::new("normal.txt")
+        );
+        assert_eq!(
+            safe_open_arg(Path::new("/tmp/-flag.txt")),
+            Path::new("/tmp/-flag.txt")
         );
     }
 }

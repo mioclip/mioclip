@@ -2193,6 +2193,25 @@ impl Future for WaitEventFuture<'_> {
 static EVENT_WAITER: EventWaiter = EventWaiter::new();
 
 #[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
+#[allow(dead_code)]
+fn macos_choose_file_script(filters: &str) -> String {
+    let exts: Vec<String> = parse_filter_extensions(filters)
+        .into_iter()
+        .filter(|e| !e.eq_ignore_ascii_case("exe"))
+        .filter(|e| !e.is_empty() && e.chars().all(|c| c.is_ascii_alphanumeric()))
+        .collect();
+    if exts.is_empty() {
+        return "POSIX path of (choose file)".to_owned();
+    }
+    let list = exts
+        .into_iter()
+        .map(|e| format!("\"{e}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("POSIX path of (choose file of type {{{list}}})")
+}
+
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
 pub(crate) fn parse_filter_extensions(filters: &str) -> Vec<String> {
     let raw: Vec<String> = serde_json::from_str::<Vec<String>>(filters)
         .unwrap_or_else(|_| filters.split(',').map(str::to_owned).collect());
@@ -2958,10 +2977,10 @@ impl AppBackend for LiveBackend {
             }
             #[cfg(target_os = "macos")]
             {
-                let _ = filters;
-                blocking(|| {
+                blocking(move || {
+                    let script = macos_choose_file_script(&filters);
                     let out = std::process::Command::new("osascript")
-                        .args(["-e", "POSIX path of (choose file)"])
+                        .args(["-e", &script])
                         .output()
                         .ok()?;
                     if !out.status.success() {
@@ -4064,5 +4083,25 @@ if ([System.Windows.Forms.Clipboard]::ContainsFileDropList()) {
         assert!(svg_ok, "expected 480x480 rasterized SVG + PNG on clipboard");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn macos_choose_file_script_filters_safely() {
+        assert_eq!(
+            super::macos_choose_file_script(""),
+            "POSIX path of (choose file)"
+        );
+        assert_eq!(
+            super::macos_choose_file_script("exe"),
+            "POSIX path of (choose file)"
+        );
+        assert_eq!(
+            super::macos_choose_file_script("json,yaml,exe"),
+            r#"POSIX path of (choose file of type {"json", "yaml"})"#
+        );
+        assert_eq!(
+            super::macos_choose_file_script(r#"["png", "bad\"inject"]"#),
+            r#"POSIX path of (choose file of type {"png"})"#
+        );
     }
 }

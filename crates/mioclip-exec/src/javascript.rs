@@ -933,6 +933,8 @@ pub(super) fn run_outcome(
                     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
                     command.creation_flags(CREATE_NO_WINDOW);
                 }
+                #[cfg(not(windows))]
+                crate::shell::apply_unix_path(&mut command);
 
                 if let Ok(args_list) = serde_json::from_str::<Vec<String>>(&args_json) {
                     tracing::info!(cmd = %cmd, args_count = args_list.len(), "executing subprocess from JS");
@@ -1046,7 +1048,16 @@ pub(super) fn run_outcome(
                 #[cfg(windows)]
                 let show_window = parse_show_window(&opts_json);
                 let stdin_text = parse_stdin(&opts_json);
-                let mut command = Command::new(&cmd);
+                let args_list: Vec<String> =
+                    serde_json::from_str::<Vec<String>>(&args_json).unwrap_or_default();
+                #[cfg(target_os = "macos")]
+                let (program, resolved_args) = {
+                    let is_app_dir = Path::new(cmd.trim_end_matches('/')).is_dir();
+                    resolve_macos_spawn_command(&cmd, &args_list, is_app_dir)
+                };
+                #[cfg(not(target_os = "macos"))]
+                let (program, resolved_args) = (cmd.clone(), args_list);
+                let mut command = Command::new(&program);
                 if let Some(cwd) = parse_cwd(&opts_json) {
                     command.current_dir(cwd);
                 }
@@ -1069,24 +1080,42 @@ pub(super) fn run_outcome(
                         CREATE_NO_WINDOW
                     });
                 }
+                #[cfg(not(windows))]
+                crate::shell::apply_unix_path(&mut command);
 
-            if let Ok(args_list) = serde_json::from_str::<Vec<String>>(&args_json) {
-                tracing::info!(cmd = %cmd, args_count = args_list.len(), "spawning detached process from JS");
-                tracing::trace!(cmd = %cmd, args = ?args_list, "spawn arguments");
-                command.args(args_list);
+            if !resolved_args.is_empty() {
+                tracing::info!(cmd = %program, args_count = resolved_args.len(), "spawning detached process from JS");
+                tracing::trace!(cmd = %program, args = ?resolved_args, "spawn arguments");
+                command.args(&resolved_args);
             } else {
-                tracing::info!(cmd = %cmd, "spawning detached process from JS");
+                tracing::info!(cmd = %program, "spawning detached process from JS");
             }
 
             allow_foreground_process();
             match command.spawn() {
                 Ok(mut child) => {
                     let pid = child.id();
-                    if let (Some(text), Some(mut stdin)) = (stdin_text, child.stdin.take()) {
-                        std::thread::spawn(move || {
-                            use std::io::Write;
-                            let _ = stdin.write_all(text.as_bytes());
-                        });
+                    #[cfg(windows)]
+                    {
+                        if let (Some(text), Some(mut stdin)) = (stdin_text, child.stdin.take()) {
+                            std::thread::spawn(move || {
+                                use std::io::Write;
+                                let _ = stdin.write_all(text.as_bytes());
+                            });
+                        }
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        let stdin_opt = child.stdin.take();
+                        let _ = std::thread::Builder::new()
+                            .name("reap-js-spawn".to_string())
+                            .spawn(move || {
+                                if let (Some(text), Some(mut stdin)) = (stdin_text, stdin_opt) {
+                                    use std::io::Write;
+                                    let _ = stdin.write_all(text.as_bytes());
+                                }
+                                let _ = child.wait();
+                            });
                     }
                     serde_json::json!({
                         "ok": true,
@@ -1096,7 +1125,7 @@ pub(super) fn run_outcome(
                     .to_string()
                 }
                 Err(e) => {
-                    tracing::warn!(cmd = %cmd, error = %e, "failed to spawn detached process from JS");
+                    tracing::warn!(cmd = %program, error = %e, "failed to spawn detached process from JS");
                     serde_json::json!({
                         "ok": false,
                         "pid": 0,
@@ -2286,6 +2315,26 @@ fn parse_stdin(opts_json: &str) -> Option<String> {
         return None;
     };
     val.get("stdin").and_then(|v| v.as_str()).map(str::to_owned)
+}
+
+#[allow(dead_code)]
+fn resolve_macos_spawn_command(
+    cmd: &str,
+    args: &[String],
+    is_app_bundle_dir: bool,
+) -> (String, Vec<String>) {
+    let trimmed = cmd.trim_end_matches('/');
+    if is_app_bundle_dir && trimmed.to_ascii_lowercase().ends_with(".app") {
+        let mut out = Vec::with_capacity(args.len() + 3);
+        out.push("-a".to_owned());
+        out.push(trimmed.to_owned());
+        if !args.is_empty() {
+            out.push("--args".to_owned());
+            out.extend(args.iter().cloned());
+        }
+        return ("open".to_owned(), out);
+    }
+    (cmd.to_owned(), args.to_vec())
 }
 
 fn parse_cwd(opts_json: &str) -> Option<String> {
@@ -3689,5 +3738,39 @@ return JSON.stringify({ states, readyState: xhr.readyState, hasGlobal: typeof XM
         if let Some(parent) = log_path.parent() {
             let _ = std::fs::remove_dir_all(parent);
         }
+    }
+}
+
+#[cfg(test)]
+mod cross_platform_tests {
+    use super::resolve_macos_spawn_command;
+
+    #[test]
+    fn macos_spawn_uses_open_for_app_bundles() {
+        let (prog, args) = resolve_macos_spawn_command("/Applications/Bob.app/", &[], true);
+        assert_eq!(prog, "open");
+        assert_eq!(args, vec!["-a", "/Applications/Bob.app"]);
+
+        let (prog, args) = resolve_macos_spawn_command(
+            "/Applications/Demo.app",
+            &["--translate".into(), "hi".into()],
+            true,
+        );
+        assert_eq!(prog, "open");
+        assert_eq!(
+            args,
+            vec![
+                "-a",
+                "/Applications/Demo.app",
+                "--args",
+                "--translate",
+                "hi"
+            ]
+        );
+
+        let (prog, args) =
+            resolve_macos_spawn_command("/opt/homebrew/bin/jq", &[".".into()], false);
+        assert_eq!(prog, "/opt/homebrew/bin/jq");
+        assert_eq!(args, vec!["."]);
     }
 }

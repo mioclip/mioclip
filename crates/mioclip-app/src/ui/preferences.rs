@@ -482,7 +482,20 @@ where
                         move || {
                             setting_row(
                                 move || t_owned("登录时启动"),
-                                move || t_owned("登录 Windows 时自动启动 MioClip。"),
+                                move || {
+                                    #[cfg(target_os = "macos")]
+                                    {
+                                        t_owned("登录 macOS 时自动启动 MioClip。")
+                                    }
+                                    #[cfg(target_os = "linux")]
+                                    {
+                                        t_owned("登录系统时自动启动 MioClip。")
+                                    }
+                                    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+                                    {
+                                        t_owned("登录 Windows 时自动启动 MioClip。")
+                                    }
+                                },
                                 move || login_enabled.get(),
                                 move |next| {
                                     if login_busy.get_untracked() {

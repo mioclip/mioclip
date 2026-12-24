@@ -51,6 +51,8 @@ pub(super) fn run(
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         command.creation_flags(CREATE_NO_WINDOW);
     }
+    #[cfg(not(windows))]
+    apply_unix_path(&mut command);
 
     // The variable set is PopClip's documented one, minus the values that
     // cannot exist here (HTML/RTF are macOS capture tiers). Present but empty
@@ -168,6 +170,69 @@ pub(super) fn run(
     let text = String::from_utf8_lossy(&stdout);
     let trimmed = text.trim();
     Ok((!trimmed.is_empty()).then(|| trimmed.to_string()))
+}
+
+#[allow(dead_code)]
+pub(crate) fn augmented_unix_path(
+    existing: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+    is_macos: bool,
+) -> std::ffi::OsString {
+    let mut entries: Vec<String> = Vec::new();
+    let mut push_unique = |raw: &str| {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && !entries.iter().any(|e| e == trimmed) {
+            entries.push(trimmed.to_owned());
+        }
+    };
+
+    if let Some(existing) = existing {
+        for part in existing.to_string_lossy().split(':') {
+            push_unique(part);
+        }
+    }
+
+    let home_bin = home
+        .map(|h| h.to_string_lossy())
+        .map(|h| h.trim_end_matches('/').to_owned())
+        .filter(|h| !h.is_empty())
+        .map(|h| format!("{h}/.local/bin"));
+
+    if is_macos {
+        for dir in [
+            "/opt/homebrew/bin",
+            "/opt/homebrew/sbin",
+            "/usr/local/bin",
+            "/usr/local/sbin",
+        ] {
+            push_unique(dir);
+        }
+        if let Some(ref hb) = home_bin {
+            push_unique(hb);
+        }
+        for dir in ["/usr/bin", "/bin", "/usr/sbin", "/sbin"] {
+            push_unique(dir);
+        }
+    } else {
+        push_unique("/usr/local/bin");
+        if let Some(ref hb) = home_bin {
+            push_unique(hb);
+        }
+        push_unique("/usr/bin");
+        push_unique("/bin");
+    }
+
+    std::ffi::OsString::from(entries.join(":"))
+}
+
+#[cfg(not(windows))]
+pub(crate) fn apply_unix_path(command: &mut Command) {
+    let path = augmented_unix_path(
+        std::env::var_os("PATH").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+        cfg!(target_os = "macos"),
+    );
+    command.env("PATH", path);
 }
 
 fn is_posix_shell(lower: &str) -> bool {
@@ -526,5 +591,50 @@ mod tests {
         if let Some(parent) = log_path.parent() {
             let _ = std::fs::remove_dir_all(parent);
         }
+    }
+
+    #[test]
+    fn augmented_unix_path_adds_homebrew_and_local_bin_without_dupes() {
+        let mac = augmented_unix_path(
+            Some(std::ffi::OsStr::new("/usr/bin:/bin:/usr/sbin:/sbin")),
+            Some(std::ffi::OsStr::new("/Users/demo")),
+            true,
+        );
+        let mac_s = mac.to_string_lossy();
+        assert_eq!(
+            mac_s,
+            "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/local/sbin:/Users/demo/.local/bin"
+        );
+
+        let mac_existing = augmented_unix_path(
+            Some(std::ffi::OsStr::new(
+                "/opt/homebrew/bin:/usr/bin:/opt/homebrew/bin",
+            )),
+            None,
+            true,
+        );
+        assert!(
+            mac_existing
+                .to_string_lossy()
+                .starts_with("/opt/homebrew/bin:/usr/bin:")
+        );
+        assert_eq!(
+            mac_existing
+                .to_string_lossy()
+                .split(':')
+                .filter(|p| *p == "/opt/homebrew/bin")
+                .count(),
+            1
+        );
+
+        let linux = augmented_unix_path(
+            Some(std::ffi::OsStr::new("/usr/bin")),
+            Some(std::ffi::OsStr::new("/home/demo")),
+            false,
+        );
+        assert_eq!(
+            linux.to_string_lossy(),
+            "/usr/bin:/usr/local/bin:/home/demo/.local/bin:/bin"
+        );
     }
 }

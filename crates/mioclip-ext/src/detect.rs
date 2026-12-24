@@ -184,9 +184,9 @@ fn starts_with_ci(s: &str, prefix: &str) -> bool {
 }
 
 /// Checks whether the target already has an explicit scheme (e.g. `https://`, `mailto:`, `tel:`, `vscode://`)
-/// or represents a local/UNC path (e.g. `C:\...`, `C:/...`, `\\server\share`).
+/// or represents a local/UNC path (e.g. `C:\...`, `C:/...`, `\\server\share`, `/Users/...`).
 pub(crate) fn has_scheme_or_path(target: &str) -> bool {
-    if target.starts_with('\\') || target.starts_with("//") {
+    if target.starts_with('/') || target.starts_with('\\') || target.starts_with("//") {
         return true;
     }
 
@@ -256,19 +256,25 @@ pub fn is_only_url(text: &str) -> bool {
 
 /// Expand a path the way a shell would, without touching the filesystem.
 ///
-/// Handles the two spellings Windows users actually type — `%VAR%` and a
-/// leading `~` — plus `.`/`..` segments. Purely lexical, so it is testable and
-/// gives the same answer for paths that do not exist.
+/// Handles `%VAR%`, `${VAR}`, `$VAR`, and a leading `~` — plus `.`/`..` segments.
+/// Purely lexical, so it is testable and gives the same answer for paths that do not exist.
 pub fn expand_path(raw: &str) -> String {
     let trimmed = raw.trim_matches('"');
 
-    let mut expanded = expand_env_vars(trimmed);
+    let expanded_pct = expand_env_vars(trimmed);
+    let mut expanded = expand_dollar_vars(&expanded_pct);
 
     if expanded == "~" || expanded.starts_with("~/") || expanded.starts_with("~\\") {
+        #[cfg(windows)]
         let home = std::env::var("USERPROFILE")
             .ok()
             .filter(|v| !v.is_empty())
             .or_else(|| std::env::var("HOME").ok().filter(|v| !v.is_empty()));
+        #[cfg(not(windows))]
+        let home = std::env::var("HOME")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .or_else(|| std::env::var("USERPROFILE").ok().filter(|v| !v.is_empty()));
         if let Some(home) = home {
             let rest = expanded[1..].trim_start_matches(['/', '\\']);
             expanded = if rest.is_empty() {
@@ -280,6 +286,60 @@ pub fn expand_path(raw: &str) -> String {
     }
 
     collapse_dot_segments(&expanded)
+}
+
+fn is_valid_var_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Replace `${NAME}` and `$NAME` with the environment variable's value.
+/// Undefined placeholders are preserved verbatim.
+fn expand_dollar_vars(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'$' && i + 1 < bytes.len() {
+            if bytes[i + 1] == b'{' {
+                if let Some(rel_end) = input[i + 2..].find('}') {
+                    let var_name = &input[i + 2..i + 2 + rel_end];
+                    if is_valid_var_name(var_name)
+                        && let Ok(val) = std::env::var(var_name)
+                        && !val.is_empty()
+                    {
+                        out.push_str(&val);
+                        i += 2 + rel_end + 1;
+                        continue;
+                    }
+                }
+            } else if bytes[i + 1].is_ascii_alphabetic() || bytes[i + 1] == b'_' {
+                let start = i + 1;
+                let mut end = start + 1;
+                while end < bytes.len()
+                    && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_')
+                {
+                    end += 1;
+                }
+                let var_name = &input[start..end];
+                if let Ok(val) = std::env::var(var_name)
+                    && !val.is_empty()
+                {
+                    out.push_str(&val);
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 /// Replace `%NAME%` with the environment variable's value.
@@ -656,13 +716,18 @@ mod tests {
             "obsidian://open?vault=work"
         );
 
-        // Windows local and UNC paths
+        // Windows local, UNC, and POSIX absolute paths
         assert_eq!(normalize_url(r"C:\Users\a\b.txt"), r"C:\Users\a\b.txt");
         assert_eq!(normalize_url("C:/Users/a/b.txt"), "C:/Users/a/b.txt");
         assert_eq!(
             normalize_url(r"\\server\share\doc.pdf"),
             r"\\server\share\doc.pdf"
         );
+        assert_eq!(
+            normalize_url("/Users/demo/site.com/file.html"),
+            "/Users/demo/site.com/file.html"
+        );
+        assert_eq!(normalize_url("/tmp/preview.html"), "/tmp/preview.html");
 
         // Plain words or non-URLs
         assert_eq!(normalize_url("readme.md"), "readme.md");
@@ -693,5 +758,20 @@ mod tests {
             "https://localhost:8080"
         );
         assert_eq!(normalize_validated_url("vscode://clone"), "vscode://clone");
+    }
+
+    #[test]
+    fn expand_path_supports_posix_and_windows_env_vars() {
+        let var = format!("MIOCLIP_EXT_TEST_VAR_{}", std::process::id());
+        // SAFETY: unique process-scoped test env var.
+        unsafe { std::env::set_var(&var, "/opt/demo") };
+        assert_eq!(expand_path(&format!("${var}/sub")), "/opt/demo/sub");
+        assert_eq!(expand_path(&format!("${{{var}}}/sub")), "/opt/demo/sub");
+        assert_eq!(expand_path(&format!("%{var}%/sub")), "/opt/demo/sub");
+        assert_eq!(
+            expand_path("$MIOCLIP_NO_SUCH_VAR_123/file"),
+            "$MIOCLIP_NO_SUCH_VAR_123/file"
+        );
+        unsafe { std::env::remove_var(&var) };
     }
 }

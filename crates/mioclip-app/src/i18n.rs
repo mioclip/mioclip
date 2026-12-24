@@ -138,6 +138,8 @@ fn translate_en(key: &str) -> Option<&'static str> {
         "全局快捷键" => "Global shortcut",
         "登录时启动" => "Launch at login",
         "登录 Windows 时自动启动 MioClip。" => "Start MioClip when you sign in to Windows.",
+        "登录 macOS 时自动启动 MioClip。" => "Start MioClip when you sign in to macOS.",
+        "登录系统时自动启动 MioClip。" => "Start MioClip when you sign in.",
         "系统与快捷键" => "System and shortcuts",
         "应用" => "Apply",
         "保存失败" => "Could not save settings",
