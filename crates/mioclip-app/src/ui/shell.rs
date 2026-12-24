@@ -47,7 +47,10 @@ use crate::{
         sidebar::{PAGES, sidebar, tray_icon},
         startup_hud::{StartupHudState, startup_hud_window},
         statistics::statistics_page,
-        surface::{WindowMaterial, text_muted, text_primary, ui_page_transition},
+        surface::{
+            WindowMaterial, effective_material, is_windows_acrylic, text_muted, text_primary,
+            ui_page_transition,
+        },
         theme::apply_appearance,
     },
     updater::{UpdateDriver, UpdatePhase, UpdatePriority, UpdaterController, wall_clock_ms},
@@ -872,14 +875,24 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
                 return;
             }
 
-            let uri = if trimmed.starts_with("file://") {
-                trimmed.clone()
+            let (uri, match_target) = if trimmed.starts_with("file://") {
+                let decoded = url::Url::parse(&trimmed)
+                    .ok()
+                    .and_then(|u| u.to_file_path().ok())
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| trimmed.clone());
+                (trimmed.clone(), decoded)
             } else {
-                url::Url::from_file_path(&trimmed)
+                let u = url::Url::from_file_path(&trimmed)
                     .map(|u| u.to_string())
-                    .unwrap_or_else(|_| trimmed.clone())
+                    .unwrap_or_else(|_| trimmed.clone());
+                (u, trimmed.clone())
             };
-            let lower = uri.to_ascii_lowercase();
+            let lower = match_target
+                .split('?')
+                .next()
+                .unwrap_or(&match_target)
+                .to_ascii_lowercase();
             if lower.ends_with(".miocliprules") || lower.ends_with(".json") {
                 tab.set(2);
                 show_route();
@@ -1055,6 +1068,39 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
                         route_si(arg);
                     }
                     show_si();
+                }
+            }
+        });
+
+        // Listen to OS URL-scheme opens (e.g. macOS Launch Services `mioclip://` Apple Events).
+        let route_url = route_link_or_path.clone();
+        let show_url = show_main.clone();
+        spawn(async move {
+            loop {
+                let url = next_url_scheme_open().await;
+                if !url.trim().is_empty() {
+                    route_url(url);
+                    show_url();
+                }
+            }
+        });
+
+        // Listen to OS file-open events (e.g. macOS Finder double-click / Open With).
+        let route_files = route_link_or_path.clone();
+        let show_files = show_main.clone();
+        spawn(async move {
+            loop {
+                let files = next_open_files().await;
+                let mut handled = false;
+                for path in files {
+                    let s = path.to_string_lossy().into_owned();
+                    if !s.trim().is_empty() {
+                        route_files(s);
+                        handled = true;
+                    }
+                }
+                if handled {
+                    show_files();
                 }
             }
         });
@@ -2390,12 +2436,14 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
                 .min_h(px(0.0))
                 .flex_row()
                 .on_key_down(move |ev: &nsh_core::keyboard::KeyEvent| {
+                    #[cfg(target_os = "macos")]
+                    let primary_only = ev.modifiers.cmd && !ev.modifiers.ctrl && !ev.modifiers.alt;
+                    #[cfg(not(target_os = "macos"))]
+                    let primary_only = ev.modifiers.ctrl && !ev.modifiers.alt && !ev.modifiers.cmd;
                     if tab.get_untracked() != 1
                         || open_ext_settings.get_untracked().is_some()
                         || diag_log.open.get_untracked()
-                        || !ev.modifiers.ctrl
-                        || ev.modifiers.alt
-                        || ev.modifiers.cmd
+                        || !primary_only
                     {
                         return;
                     }
@@ -2414,19 +2462,17 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
                         ch_root_key("undoLayout", "", true);
                     }
                 })
-                .bg(
-                    move || match snapshot.with(|s| WindowMaterial::parse(&s.material)) {
-                        WindowMaterial::None => theme().background,
-                        WindowMaterial::Hud => AdaptiveColor::new(
-                            rgb(0xF4F5F7).opacity(0.48),
-                            rgb(0x1A1A1E).opacity(0.48),
-                        ),
-                        WindowMaterial::Window => AdaptiveColor::new(
-                            rgb(0xFFFFFF).opacity(0.0),
-                            rgb(0x000000).opacity(0.0),
-                        ),
-                    },
-                )
+                .bg(move || {
+                    let eff =
+                        effective_material(snapshot.with(|s| WindowMaterial::parse(&s.material)));
+                    if eff == WindowMaterial::None {
+                        theme().background
+                    } else if is_windows_acrylic(eff) {
+                        AdaptiveColor::new(rgb(0xF4F5F7).opacity(0.48), rgb(0x1A1A1E).opacity(0.48))
+                    } else {
+                        AdaptiveColor::new(rgb(0xFFFFFF).opacity(0.0), rgb(0x000000).opacity(0.0))
+                    }
+                })
                 .on_file_drop({
                     let idr = inst_drop.clone();
                     let sdr = sub_drop.clone();
@@ -2531,7 +2577,7 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
             let mut attrs = WindowAttributes::for_kind(WindowKind::Normal);
             attrs.close_on_press = Some(false);
             attrs.min_size = Some(Some(size(px(760.0), px(500.0))));
-            attrs.backdrop = Some(mat.to_backdrop());
+            attrs.backdrop = Some(effective_material(mat).to_backdrop());
             let mut tb = TitleBarOptions::default();
             tb.style = TitleBarStyle::Hidden;
             tb.height = Some(px((42.0 * sc).round()));

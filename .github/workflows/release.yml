@@ -17,7 +17,7 @@ env:
   CARGO_PROFILE_RELEASE_STRIP: "symbols"
 
 jobs:
-  windows:
+  build-windows-x64:
     name: Windows (x64)
     runs-on: windows-latest
     defaults:
@@ -95,47 +95,191 @@ jobs:
             Write-Host 'Inno Setup already installed'
           }
 
+      - name: Run workspace tests
+        run: cargo test --workspace
+
       - name: Build slim release binary and Windows packages
         run: pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/package-windows.ps1
 
-      - name: Sign release manifest
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-windows-x64
+          path: |
+            release/*.exe
+            release/*.zip
+          if-no-files-found: error
+          retention-days: 3
+
+  build-macos-arm64:
+    name: macOS (arm64)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Verify tag and manifest versions match
         if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          VERSION="$(jq -r .version nsh.json)"
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          if [ "$TAG_VERSION" != "$VERSION" ]; then
+            echo "Tag version $TAG_VERSION does not match nsh.json version $VERSION" >&2
+            exit 1
+          fi
+
+      - name: Setup Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          target: aarch64-apple-darwin
+
+      - name: Cache Cargo build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: .
+          shared-key: "mioclip-release-macos-arm64"
+          cache-all-crates: true
+          cache-on-failure: true
+
+      - name: Run workspace tests
+        shell: bash
+        run: cargo test --workspace
+
+      - name: Build and package macOS arm64 bundle, DMG, and updater tarball
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="$(jq -r .version nsh.json)"
+          bash scripts/package-macos.sh --version "$VERSION" --target aarch64-apple-darwin
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-macos-arm64
+          path: |
+            release/MioClip-*-macos-aarch64.tar.gz
+            release/MioClip-*-macos-arm64.dmg
+          if-no-files-found: error
+          retention-days: 3
+
+  publish-release:
+    name: Manifest & Release
+    needs: [build-windows-x64, build-macos-arm64]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Download built artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Setup nsh CLI
+        uses: native-shell/setup-nsh@v1
+        with:
+          version: ${{ env.NSH_VERSION }}
+
+      - name: Generate signed release manifest and checksums
+        shell: bash
         env:
           SIGNING_KEY: ${{ secrets.NSH_UPDATER_PRIVATE_KEY }}
         run: |
-          if (!$env:SIGNING_KEY) { throw 'Missing NSH_UPDATER_PRIVATE_KEY' }
-          $config = Get-Content -Raw nsh.json | ConvertFrom-Json
-          $key = Join-Path $env:RUNNER_TEMP 'mioclip.secret'
-          $notesDir = Join-Path $env:RUNNER_TEMP 'mioclip-notes'
-          $archive = "$($config.name)-$($config.version)-windows-x86_64.zip"
-          pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/extract-release-notes.ps1 -Version $config.version -OutDir $notesDir
-          if ($LASTEXITCODE) { throw 'Failed to extract release notes' }
-          $notesEn = Join-Path $notesDir 'notes.en.md'
-          $notesZh = Join-Path $notesDir 'notes.zh-CN.md'
-          try {
-            Set-Content -LiteralPath $key -Value $env:SIGNING_KEY.Trim() -Encoding ascii -NoNewline
-            nsh update-manifest "release/$archive" --entry . --key $key --notes $notesEn --notes "zh-CN=$notesZh" -o release
-            if ($LASTEXITCODE) { throw 'Signing failed' }
-          } finally { Remove-Item -LiteralPath $key -Force -ErrorAction SilentlyContinue }
-          if (!(Test-Path release/latest.json.sig)) { throw 'Missing latest.json.sig' }
-          if (!(Test-Path release/notes.zh-CN.md)) { throw 'Missing release/notes.zh-CN.md' }
-          $manifest = Get-Content -Raw release/latest.json | ConvertFrom-Json
-          if ($manifest.platforms.'windows-x86_64'.url -cne $archive) { throw 'Expected a relative archive URL' }
-          if ([string]::IsNullOrWhiteSpace($manifest.notes)) { throw 'Missing release notes in latest.json' }
-          if (!$manifest.localizedNotes.'zh-CN' -or [string]::IsNullOrWhiteSpace($manifest.localizedNotes.'zh-CN'.url)) { throw 'Missing zh-CN localizedNotes in latest.json' }
-          Copy-Item -LiteralPath (Join-Path $notesDir 'release-body.md') -Destination release/RELEASE_NOTES.md -Force
-          Get-FileHash release/*.zip,release/*.exe -Algorithm SHA256 | ForEach-Object { "$($_.Hash.ToLowerInvariant())  $(Split-Path $_.Path -Leaf)" } | Set-Content release/SHA256SUMS.txt -Encoding ascii
+          set -euo pipefail
+          VERSION="$(jq -r .version nsh.json)"
+          NAME="$(jq -r .name nsh.json)"
+          WIN_ARCHIVE="${NAME}-${VERSION}-windows-x86_64.zip"
+          MAC_ARCHIVE="${NAME}-${VERSION}-macos-aarch64.tar.gz"
+          NOTES_DIR="${RUNNER_TEMP}/mioclip-notes"
+          pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/extract-release-notes.ps1 -Version "$VERSION" -OutDir "$NOTES_DIR"
+          NOTES_EN="${NOTES_DIR}/notes.en.md"
+          NOTES_ZH="${NOTES_DIR}/notes.zh-CN.md"
+
+          KEY_FILE=""
+          cleanup() {
+            if [ -n "${KEY_FILE:-}" ]; then
+              rm -f "$KEY_FILE"
+            fi
+          }
+          trap cleanup EXIT
+
+          MANIFEST_ARGS=(
+            --entry .
+            --notes "$NOTES_EN"
+            --notes "zh-CN=$NOTES_ZH"
+            -o release-assets
+          )
+          KEY_RAW="$(printf '%s' "${SIGNING_KEY:-}" | tr -d '[:space:]')"
+          if [ -n "$KEY_RAW" ]; then
+            KEY_FILE="${RUNNER_TEMP}/mioclip.secret"
+            printf '%s' "$KEY_RAW" > "$KEY_FILE"
+            chmod 600 "$KEY_FILE"
+            MANIFEST_ARGS+=(--key "$KEY_FILE")
+          else
+            if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+              echo "Missing NSH_UPDATER_PRIVATE_KEY" >&2
+              exit 1
+            fi
+            echo "WARNING: NSH_UPDATER_PRIVATE_KEY not set; generating unsigned latest.json." >&2
+          fi
+
+          nsh update-manifest \
+            "${MANIFEST_ARGS[@]}" \
+            "release-assets/${WIN_ARCHIVE}" \
+            "release-assets/${MAC_ARCHIVE}"
+
+          if [ -n "$KEY_FILE" ] && [ ! -f release-assets/latest.json.sig ]; then
+            echo "Missing release-assets/latest.json.sig" >&2
+            exit 1
+          fi
+          if [ ! -f release-assets/notes.zh-CN.md ]; then
+            echo "Missing release-assets/notes.zh-CN.md" >&2
+            exit 1
+          fi
+
+          python3 - "release-assets/latest.json" "$WIN_ARCHIVE" "$MAC_ARCHIVE" <<'PY'
+          import json, sys
+          manifest_path, win_archive, mac_archive = sys.argv[1], sys.argv[2], sys.argv[3]
+          with open(manifest_path, "r", encoding="utf-8") as f:
+              manifest = json.load(f)
+          platforms = manifest.get("platforms") or {}
+          assert platforms.get("windows-x86_64", {}).get("url") == win_archive, f"Unexpected windows-x86_64 entry: {platforms.get('windows-x86_64')}"
+          assert platforms.get("macos-aarch64", {}).get("url") == mac_archive, f"Unexpected macos-aarch64 entry: {platforms.get('macos-aarch64')}"
+          assert str(manifest.get("notes", "")).strip(), "Missing release notes in latest.json"
+          zh = (manifest.get("localizedNotes") or {}).get("zh-CN") or {}
+          assert str(zh.get("url", "")).strip(), "Missing zh-CN localizedNotes in latest.json"
+          print("Verified latest.json with windows-x86_64 and macos-aarch64 entries.")
+          PY
+
+          cp "${NOTES_DIR}/release-body.md" release-assets/RELEASE_NOTES.md
+          (
+            cd release-assets
+            sha256sum *.exe *.zip *.tar.gz *.dmg > SHA256SUMS.txt
+          )
+          cat release-assets/latest.json
+
+      - name: Upload consolidated release bundle
+        uses: actions/upload-artifact@v7
+        with:
+          name: mioclip-release-bundle
+          path: release-assets/*
+          if-no-files-found: error
+          retention-days: 7
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v3
         with:
           fail_on_unmatched_files: true
-          body_path: release/RELEASE_NOTES.md
+          body_path: release-assets/RELEASE_NOTES.md
           files: |
-            release/*.exe
-            release/*.zip
-            release/latest.json
-            release/latest.json.sig
-            release/notes.*.md
-            release/SHA256SUMS.txt
+            release-assets/*.exe
+            release-assets/*.zip
+            release-assets/*.tar.gz
+            release-assets/*.dmg
+            release-assets/latest.json
+            release-assets/latest.json.sig
+            release-assets/notes.*.md
+            release-assets/SHA256SUMS.txt

@@ -12,8 +12,8 @@
   },
   "author": "MioClip Team",
   "homepage": "https://github.com/mioclip/mioclip-rules",
-  "version": "1.2.3",
-  "updatedAt": "2026-12-21T11:45:00Z",
+  "version": "1.3.0",
+  "updatedAt": "2026-12-24T03:38:55Z",
   "minAppVersion": "0.1.0",
   "ttlSec": 43200,
   "rules": [
@@ -550,6 +550,252 @@
           "Thorium",
           "Floorp",
           "Zen"
+        ]
+      }
+    },
+    {
+      "id": "macos-image-viewers",
+      "name": {
+        "zh": "macOS 图片与媒体查看器（禁止误触粘贴）",
+        "en": "macOS Image & Media Viewers (Read-Only)"
+      },
+      "description": {
+        "zh": "将 macOS 常见看图与媒体播放器标记为只读，避免长按或双击误触发粘贴工具条。",
+        "en": "Marks common macOS image viewers and media players read-only so hold/double-click never trigger paste."
+      },
+      "kind": "adapter",
+      "platforms": ["macos"],
+      "apiVersion": 1,
+      "match": [
+        {
+          "windowClass": [
+            "com.apple.photos",
+            "com.apple.quicklook.qlmanage",
+            "com.apple.quicklookuihelper",
+            "com.colliderli.iina",
+            "org.videolan.vlc",
+            "com.imagetasks.pixea",
+            "com.xnview.xnviewmp",
+            "com.interversehq.qview"
+          ]
+        },
+        {
+          "process": [
+            "photos",
+            "quicklookuihelper",
+            "iina",
+            "vlc",
+            "pixea",
+            "xnviewmp",
+            "qview"
+          ]
+        }
+      ],
+      "adapter": {
+        "editable": "never"
+      }
+    },
+    {
+      "id": "macos-file-managers",
+      "name": {
+        "zh": "macOS 文件管理器防误触",
+        "en": "macOS File Managers Guard"
+      },
+      "description": {
+        "zh": "非文本光标拖拽文件或列表项时不弹出工具条，避免 Finder 与第三方文件管理器误触。",
+        "en": "Suppresses non-IBeam drag gestures over file lists in Finder and third-party macOS file managers."
+      },
+      "kind": "adapter",
+      "platforms": ["macos"],
+      "apiVersion": 1,
+      "match": [
+        {
+          "windowClass": [
+            "com.apple.finder",
+            "com.binarynights.forklift",
+            "com.cocoatech.pathfinder",
+            "com.jinghaoshe.qspace.pro",
+            "com.jinghaoshe.qspace",
+            "com.eltima.cmd1"
+          ]
+        },
+        {
+          "process": [
+            "finder",
+            "forklift",
+            "path finder",
+            "qspace",
+            "qspace pro",
+            "commander one"
+          ]
+        }
+      ],
+      "adapter": {
+        "suppressNonIbeam": true
+      }
+    },
+    {
+      "id": "macos-terminals",
+      "name": {
+        "zh": "macOS 终端模拟器增强取词",
+        "en": "macOS Terminal Emulators"
+      },
+      "description": {
+        "zh": "对 macOS 主流终端启用积极剪贴板取词回退并标记为可编辑，稳定支持复制与粘贴。",
+        "en": "Enables aggressive clipboard fallback and editable paste handling across common macOS terminals."
+      },
+      "kind": "adapter",
+      "platforms": ["macos"],
+      "apiVersion": 1,
+      "match": [
+        {
+          "windowClass": [
+            "com.apple.terminal",
+            "com.googlecode.iterm2",
+            "com.mitchellh.ghostty",
+            "dev.warp.warp-stable",
+            "net.kovidgoyal.kitty",
+            "org.alacritty",
+            "com.github.wez.wezterm",
+            "com.raphaelamorim.rio",
+            "org.tabby",
+            "co.zeit.hyper"
+          ]
+        },
+        {
+          "process": [
+            "terminal",
+            "iterm2",
+            "ghostty",
+            "warp",
+            "kitty",
+            "alacritty",
+            "wezterm-gui",
+            "wezterm",
+            "rio",
+            "tabby",
+            "hyper"
+          ]
+        }
+      ],
+      "adapter": {
+        "mode": "aggressive",
+        "copyShortcut": "ctrl+c",
+        "editable": "always",
+        "pasteSettleMs": 60
+      }
+    },
+    {
+      "id": "macos-remote-desktop",
+      "name": {
+        "zh": "macOS 远程桌面与虚拟机（静默）",
+        "en": "macOS Remote Desktop & VMs (Disabled)"
+      },
+      "description": {
+        "zh": "在远程桌面与虚拟机窗口中自动暂停划词，避免干扰远端选择与快捷键。",
+        "en": "Disables capture inside macOS remote desktop and VM windows to avoid interfering with remote input."
+      },
+      "kind": "adapter",
+      "platforms": ["macos"],
+      "apiVersion": 1,
+      "match": [
+        {
+          "windowClass": [
+            "com.carriez.rustdesk",
+            "tv.parsec.www",
+            "com.moonlight-stream.moonlight",
+            "com.microsoft.rdc.macos",
+            "com.teamviewer.teamviewer",
+            "com.philandro.anydesk",
+            "com.youqu.todesk.mac",
+            "com.oray.sunlogin.macclient",
+            "com.apple.screensharing",
+            "com.vmware.fusion",
+            "com.parallels.desktop.console",
+            "com.utmapp.utm"
+          ]
+        },
+        {
+          "process": [
+            "rustdesk",
+            "parsec",
+            "moonlight",
+            "windows app",
+            "microsoft remote desktop",
+            "teamviewer",
+            "anydesk",
+            "todesk",
+            "sunloginclient",
+            "screen sharing",
+            "vmware fusion",
+            "prl_client_app",
+            "utm"
+          ]
+        }
+      ],
+      "adapter": {
+        "mode": "disabled"
+      }
+    },
+    {
+      "id": "macos-web-browsers",
+      "name": {
+        "zh": "macOS 主流浏览器识别",
+        "en": "macOS Web Browsers"
+      },
+      "description": {
+        "zh": "识别 macOS 主流浏览器及标题后缀，用于网址过滤规则联动。",
+        "en": "Identifies common macOS browsers and window title suffixes for website exclusion rules."
+      },
+      "kind": "adapter",
+      "platforms": ["macos"],
+      "apiVersion": 1,
+      "match": [
+        {
+          "windowClass": [
+            "com.apple.safari",
+            "com.google.chrome",
+            "com.microsoft.edgemac",
+            "company.thebrowser.browser",
+            "com.brave.browser",
+            "org.mozilla.firefox",
+            "com.vivaldi.vivaldi",
+            "com.operasoftware.opera",
+            "app.zen-browser.zen",
+            "com.kagi.kagimacos",
+            "company.thebrowser.dia"
+          ]
+        },
+        {
+          "process": [
+            "safari",
+            "google chrome",
+            "microsoft edge",
+            "arc",
+            "brave browser",
+            "firefox",
+            "vivaldi",
+            "opera",
+            "zen",
+            "orion",
+            "dia"
+          ]
+        }
+      ],
+      "adapter": {
+        "isBrowser": true,
+        "titleSuffixes": [
+          "Safari",
+          "Google Chrome",
+          "Microsoft Edge",
+          "Arc",
+          "Brave",
+          "Mozilla Firefox",
+          "Vivaldi",
+          "Opera",
+          "Zen",
+          "Orion",
+          "Dia"
         ]
       }
     }

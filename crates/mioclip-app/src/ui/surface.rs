@@ -65,8 +65,24 @@ pub fn set_ui_scale(raw: u8) {
     global::<AppUiScale>().set(AppUiScale(raw));
 }
 
-pub fn is_win_acrylic() -> bool {
-    material() == WindowMaterial::Hud
+pub fn supports_native_backdrop() -> bool {
+    cfg!(any(target_os = "windows", target_os = "macos"))
+}
+
+pub fn effective_material(m: WindowMaterial) -> WindowMaterial {
+    if supports_native_backdrop() {
+        m
+    } else {
+        WindowMaterial::None
+    }
+}
+
+pub fn is_windows_acrylic(m: WindowMaterial) -> bool {
+    cfg!(target_os = "windows") && effective_material(m) == WindowMaterial::Hud
+}
+
+pub fn is_frosted_glass() -> bool {
+    effective_material(material()) == WindowMaterial::Hud
 }
 
 pub fn text_primary() -> AdaptiveColor {
@@ -112,8 +128,8 @@ pub fn input_border_color(acrylic: bool) -> AdaptiveColor {
 pub fn style_card_surface(v: View) -> View {
     v.rounded(px(14.0))
         .border_1()
-        .bg(move || card_bg_color(is_win_acrylic()))
-        .border_color(move || card_border_color(is_win_acrylic()))
+        .bg(move || card_bg_color(is_frosted_glass()))
+        .border_color(move || card_border_color(is_frosted_glass()))
         .shadow_xs()
         .min_w(px(0.0))
         .flex_shrink_0()
@@ -122,15 +138,15 @@ pub fn style_card_surface(v: View) -> View {
 pub fn style_input_surface(v: Input) -> Input {
     v.rounded(px(8.0))
         .border_1()
-        .bg(move || input_bg_color(is_win_acrylic()))
-        .border_color(move || input_border_color(is_win_acrylic()))
+        .bg(move || input_bg_color(is_frosted_glass()))
+        .border_color(move || input_border_color(is_frosted_glass()))
 }
 
 pub fn style_input_box(v: View) -> View {
     v.rounded(px(8.0))
         .border_1()
-        .bg(move || input_bg_color(is_win_acrylic()))
-        .border_color(move || input_border_color(is_win_acrylic()))
+        .bg(move || input_bg_color(is_frosted_glass()))
+        .border_color(move || input_border_color(is_frosted_glass()))
 }
 
 pub fn apple_card(

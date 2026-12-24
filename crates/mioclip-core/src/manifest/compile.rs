@@ -55,7 +55,6 @@ impl Default for EffectiveWindowProfile {
 }
 
 impl EffectiveWindowProfile {
-    #[cfg(any(windows, target_os = "linux"))]
     pub fn is_trigger_disabled(&self, kind: crate::hook::gesture::TriggerKind) -> bool {
         self.disable_triggers
             .iter()

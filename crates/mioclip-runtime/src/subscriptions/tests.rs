@@ -18,10 +18,18 @@ fn seed_official_manifest_parses_cleanly_with_zero_incompatibilities() {
     assert_eq!(mgr.records.len(), 1);
     assert_eq!(mgr.records[0].id, OFFICIAL_SUBSCRIPTION_ID);
     let manifest = &mgr.manifests[OFFICIAL_SUBSCRIPTION_ID];
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
     {
-        assert_eq!(manifest.version, "1.2.3");
+        assert_eq!(manifest.version, "1.3.0");
         assert!(manifest.items.is_empty());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        assert_eq!(manifest.version, "1.3.0");
+        assert_eq!(manifest.items.len(), 5);
+        assert!(manifest.items.iter().all(|i| i.status
+            == mioclip_core::manifest::RuleSupportStatus::Supported
+            && i.enabled));
     }
     #[cfg(windows)]
     {
@@ -97,6 +105,89 @@ fn seed_official_manifest_parses_cleanly_with_zero_incompatibilities() {
     }
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn seed_official_manifest_macos_rules_compile_and_match() {
+    use mioclip_core::AppCaptureMode;
+    use mioclip_core::manifest::{
+        CompiledRules, EditablePolicy, RulePlatform, RuleSupportStatus, WindowSnapshot,
+        parse_and_validate_manifest_for_platform,
+    };
+
+    let parsed = parse_and_validate_manifest_for_platform(
+        SEED_OFFICIAL_MANIFEST,
+        CURRENT_APP_VERSION,
+        RulePlatform::Macos,
+    )
+    .expect("seed_official.json should parse cleanly for macOS");
+    assert_eq!(parsed.version, "1.3.0");
+    assert_eq!(parsed.items.len(), 5);
+    assert!(
+        parsed
+            .items
+            .iter()
+            .all(|i| i.status == RuleSupportStatus::Supported)
+    );
+
+    let compiled = CompiledRules::compile(&[], &[], &parsed.items);
+    assert_eq!(compiled.active_rule_count(), 5);
+
+    let finder = WindowSnapshot {
+        process: "finder".to_owned(),
+        class_name: Some("com.apple.finder".to_owned()),
+        ..Default::default()
+    };
+    assert!(
+        compiled
+            .resolve_capture_profile(&finder, None, None, None, None)
+            .suppress_non_ibeam
+    );
+
+    let terminal = WindowSnapshot {
+        process: "terminal".to_owned(),
+        class_name: Some("com.apple.terminal".to_owned()),
+        ..Default::default()
+    };
+    let term_profile = compiled.resolve_capture_profile(&terminal, None, None, None, None);
+    assert_eq!(term_profile.mode, Some(AppCaptureMode::Aggressive));
+    assert_eq!(term_profile.editable, EditablePolicy::Always);
+    assert_eq!(term_profile.paste_settle_ms, Some(60));
+
+    let rustdesk = WindowSnapshot {
+        process: "rustdesk".to_owned(),
+        class_name: Some("com.carriez.rustdesk".to_owned()),
+        ..Default::default()
+    };
+    assert_eq!(
+        compiled
+            .resolve_capture_profile(&rustdesk, None, None, None, None)
+            .mode,
+        Some(AppCaptureMode::Disabled)
+    );
+
+    let safari = WindowSnapshot {
+        process: "safari".to_owned(),
+        class_name: Some("com.apple.safari".to_owned()),
+        ..Default::default()
+    };
+    assert!(
+        compiled
+            .resolve_capture_profile(&safari, None, None, None, None)
+            .is_browser
+    );
+
+    let photos = WindowSnapshot {
+        process: "photos".to_owned(),
+        class_name: Some("com.apple.photos".to_owned()),
+        ..Default::default()
+    };
+    assert_eq!(
+        compiled
+            .resolve_capture_profile(&photos, None, None, None, None)
+            .editable,
+        EditablePolicy::Never
+    );
 }
 
 #[test]
@@ -233,7 +324,7 @@ fn seed_upgrade_replaces_older_cached_official_and_blocks_remote_downgrade() {
 
     let mut mgr = SubscriptionManager::load_in(Some(dir.clone()));
     let manifest = &mgr.manifests[OFFICIAL_SUBSCRIPTION_ID];
-    assert_eq!(manifest.version, "1.2.3");
+    assert_eq!(manifest.version, "1.3.0");
     #[cfg(windows)]
     {
         assert!(manifest.items.iter().any(|i| i.id == "fork-git-client"));
@@ -259,7 +350,7 @@ fn seed_upgrade_replaces_older_cached_official_and_blocks_remote_downgrade() {
     }]);
 
     let after = SubscriptionManager::load_in(Some(dir.clone()));
-    assert_eq!(after.manifests[OFFICIAL_SUBSCRIPTION_ID].version, "1.2.3");
+    assert_eq!(after.manifests[OFFICIAL_SUBSCRIPTION_ID].version, "1.3.0");
     #[cfg(windows)]
     assert!(
         after.manifests[OFFICIAL_SUBSCRIPTION_ID]

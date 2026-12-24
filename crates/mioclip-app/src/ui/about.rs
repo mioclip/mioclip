@@ -40,11 +40,17 @@ pub fn about_page(
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(text_primary),
                 )
-                .child(
-                    text(format!("v{ver} · Windows"))
+                .child({
+                    #[cfg(target_os = "macos")]
+                    let os_label = "macOS";
+                    #[cfg(target_os = "linux")]
+                    let os_label = "Linux";
+                    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+                    let os_label = "Windows";
+                    text(format!("v{ver} · {os_label}"))
                         .text_size(px(13.0))
-                        .text_color(text_muted),
-                ),
+                        .text_color(text_muted)
+                }),
         )
         .child(round_link_btn(
             IconName::Github,

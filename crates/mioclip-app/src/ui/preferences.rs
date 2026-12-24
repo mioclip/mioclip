@@ -119,7 +119,6 @@ where
     let gs_acc = params.get_snapshot.clone();
     let gs_auto = params.get_snapshot.clone();
     let gs_hold = params.get_snapshot.clone();
-    let gs_hold_det = params.get_snapshot.clone();
     let gs_fb = params.get_snapshot.clone();
     let gs_delay = params.get_snapshot.clone();
     let gs_off = params.get_snapshot.clone();
@@ -205,23 +204,43 @@ where
                         )
                     })
                 }))
-                .child(pref_divider())
-                .child(dynamic(move || {
-                    let _ = crate::i18n::language();
-                    let gs_m = gs_mat.clone();
-                    let ch_m = ch_mat.clone();
-                    untracked(move || {
-                        segmented_pref_row(
-                            t_owned("窗口材质"),
-                            vec![
-                                SegmentedOption::new("window", t_owned("云母")),
-                                SegmentedOption::new("hud", t_owned("毛玻璃")),
-                                SegmentedOption::new("none", t_owned("纯色")),
-                            ],
-                            move || SharedString::from(gs_m().material.clone()),
-                            move |next| ch_m("material", next, true),
-                        )
-                    })
+                .child(crate::ui::surface::supports_native_backdrop().then(|| {
+                    view()
+                        .child(pref_divider())
+                        .child(dynamic(move || {
+                            let _ = crate::i18n::language();
+                            let gs_m = gs_mat.clone();
+                            let ch_m = ch_mat.clone();
+                            untracked(move || {
+                                #[cfg(target_os = "macos")]
+                                let options = vec![
+                                    SegmentedOption::new(
+                                        "window",
+                                        SharedString::from(tr("毛玻璃", "Glass")),
+                                    ),
+                                    SegmentedOption::new(
+                                        "hud",
+                                        SharedString::from(tr("强磨砂", "HUD Glass")),
+                                    ),
+                                    SegmentedOption::new(
+                                        "none",
+                                        SharedString::from(tr("纯色", "Solid")),
+                                    ),
+                                ];
+                                #[cfg(not(target_os = "macos"))]
+                                let options = vec![
+                                    SegmentedOption::new("window", t_owned("云母")),
+                                    SegmentedOption::new("hud", t_owned("毛玻璃")),
+                                    SegmentedOption::new("none", t_owned("纯色")),
+                                ];
+                                segmented_pref_row(
+                                    t_owned("窗口材质"),
+                                    options,
+                                    move || SharedString::from(gs_m().material.clone()),
+                                    move |next| ch_m("material", next, true),
+                                )
+                            })
+                        }))
                 }))
                 .child(pref_divider())
                 .child(
@@ -343,7 +362,6 @@ where
             let gs_hk_sw = gs_hk.clone();
             let gs_hk_btn = gs_hk.clone();
             let gs_hk_open = gs_hk;
-            let hk_det = shortcut.clone();
             let hk_sw_chk = shortcut.clone();
             let hk_sw_act = shortcut.clone();
             let hk_open = shortcut.clone();
@@ -372,36 +390,24 @@ where
                 Some(IconName::Settings),
                 None,
                 None,
-                Some(8.0),
+                Some(4.0),
                 view()
-                    .gap_2()
+                    .gap(px(2.0))
                     .child(
                         view()
                             .flex_row()
                             .items_center()
                             .gap_3()
                             .px(px(14.0))
-                            .py(px(10.0))
+                            .py(px(8.0))
                             .child(
                                 view()
                                     .flex_1()
-                                    .gap_1()
                                     .child(
                                         text(|| t_owned("全局快捷键"))
                                             .text_size(px(13.0))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(move || theme().foreground),
-                                    )
-                                    .child(
-                                        text(move || {
-                                            if hk_det.is_registered() {
-                                                t_owned("暂停自动划词时也能唤起工具条。")
-                                            } else {
-                                                t_owned("快捷键尚未启用")
-                                            }
-                                        })
-                                        .text_size(px(11.5))
-                                        .text_color(move || theme().muted_foreground),
                                     ),
                             )
                             .child(
@@ -482,20 +488,7 @@ where
                         move || {
                             setting_row(
                                 move || t_owned("登录时启动"),
-                                move || {
-                                    #[cfg(target_os = "macos")]
-                                    {
-                                        t_owned("登录 macOS 时自动启动 MioClip。")
-                                    }
-                                    #[cfg(target_os = "linux")]
-                                    {
-                                        t_owned("登录系统时自动启动 MioClip。")
-                                    }
-                                    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-                                    {
-                                        t_owned("登录 Windows 时自动启动 MioClip。")
-                                    }
-                                },
+                                "",
                                 move || login_enabled.get(),
                                 move |next| {
                                     if login_busy.get_untracked() {
@@ -527,17 +520,15 @@ where
                             )
                         },
                     ))
-                    .child(pref_divider())
                     .child(setting_row(
                         move || t_owned("静默启动"),
-                        move || t_owned("启动时不打开主窗口，仅在后台托盘运行并显示轻提示。"),
+                        "",
                         move || gs_sil().silent_start,
                         move |next| ch_sil("silentStart", "", next),
                     ))
-                    .child(pref_divider())
                     .child(setting_row(
                         move || t_owned("启动时检查扩展更新"),
-                        move || t_owned("启动时检测一次已安装扩展的新版本，并在侧边栏与扩展页提示。"),
+                        "",
                         move || gs_ext_upd().check_ext_updates_on_startup,
                         move |next| ch_ext_upd("checkExtUpdatesOnStartup", "", next),
                     ))
@@ -631,26 +622,14 @@ where
             style_card_surface(view())
                 .child(setting_row(
                     move || t_owned("选中文字后显示工具条"),
-                    move || {
-                        SharedString::from(tr(
-                            "在选区旁显示适用的扩展动作。",
-                            "Show matching actions next to selected text.",
-                        ))
-                    },
+                    "",
                     move || gs_auto().auto,
                     move |next| ch_auto("auto", "", next),
                 ))
                 .child(view().mx_4().h(px(1.0)).bg(move || theme().border))
                 .child(setting_row(
                     move || t_owned("长按输入区"),
-                    move || {
-                        SharedString::from(format!(
-                            "{} {} {}",
-                            t_owned("按住鼠标"),
-                            gs_hold_det().delay,
-                            t_owned("毫秒后显示粘贴动作。")
-                        ))
-                    },
+                    "",
                     move || gs_hold().hold,
                     move |next| ch_hold("hold", "", next),
                 )),

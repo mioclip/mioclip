@@ -195,7 +195,20 @@ where
                         .text_size(px(13.0))
                         .text_color(text_primary)
                         .placeholder_color(Hsla::from(rgb(0x8E8E93)))
-                        .placeholder(move || t_owned("例如 notepad.exe").to_string())
+                        .placeholder(move || {
+                            #[cfg(target_os = "macos")]
+                            {
+                                tr("例如 Safari", "e.g. Safari").to_owned()
+                            }
+                            #[cfg(target_os = "linux")]
+                            {
+                                tr("例如 firefox", "e.g. firefox").to_owned()
+                            }
+                            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+                            {
+                                t_owned("例如 notepad.exe").to_string()
+                            }
+                        })
                         .value(move || draft.get())
                         .on_change(move |v: &str| {
                             local_err.set(None);

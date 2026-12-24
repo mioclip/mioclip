@@ -11,7 +11,7 @@ use nsh_core::prelude::*;
 use crate::backend::TokenChoice;
 use crate::i18n::{t_owned, tr};
 use crate::ui::icons::{IconName, icon};
-use crate::ui::surface::{is_win_acrylic, text_muted, text_primary};
+use crate::ui::surface::{is_frosted_glass, text_muted, text_primary};
 
 /// Convert a UTF-16 code-unit offset into a valid UTF-8 byte index in `s`,
 /// clamping cleanly to `s.len()` and never splitting a Unicode scalar value.
@@ -410,7 +410,7 @@ pub fn apple_number_input(
     }
 
     let step_btn_bg = move || {
-        if is_win_acrylic() {
+        if is_frosted_glass() {
             AdaptiveColor::new(rgb(0x000000).opacity(0.03), rgb(0xFFFFFF).opacity(0.04))
         } else {
             AdaptiveColor::new(rgb(0x000000).opacity(0.025), rgb(0xFFFFFF).opacity(0.045))
@@ -435,7 +435,7 @@ pub fn apple_number_input(
         .border_1()
         .shadow_2xs()
         .bg(move || {
-            if is_win_acrylic() {
+            if is_frosted_glass() {
                 AdaptiveColor::new(rgb(0xFFFFFF).opacity(0.65), rgb(0xFFFFFF).opacity(0.09))
             } else {
                 AdaptiveColor::new(rgb(0xFFFFFF), rgb(0xFFFFFF).opacity(0.08))
@@ -647,7 +647,7 @@ pub fn apple_slider(
         .border_1()
         .shadow_2xs()
         .bg(move || {
-            if is_win_acrylic() {
+            if is_frosted_glass() {
                 AdaptiveColor::new(rgb(0xFFFFFF).opacity(0.65), rgb(0xFFFFFF).opacity(0.09))
             } else {
                 AdaptiveColor::new(rgb(0xFFFFFF), rgb(0xFFFFFF).opacity(0.08))
@@ -1000,7 +1000,7 @@ pub fn apple_segmented(
         ))
         .shadow_xs()
         .bg(move || {
-            if is_win_acrylic() {
+            if is_frosted_glass() {
                 AdaptiveColor::new(rgb(0xFFFFFF).opacity(0.72), rgb(0xFFFFFF).opacity(0.18))
             } else {
                 AdaptiveColor::rgb(0xFFFFFF, 0x48484C)
@@ -1041,7 +1041,7 @@ pub fn apple_segmented(
                 move || pill_width() <= 0.0 && is_active(),
                 |s| {
                     s.bg(move || {
-                        if is_win_acrylic() {
+                        if is_frosted_glass() {
                             AdaptiveColor::new(
                                 rgb(0xFFFFFF).opacity(0.72),
                                 rgb(0xFFFFFF).opacity(0.18),
@@ -1121,14 +1121,14 @@ pub fn apple_select(
         .shadow_2xs()
         .overflow_hidden()
         .bg(move || {
-            if is_win_acrylic() {
+            if is_frosted_glass() {
                 AdaptiveColor::new(rgb(0xFFFFFF).opacity(0.58), rgb(0xFFFFFF).opacity(0.10))
             } else {
                 AdaptiveColor::new(rgb(0xFFFFFF), rgb(0xFFFFFF).opacity(0.11))
             }
         })
         .border_color(move || {
-            if is_win_acrylic() {
+            if is_frosted_glass() {
                 AdaptiveColor::new(rgb(0x000000).opacity(0.09), rgb(0xFFFFFF).opacity(0.13))
             } else {
                 AdaptiveColor::new(rgb(0x000000).opacity(0.12), rgb(0xFFFFFF).opacity(0.13))
@@ -1136,7 +1136,7 @@ pub fn apple_select(
         })
         .hover(|s| {
             s.bg(move || {
-                if is_win_acrylic() {
+                if is_frosted_glass() {
                     AdaptiveColor::new(rgb(0xFFFFFF).opacity(0.76), rgb(0xFFFFFF).opacity(0.15))
                 } else {
                     AdaptiveColor::new(rgb(0xFAFAFC), rgb(0xFFFFFF).opacity(0.15))
@@ -1398,12 +1398,15 @@ pub fn setting_row(
 ) -> View {
     let label_rx = label.into_reactive();
     let label_a11y = label_rx.clone();
+    let detail_rx = detail.into_reactive();
+    let detail_vis = detail_rx.clone();
+    let has_detail = untracked(|| !detail_rx.get().is_empty());
     view()
         .flex_row()
         .items_center()
         .gap_5()
         .px(px(14.0))
-        .py(px(10.0))
+        .py(px(if has_detail { 10.0 } else { 8.0 }))
         .child(
             view()
                 .flex_1()
@@ -1414,11 +1417,15 @@ pub fn setting_row(
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(move || theme().foreground),
                 )
-                .child(
-                    text(detail)
-                        .text_size(px(11.5))
-                        .text_color(move || theme().muted_foreground),
-                ),
+                .child(when(
+                    move || !detail_vis.get().is_empty(),
+                    move || {
+                        let detail_txt = detail_rx.clone();
+                        text(move || detail_txt.get())
+                            .text_size(px(11.5))
+                            .text_color(move || theme().muted_foreground)
+                    },
+                )),
         )
         .child(apple_switch(false, label_a11y, checked, false, on_change))
 }

@@ -235,11 +235,23 @@ pub fn keycap_badges(spec: &str, large: bool) -> View {
                 .items_center()
                 .justify_center()
                 .child(
-                    text(tok)
-                        .text_size(px(if large { 13.5 } else { 11.5 }))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .font_family("monospace")
-                        .text_color(text_primary),
+                    text({
+                        #[cfg(target_os = "macos")]
+                        let display = match tok.as_str() {
+                            "Win" | "Cmd" | "Command" => "⌘".to_owned(),
+                            "Alt" | "Opt" | "Option" => "⌥".to_owned(),
+                            "Ctrl" | "Control" => "⌃".to_owned(),
+                            "Shift" => "⇧".to_owned(),
+                            _ => tok,
+                        };
+                        #[cfg(not(target_os = "macos"))]
+                        let display = tok;
+                        display
+                    })
+                    .text_size(px(if large { 13.5 } else { 11.5 }))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .font_family("monospace")
+                    .text_color(text_primary),
                 ),
         );
     }
@@ -399,13 +411,17 @@ pub fn shortcut_recorder_dialog(
                                                         hint.set(None);
                                                     }
                                                     ShortcutCapture::NeedsModifier => {
-                                                        hint.set(Some(
-                                                            tr(
-                                                                "请至少包含 Ctrl、Alt 或 Win 修饰键",
-                                                                "Include Ctrl, Alt, or Win modifier",
-                                                            )
-                                                            .to_owned(),
-                                                        ));
+                                                        #[cfg(target_os = "macos")]
+                                                        let msg = tr(
+                                                            "请至少包含 Command、Control 或 Option 修饰键",
+                                                            "Include Command, Control, or Option modifier",
+                                                        );
+                                                        #[cfg(not(target_os = "macos"))]
+                                                        let msg = tr(
+                                                            "请至少包含 Ctrl、Alt 或 Win 修饰键",
+                                                            "Include Ctrl, Alt, or Win modifier",
+                                                        );
+                                                        hint.set(Some(msg.to_owned()));
                                                     }
                                                     ShortcutCapture::Recorded(label) => {
                                                         hint.set(None);
@@ -446,10 +462,17 @@ pub fn shortcut_recorder_dialog(
                                                             )
                                                             .child(
                                                                 text(|| {
-                                                                    SharedString::from(tr(
+                                                                    #[cfg(target_os = "macos")]
+                                                                    let example = tr(
+                                                                        "例如 ⌘ + ⌥ + Q",
+                                                                        "e.g. ⌘ + ⌥ + Q",
+                                                                    );
+                                                                    #[cfg(not(target_os = "macos"))]
+                                                                    let example = tr(
                                                                         "例如 Ctrl + Alt + Q",
                                                                         "e.g. Ctrl + Alt + Q",
-                                                                    ))
+                                                                    );
+                                                                    SharedString::from(example)
                                                                 })
                                                                 .text_size(px(12.0))
                                                                 .text_color(text_muted),

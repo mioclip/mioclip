@@ -11,6 +11,7 @@ use nsh_core::{
 use crate::i18n::{t, t_owned};
 use crate::ui::controls::{apple_switch, update_indicator_dot};
 use crate::ui::icons::{IconName, NavGlyph, icon, nav_icon};
+use crate::ui::surface::is_frosted_glass;
 
 static APP_ICON_DATA_URI: std::sync::LazyLock<SharedString> = std::sync::LazyLock::new(|| {
     use base64::Engine as _;
@@ -383,15 +384,33 @@ pub fn sidebar(
                         .rounded(px(11.0))
                         .px(px(10.0))
                         .py_1()
-                        .bg(AdaptiveColor::new(
-                            rgb(0xFFFFFF).opacity(0.62),
-                            rgb(0xFFFFFF).opacity(0.06),
-                        ))
+                        .bg(move || {
+                            if is_frosted_glass() {
+                                AdaptiveColor::new(
+                                    rgb(0xFFFFFF).opacity(0.46),
+                                    rgb(0xFFFFFF).opacity(0.08),
+                                )
+                            } else {
+                                AdaptiveColor::new(
+                                    rgb(0xFFFFFF).opacity(0.62),
+                                    rgb(0xFFFFFF).opacity(0.06),
+                                )
+                            }
+                        })
                         .border_1()
-                        .border_color(AdaptiveColor::new(
-                            rgb(0x000000).opacity(0.055),
-                            rgb(0xFFFFFF).opacity(0.08),
-                        ))
+                        .border_color(move || {
+                            if is_frosted_glass() {
+                                AdaptiveColor::new(
+                                    rgb(0xFFFFFF).opacity(0.45),
+                                    rgb(0xFFFFFF).opacity(0.12),
+                                )
+                            } else {
+                                AdaptiveColor::new(
+                                    rgb(0x000000).opacity(0.055),
+                                    rgb(0xFFFFFF).opacity(0.08),
+                                )
+                            }
+                        })
                         .shadow_2xs()
                         .child(
                             view()

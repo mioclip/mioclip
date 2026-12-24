@@ -9,6 +9,26 @@
   "icon": "icon.png",
   "appearance": "system",
   "singleInstance": true,
+  "schemes": [
+    "mioclip"
+  ],
+  "fileTypes": [
+    {
+      "name": "MioClip Extension",
+      "extensions": [
+        "mioclipextz",
+        "popclipextz"
+      ],
+      "role": "viewer"
+    },
+    {
+      "name": "MioClip Rules",
+      "extensions": [
+        "miocliprules"
+      ],
+      "role": "viewer"
+    }
+  ],
   "capabilities": {
     "windows": {
       "max": 10,

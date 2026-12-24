@@ -137,22 +137,14 @@ fn translate_en(key: &str) -> Option<&'static str> {
         "水平偏移" => "Horizontal offset",
         "全局快捷键" => "Global shortcut",
         "登录时启动" => "Launch at login",
-        "登录 Windows 时自动启动 MioClip。" => "Start MioClip when you sign in to Windows.",
-        "登录 macOS 时自动启动 MioClip。" => "Start MioClip when you sign in to macOS.",
-        "登录系统时自动启动 MioClip。" => "Start MioClip when you sign in.",
         "系统与快捷键" => "System and shortcuts",
         "应用" => "Apply",
         "保存失败" => "Could not save settings",
         "快捷键已被占用或格式无效" => "Shortcut unavailable or invalid",
-        "暂停自动划词时也能唤起工具条。" => {
-            "Works even when automatic selection is paused."
-        }
         "使用系统设置失败" => "Unable to change the system preference",
         "快捷键尚未启用" => "Shortcut inactive",
         "重置" => "Reset",
         "触发与位置" => "Trigger & Bar",
-        "按住鼠标" => "Hold for",
-        "毫秒后显示粘贴动作。" => "ms to show Paste.",
         "规则订阅" => "Subscriptions",
         "深度适配" => "Adapter",
         "网址" => "Website",
@@ -188,13 +180,7 @@ fn translate_en(key: &str) -> Option<&'static str> {
         "触发来源" => "Triggers",
         "快捷键" => "Shortcut",
         "静默启动" => "Silent startup",
-        "启动时不打开主窗口，仅在后台托盘运行并显示轻提示。" => {
-            "Start in the system tray without opening the main window, showing a brief status banner."
-        }
         "启动时检查扩展更新" => "Check extension updates on startup",
-        "启动时检测一次已安装扩展的新版本，并在侧边栏与扩展页提示。" => {
-            "Check installed extensions once at launch and show a badge when updates are available."
-        }
         "已在后台就绪" => "Ready in background",
         "选中文本即刻弹出工具条" => "Select text anywhere to show actions",
         "划词即刻弹出，或按" => "Select text or press",
