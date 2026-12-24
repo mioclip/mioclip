@@ -1,40 +1,35 @@
 # mioclip 开发计划与进度
 
 > 状态口径：**已完成** = 代码合入 + 测试通过 + 发布或实机验证；**进行中/部分完成** = 核心代码已就绪但仍有明确缺口；**已规划** = 方向已确认，待逐项确认设计后实施。
-> 最后更新：2026-12-23（当前版本：`v0.4.0`）
+> 最后更新：2026-12-24（当前版本：`v0.5.0`）
 
 ---
 
-## 架构与里程碑总览（截至 v0.4.0）
+## 架构与里程碑总览（截至 v0.5.0）
 
-当前技术栈为纯 Rust（edition 2024，`resolver = "3"`）+ **NSH (`0.11.0`)**，工作区采用单向分层：
+当前技术栈为纯 Rust（edition 2024，`resolver = "3"`）+ **NSH (`0.11.0`)** + **`quickjs-jit` (`0.15.3`)**，工作区采用单向分层：
 
 - `mioclip-app` —— 桌面主界面、动作条、托盘、设置、安装器、同步与更新（NSH）
-- `mioclip-core` —— 选区捕获引擎（钩子、手势、UIA / `ElementFromPoint` / OLE 剪贴板兜底）
+- `mioclip-core` —— 选区捕获引擎（钩子、手势、Win32/MSAA 直读、UIA / `ElementFromPoint` / OLE 剪贴板兜底）
 - `mioclip-ext` —— 扩展配置解析、匹配管线、URL 模板、按键翻译（纯函数）
 - `mioclip-exec` —— 动作执行、内置动作、PowerShell / QuickJS 宿主
 
 | 领域 | 现状 | 说明 |
 |---|---|---|
-| **选区引擎（Windows）** | ✅ 已完成 | 四级捕获链路：UIA 有坐标 → UIA 纯文本 → `ElementFromPoint` 补强 → OLE/Win32 剪贴板兜底与安全还原 |
-| **桌面界面与交互** | ✅ 已完成 | NSH 主窗口 + 不抢焦点动作条、深浅色主题、UI 缩放、Iconify 在线图标与缓存、中英双语 i18n |
-| **扩展引擎与官方生态** | ✅ 已完成 | QuickJS（`showImage`、`openPath`、流式 `fetch` `onChunk`、`file`/`folder` 需求、锚定 `regex`）、PopClip 导入、官方 **153** 个扩展 |
+| **选区引擎（Windows）** | ✅ 已完成 | Win32 `Edit`/`RichEdit`/WinForms/Delphi 直读 + MSAA 角色/密码检测（fail-closed）→ UIA（含 Chromium 冷启动唤醒重试）→ `ElementFromPoint` → OLE/Win32 剪贴板兜底与安全还原 |
+| **桌面界面与交互** | ✅ 已完成 | NSH 主窗口 + 不抢焦点动作条、工具条溢出折叠与可取消加载胶囊、Markdown/滚动/独立置顶结果气泡与托盘回看、深浅色主题、UI 缩放、Iconify 在线图标与缓存、中英双语 i18n |
+| **扩展引擎、商店与生态** | ✅ 已完成 | QuickJS（`showImage`、`openPath`、`fs`、`storage`、流式 `fetch` `onChunk`/`idleTimeout`、气泡窗口控制参数、`file`/`folder` 需求）、应用内「发现扩展」商店与自定义源、启动更新检测与勾选批量更新、单扩展应用过滤、升级版源码查看器 |
+| **诊断日志与可观测性** | ✅ 已完成 | 有界 `5 MiB` 诊断日志查看器（启动重置、实时刷新、源筛选含 `ext:<id>`、级别过滤、防抖搜索、本机详细日志开关） |
 | **规则与订阅** | ✅ 已完成 | 应用/域名/路径/白名单/正则过滤、600ms LRU 缓存、规则订阅管理 |
 | **安全与同步** | ✅ 已完成 | `secrets.json`（Windows DPAPI 加密）、WebDAV / S3 云同步与备份 |
-| **分发与自更新** | ✅ 已完成 | 安装版 / 便携版、签名自更新（`latest.json` + 镜像回退）、`mioclip://` 协议一键安装（安装版） |
-| **跨平台核心代码** | 🟡 部分完成 | macOS / Linux 核心代码与 macOS SVG 托盘图标已合入 `main`，待真机验收与发布打包 |
+| **分发与自更新** | ✅ 已完成 | 安装版 / 便携版、签名自更新（`latest.json` + 镜像回退）、`mioclip://` 协议一键安装（安装版）、WinGet 自动提交工作流（`Unifan.MioClip`） |
+| **跨平台核心代码** | 🟡 部分完成 | macOS / Linux 核心代码、macOS 关闭窗口隐藏 Dock 驻留菜单栏与更新二进制记录已合入 `main`，待真机验收与多平台发布打包 |
 
 ---
 
 ## 下一阶段路线图（v0.5.x+，逐项确认设计后实施）
 
-1. **应用内扩展商店** —— 官网同步脚本输出轻量 `index.json`，客户端支持浏览、搜索、作者精选、状态比对与一键安装/更新（安装版与便携版通用）。
-2. **工具条溢出折叠** —— 配置动作条最大可见项数，超出部分折叠进 `...` 二级菜单。
-3. **扩展按应用过滤 UI** —— 在扩展设置弹窗内可视化配置 `required apps` / `excluded apps`，不再局限于手写 YAML。
-4. **结果气泡升级** —— 支持滚轮滚动、轻量 Markdown 渲染、顶部复制/粘贴/钉住栏、找回上次结果。
-5. **扩展调试日志面板** —— 在扩展详情弹窗内展示最近执行日志、错误栈与 `console.log`，方便自定义扩展与 AI Skill 调试。
-6. **macOS / Linux 真机验收与多平台发布打包** —— 完善 `release.yml` 产出 `.dmg` / `.AppImage` / `.deb` 与多平台 `latest.json`。
-7. **老旧非 UIA 软件补位（MSAA / `LegacyIAccessible`）** —— 为 Fork 等缺乏 UIA `TextPattern` 的老程序提供非破坏性文本捕获，并在识别到非文本选区时避免误走剪贴板兜底。
+1. **macOS / Linux 真机验收与多平台发布打包** —— 完善 `release.yml` 产出 `.dmg` / `.AppImage` / `.deb` 与多平台 `latest.json`。
 
 ### 暂不计划
 

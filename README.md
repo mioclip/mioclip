@@ -54,10 +54,11 @@ Built with **pure Rust** and the **NSH (`nsh` 0.11.0)** Direct2D native UI runti
 Visit the [Official Website](https://mioclip.github.io/) or [GitHub Releases](https://github.com/mioclip/mioclip/releases/latest) to download:
 
 - **Windows Installer (`*-setup.exe`)** *(recommended)*: Standard Inno Setup installer with start-menu shortcut, `mioclip://` one-click web install protocol registration, `.mioclipextz` file associations, and clean uninstall.
-- **Portable Archive (`*-windows-x86_64.zip`)**: Extract anywhere and run `MioClip.exe` alongside its `nsh/` resource folder. Note: portable builds do not write to the registry, so use **Extensions → Install from URL** inside the app instead of `mioclip://` web one-click install.
+- **WinGet**: Install or upgrade from PowerShell with `winget install Unifan.MioClip` (manifest PR in progress).
+- **Portable Archive (`*-windows-x86_64.zip`)**: Extract anywhere and run `MioClip.exe` alongside its `nsh/` resource folder. Note: portable builds do not write to the registry, so use the in-app **Discover** tab or **Extensions → Install from URL** instead of `mioclip://` web one-click install.
 - **Built-in Signed Updater**: Automatic update checks with priority mirror switching and signature verification.
 
-User settings are stored under `%LOCALAPPDATA%\com.unifan.mioclip\` (with syncable `settings.json`, `rule_subscriptions.json`, `rules\`, and `extensions\` at the root, and machine-local `locals.json`, `secrets.json`, `cloud_sync.json`, `stats.json`, `mioclip.log`, and `rules_cache\` isolated under `local\`).
+User settings are stored under `%LOCALAPPDATA%\com.unifan.mioclip\` (with syncable `settings.json`, `rule_subscriptions.json`, `rules\`, and `extensions\` at the root, and machine-local `locals.json`, `secrets.json`, `cloud_sync.json`, `stats.json`, `mioclip.log`, `icon-cache\`, `store_cache\`, `storage\`, `data\`, and `rules_cache\` isolated under `local\`).
 
 ---
 
@@ -80,19 +81,22 @@ User settings are stored under `%LOCALAPPDATA%\com.unifan.mioclip\` (with syncab
 - **Event-Driven Hook & Zero Polling**: Low-level Windows mouse hook ignores idle motion (`0 Hz` when buttons are up), uses `WaitEvent` synchronization on the UI side, and reclaims working-set pages automatically when minimized to the tray (`~1.6–4 MB` RSS, `0%` idle CPU).
 
 ### 🎯 Non-Invasive Selection Capture Pipeline
-- **Four-Stage Capture Chain**: UI Automation (`TextPattern` / `TextPattern2` with real selection line bounds) → cursor-point accessibility → OLE clipboard → lossless Win32 clipboard fallback with format-complete backup and background contention restore.
+- **Multi-Stage Capture Chain**: Win32 `Edit` / `RichEdit` / WinForms / Delphi direct selection & editability reads with MSAA role/password fallback (fail-closed password checks, zero clipboard churn) → UI Automation (`TextPattern` / `TextPattern2` with real selection line bounds and Chromium cold-start wakeup retry) → cursor-point accessibility → OLE clipboard → lossless Win32 clipboard fallback with format-complete backup and background contention restore.
 - **Smart Input-Field Detection**: Long-press or double-click inside editable inputs offers one-click Paste; image viewers, file managers, and terminals are accurately distinguished.
 
 ### 🛡️ Declarative Rule Subscriptions (`mioclip.rules/v1`)
 - Subscribe to the [Official MioClip Ruleset](https://github.com/mioclip/mioclip-rules) or third-party HTTP/local `.json` manifests for per-app strategies (Pure UIA, Clipboard Fallback, Disabled), Office/WPS adapters, terminal auto-copy adapters (`Ctrl+Insert` / `Shift+Insert`), browser URL filters (`!` whitelist, `*` wildcards, `regex:`), and automatic mirror failover.
 - User-defined local rules always override subscribed rules cleanly.
 
-### 🧩 PopClip-Compatible Extensions, Folders & Embedded QuickJS (v0.4.0)
-- **153 Official Extensions**: Supports `.mioclipextz` / `.popclipextz` packages (YAML / JSON configs), URL templates, keystroke sequences, Shell/PowerShell actions, JS Modules (`module: main.js`), and sandboxed QuickJS (`mioclip.fetch` with SSE streaming `onChunk`, `XMLHttpRequest`, `mioclip.showImage` native SVG/WebP/GIF preview bubbles with 1-click copy preserving GIF animation, `file`/`folder` requirements + `mioclip.openPath`, `mioclip.openHtml`, `capture html` + GFM table Markdown conversion, cooperative spinner-click cancel).
+### 🧩 PopClip-Compatible Extensions, In-App Store & Embedded QuickJS (v0.5.0)
+- **In-App Extension Store (`Discover` Tab) & Updates**: Virtualized browsing, custom third-party HTTPS/loopback store sources, 6-hour per-source disk cache with mirror fallback, and one-shot startup update checks (subtle indicator dot on the sidebar & `Update extensions` button with a selectable batch update modal).
+- **150+ Official Extensions**: Supports `.mioclipextz` / `.popclipextz` packages (YAML / JSON configs), URL templates, keystroke sequences, Shell/PowerShell actions, JS Modules (`module: main.js`), and sandboxed QuickJS (`mioclip.fetch` with 15s default timeout, SSE streaming `onChunk` + 10s `idleTimeout`, `XMLHttpRequest`, `mioclip.showImage` native SVG/WebP/GIF preview bubbles with 1-click copy preserving GIF animation, `file`/`folder` requirements + `mioclip.openPath`, `mioclip.fs`, `mioclip.storage`, `mioclip.openHtml`, `capture html` + GFM table Markdown conversion, cooperative spinner-click cancel).
+- **Upgraded Result Bubbles & Loading Pill**: Native Markdown rendering, scrollable long content, detach/pin floating windows (`detach` / `alwaysOnTop` / `pinned`), tray recall (**Show Last Result**), and slow actions collapsing into a cancellable loading pill.
+- **Per-Extension App Filter, Source Viewer & Diagnostic Log Viewer**: Visual allow/deny app filtering per extension, upgraded source viewer (`Copy as Snippet`), and a bounded `5 MiB` diagnostic log modal (searchable source picker incl. `ext:<id>`, level filters, and per-device verbose logging toggle).
 - **Iconify Online Icons, DPAPI Secrets & UI Scale**: `iconify:<prefix>:<name>` online icon search with local disk cache & mirror fallback, Windows DPAPI-encrypted `local/secrets.json`, and 100%–150% per-device interface scaling.
 - **Cascading Horizontal Submenus & Nested Folders**: Up to 4 levels deep with hover expansion, single-item `auto unwrap`, user-toggleable `submenu option`, and popclip-style icon modifiers (`preserve-color`, `svg:`, `file:<rel>.svg`, `square`/`circle`/`monospaced`).
-- **Streamlined Extension Center**: Built-in **Cut** extension, direct drag-and-drop reordering & nesting, keyboard layout undo/redo (`Ctrl+Z` / `Ctrl+Shift+Z` / `Ctrl+Y`), empty folders without disclosure chevrons, smart insert near selection with auto-scroll, source viewer (`Copy as Snippet`), duplicate extension, clickable links in option descriptions, and `mioclip version` upgrade prompts.
-- **Tuned Floating Bar Ergonomics**: Default `40px` height with synced integer-enum size presets (`Compact` / `Standard` / `Large`, min `32px` text button width), standalone **Trigger & Position** settings tab, HiDPI DIP-consistent placement & edge flipping, synced Tooltip Speed, keyboard input auto-dismiss, and `150 DIP` dynamic AABB away auto-dismiss.
+- **Streamlined Extension Center**: Built-in **Cut** extension, direct drag-and-drop reordering & nesting, keyboard layout undo/redo (`Ctrl+Z` / `Ctrl+Shift+Z` / `Ctrl+Y`), empty folders without disclosure chevrons, smart insert near selection with auto-scroll, duplicate extension, clickable links in option descriptions, and `mioclip version` upgrade prompts.
+- **Tuned Floating Bar Ergonomics**: Default `40px` height with size presets (`Compact` / `Standard` / `Large` / `Extra Large`, min `32px` text button width), configurable max visible item count with overflow collapse (`...`), standalone **Trigger & Position** settings tab, HiDPI DIP-consistent placement & edge flipping, synced Tooltip Speed, keyboard input auto-dismiss, and `150 DIP` dynamic AABB away auto-dismiss.
 
 ### 📊 Local Usage Analytics & Native System Tray
 - Lightweight hourly/daily local usage storage (`today`, `7 days`, `30 days`, `6 months` with automatic rolling retention past 6 months).

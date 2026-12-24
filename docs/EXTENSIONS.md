@@ -144,8 +144,11 @@ MioClip 内置极速轻量 QuickJS 引擎，亚毫秒级冷启动，支持现代
 | :--- | :--- | :--- |
 | `mioclip.input.text` | `string` | 当前选中文本（经过正则收窄后的文本） |
 | `mioclip.input.fullText` | `string` | 原始未收窄的完整选中文本 |
+| `mioclip.context` | `object` | `{ appName, appIdentifier, process, platform, language, appVersion, extensionDir, dataDir, canPaste, canCut, hasFormatting }`（首次读取 `dataDir` 时按需创建 `local/data/<ext_id>/`） |
 | `mioclip.options.<id>` | `string \| boolean \| number` | 获取用户在设置界面配置的对应选项值（`list` 为 JSON 数组字符串） |
 | `mioclip.item` | `object \| null` | 通过 `from option` 展开的动态列表动作点击时注入当前条目对象（字段已按 schema 归一化为原生类型） |
+| `mioclip.fs` | `object` | 跨平台 UTF-8 文本文件 API（上限 `2 MiB`，支持 `~` 与环境变量展开、原子写入）：`exists(path)`、`readText(path)`、`writeText(path, content)`、`appendText(path, content)` |
+| `mioclip.storage` | `object` | 按扩展隔离的本机 KV 缓存（存于 `local/storage/`，上限 256 键 / `256 KiB`）：`get(key)`、`set(key, val, { ttl? })`、`remove(key)`、`clear()` |
 | `mioclip.readClipboard()` | `function(): string` | 读取系统剪贴板当前纯文本内容 |
 | `mioclip.copy(text)` | `function(text: string)` | 将文本写入系统剪贴板 |
 | `mioclip.paste(text?)` | `function(text?: string)` | 写入剪贴板并模拟粘贴快捷键输出到焦点光标处 |
@@ -165,7 +168,7 @@ MioClip 内置极速轻量 QuickJS 引擎，亚毫秒级冷启动，支持现代
 ```javascript
 const res = mioclip.run("git", ["status", "--short"], { showWindow: false });
 // res 对象结构: { stdout: string, stderr: string, code: number }
-// options 可选: { showWindow?: boolean, hideWindow?: boolean, stdin?: string }（支持 UTF-8 stdin 管道；Windows 默认隐藏控制台窗口）
+// options 可选: { showWindow?: boolean, hideWindow?: boolean, stdin?: string, cwd?: string }（支持 UTF-8 stdin 管道；Windows 默认隐藏控制台窗口）
 if (res.code === 0) {
   return res.stdout.trim() || "Worktree clean";
 }
@@ -176,7 +179,7 @@ if (res.code === 0) {
 ```javascript
 const res = mioclip.spawn(mioclip.options.exe_path, ["--action", "selection-text", mioclip.input.text]);
 // res 对象结构: { ok: boolean, pid: number, error: string }
-// options 可选: { showWindow?: boolean, hideWindow?: boolean, stdin?: string }（支持 UTF-8 stdin 管道；默认对启动脚本/CLI 隐藏控制台黑框）
+// options 可选: { showWindow?: boolean, hideWindow?: boolean, stdin?: string, cwd?: string }（支持 UTF-8 stdin 管道；默认对启动脚本/CLI 隐藏控制台黑框）
 if (!res.ok) {
   mioclip.showFailure(`启动失败: ${res.error}`);
 }
@@ -229,7 +232,7 @@ await mioclip.fetch("https://api.example.com/v1/chat/completions", {
 | `btoa(str)` | `const b64 = btoa("hello");` | Base64 编码 |
 | `atob(b64)` | `const str = atob("aGVsbG8=");` | Base64 解码 |
 | `JSON.parse` / `JSON.stringify` | `JSON.stringify(obj)` | 标准 JSON 序列化与反序列化 |
-| `console.log(...)` | `console.log("debug info")` | 输出日志到开发控制台 |
+| `console.log(...)` / `warn` / `error` | `console.log("debug info")` | 输出到有界诊断日志（`local/mioclip.log`，来源 `ext:<id>`，单次运行上限 50 条 / `16 KiB`），可在 **设置 → 关于 → 诊断日志** 中实时筛选查看 |
 
 ---
 

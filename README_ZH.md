@@ -54,10 +54,11 @@ https://github.com/user-attachments/assets/214e61ce-216a-46f3-bc83-5e834202355a
 前往 [MioClip 官网](https://mioclip.github.io/zh/) 或 [GitHub Releases 最新发布页](https://github.com/mioclip/mioclip/releases/latest) 下载：
 
 - **Windows 安装包（`*-setup.exe`）**（推荐）：标准 Inno Setup 安装程序，支持开始菜单快捷方式、`mioclip://` 网页一键安装协议注册、`.mioclipextz` 文件关联与规范卸载。
-- **免安装便携版（`*-windows-x86_64.zip`）**：解压后保持 `MioClip.exe` 与同级 `nsh/` 目录完整即可直接运行。注意：便携版不写注册表，不支持网页一键安装（请在客户端内使用「扩展 → 通过链接安装」）。
+- **WinGet 包管理器**：在 PowerShell 中执行 `winget install Unifan.MioClip`（包清单 PR 审核中）。
+- **免安装便携版（`*-windows-x86_64.zip`）**：解压后保持 `MioClip.exe` 与同级 `nsh/` 目录完整即可直接运行。注意：便携版不写注册表，不支持网页一键安装（请在客户端内使用「发现扩展」商店或「扩展 → 通过链接安装」）。
 - **应用内签名热更新**：内置国内镜像优先级切换与签名校验，检查、下载与重启更新一键完成。
 
-配置保存在 `%LOCALAPPDATA%\com.unifan.mioclip\`（根目录存放可同步的 `settings.json`、`rule_subscriptions.json`、`rules\`、`extensions\`；`local\` 子目录隔离仅限本机的 `locals.json`、`secrets.json`、`cloud_sync.json`、`stats.json`、`mioclip.log`、`rules_cache\`）。
+配置保存在 `%LOCALAPPDATA%\com.unifan.mioclip\`（根目录存放可同步的 `settings.json`、`rule_subscriptions.json`、`rules\`、`extensions\`；`local\` 子目录隔离仅限本机的 `locals.json`、`secrets.json`、`cloud_sync.json`、`stats.json`、`mioclip.log`、`icon-cache\`、`store_cache\`、`storage\`、`data\`、`rules_cache\`）。
 
 ---
 
@@ -79,20 +80,23 @@ https://github.com/user-attachments/assets/214e61ce-216a-46f3-bc83-5e834202355a
 - **Rust + NSH Direct2D 原生绘制**：无 Chromium、无 WebView2，矢量图标与窗口渲染轻快顺滑。
 - **零轮询事件驱动**：底层鼠标钩子空闲移动直接滤除（`0 Hz` 空闲唤醒），前后端通过 `EventWaiter` 零线程阻塞通信，收起至托盘后自动压缩工作集，实现 **0% 空闲 CPU** 与 **~1.6–4 MB 常驻内存**。
 
-### 🎯 四阶无感划词与智能可编辑探测
-- **渐进捕获管线**：UI Automation（支持 `TextPattern` / `TextPattern2` 真实选区换行矩形）→ 光标悬停树解析 → OLE 无锁剪贴板 → 带冲突防丢保护的 Win32 剪贴板回退。
+### 🎯 无感划词捕获与智能可编辑探测
+- **多阶渐进捕获管线**：Win32 `Edit` / `RichEdit` / WinForms / Delphi 原生直读与 MSAA 角色/密码检测（密码控件 fail-closed 拦截、零剪贴板扰动）→ UI Automation（支持 `TextPattern` / `TextPattern2` 真实选区换行矩形及 Chromium 冷启动唤醒重试）→ 光标悬停树解析 → OLE 无锁剪贴板 → 带冲突防丢保护的 Win32 剪贴板回退。
 - **输入区长按/双击粘贴**：精准区分图片查看器、文件列表、富文本输入框、专业编辑器与终端。
 
 ### 🛡️ 声明式规则订阅系统 (`mioclip.rules/v1`)
 - 默认内置并自动同步 [MioClip 官方规则集](https://github.com/mioclip/mioclip-rules)，支持远程 HTTPS / `mioclip://` 一键订阅与本地 JSON 规则导入。
 - 深度覆盖 Office / WPS、Herdr 与 SSH 终端（自动复制 + `Ctrl+Insert`/`Shift+Insert`）、UU 远程静默、浏览器网址规则（`!` 白名单 / 通配符 / `regex:`）；**用户本地手写规则优先级始终高于订阅规则**。
 
-### 🧩 PopClip 扩展生态、文件夹子菜单与内置 QuickJS（v0.4.0）
-- **153 款官方扩展**：兼容 `.mioclipextz` / `.popclipextz` 扩展包（YAML / JSON）、URL 模板、模拟组合键、Shell / PowerShell 脚本、JS Module（`module: main.js`）以及内置 **QuickJS** 异步脚本引擎（`mioclip.fetch` 流式 `onChunk`、`XMLHttpRequest` 垫片、`mioclip.showImage` 原生 SVG/WebP/GIF 图片气泡预览与一键复制保留动图、`file`/`folder` 门禁 + `mioclip.openPath`、`mioclip.openHtml` 离线 HTML 预览、`capture html` + GFM 表格转 Markdown、点击加载图标协作取消）。
+### 🧩 PopClip 扩展生态、应用内商店与内置 QuickJS（v0.5.0）
+- **应用内扩展商店（「发现扩展」）与启动更新检测**：虚拟化列表浏览、自定义第三方 HTTPS / 回环商店源、按源 6 小时磁盘缓存与镜像回退；启动时单次检测扩展更新（侧边栏与「更新扩展」按钮柔和角标提示，弹窗支持勾选、全选、反选批量更新）。
+- **150+ 款官方扩展**：兼容 `.mioclipextz` / `.popclipextz` 扩展包（YAML / JSON）、URL 模板、模拟组合键、Shell / PowerShell 脚本、JS Module（`module: main.js`）以及内置 **QuickJS** 异步脚本引擎（`mioclip.fetch` 默认 15s 超时、流式 `onChunk` + 默认 10s `idleTimeout`、`XMLHttpRequest` 垫片、`mioclip.showImage` 原生 SVG/WebP/GIF 图片气泡预览与一键复制保留动图、`file`/`folder` 门禁 + `mioclip.openPath`、`mioclip.fs`、`mioclip.storage`、`mioclip.openHtml` 离线 HTML 预览、`capture html` + GFM 表格转 Markdown、点击加载图标协作取消）。
+- **升级版结果气泡与加载胶囊**：原生支持轻量 Markdown 渲染、长内容滚动、独立置顶浮窗（`detach` / `alwaysOnTop` / `pinned`）与托盘「显示上次结果」回看；慢动作自动折叠为可取消加载胶囊。
+- **单扩展应用过滤、源码查看器与诊断日志**：可视化配置单个扩展的应用黑白名单；升级版源码查看器（支持复制为 Snippet）；上限 `5 MiB` 的有界诊断日志查看器（支持源筛选含 `ext:<id>`、级别过滤、防抖搜索与本机详细日志开关）。
 - **Iconify 在线图标、DPAPI 加密与界面缩放**：支持 `iconify:<prefix>:<name>` 在线图标搜索与本地磁盘缓存多镜像回退；`local/secrets.json` 默认启用 Windows DPAPI 加密存储；支持 100%–150% 分设备界面缩放。
 - **多层横向子菜单与嵌套文件夹**：最多支持 4 层悬停展开（移到空白处保持展开），支持 `submenu option` 折叠/平铺切换、单子项 `auto unwrap` 自动直出，以及 `preserve-color` / `svg:` / `file:<rel>.svg` / `square` / `circle` / `monospaced` 图标修饰。
-- **高效扩展中心**：内置**剪切（Cut）**动作、列表项直接拖拽排序与入组、纯快捷键撤销/重做排序（`Ctrl+Z` / `Ctrl+Shift+Z` / `Ctrl+Y`）、空文件夹自动隐藏箭头、新建文件夹/分隔符优先插在选中项后并自动滚入视野、精简文件夹弹窗、查看源码（支持复制为 Snippet）、创建副本、选项描述可点击链接以及 `mioclip version` 最低版本升级提示。
-- **工具条交互打磨**：默认 `40px` 高度并支持可同步的三档 **工具条大小**（`紧凑` / `标准` / `舒适`，最小文字宽度统一 `32px`）；独立 **触发与位置** 设置页签（含水平/垂直偏移与按钮提示速度）；HiDPI 自适应翻转定位、键盘输入自动隐藏及动态 AABB 离开 `150 DIP` 自动隐藏。
+- **高效扩展中心**：内置**剪切（Cut）**动作、列表项直接拖拽排序与入组、纯快捷键撤销/重做排序（`Ctrl+Z` / `Ctrl+Shift+Z` / `Ctrl+Y`）、空文件夹自动隐藏箭头、新建文件夹/分隔符优先插在选中项后并自动滚入视野、精简文件夹弹窗、创建副本、选项描述可点击链接以及 `mioclip version` 最低版本升级提示。
+- **工具条交互打磨**：默认 `40px` 高度并支持四档 **工具条大小**（`紧凑` / `标准` / `舒适` / `特大`，最小文字宽度统一 `32px`）；可配置最大可见动作数并自动溢出折叠（`...`）；独立 **触发与位置** 设置页签（含水平/垂直偏移与按钮提示速度）；HiDPI 自适应翻转定位、键盘输入自动隐藏及动态 AABB 离开 `150 DIP` 自动隐藏。
 
 ### 📊 轻量本地用量统计与原生系统托盘
 - 按小时/天轻量存储弹出次数、调用转化率与扩展排行，支持 **今天 / 近 7 天 / 近 30 天 / 近 6 个月** 查看并自动低开销滚动清理超过 6 个月的历史记录。
