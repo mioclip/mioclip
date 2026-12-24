@@ -9,6 +9,8 @@ pub mod stats;
 pub mod store;
 pub mod sub_bridge;
 
+#[cfg(any(windows, test))]
+mod screens;
 mod types;
 
 pub use types::*;
@@ -1615,6 +1617,9 @@ fn monitor_scale(_point_px: (i32, i32), _hwnd: isize) -> f64 {
 
 #[cfg(windows)]
 fn monitor_work_area(point_px: (i32, i32), scale: f64) -> Option<[f32; 4]> {
+    if let Some(sc) = screens::ScreenLayout::current().screen_for_point(point_px) {
+        return Some(sc.work_logical);
+    }
     use windows::Win32::Foundation::POINT;
     use windows::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
@@ -2064,14 +2069,44 @@ fn deliver(event: Message) {
     } else {
         (s.mouse_end.x, s.mouse_end.y)
     };
+    #[cfg(windows)]
+    let screen_layout = screens::ScreenLayout::current();
+    #[cfg(windows)]
+    let scale_screen = screen_layout.screen_for_point(scale_pt);
+    #[cfg(windows)]
+    let scale = scale_screen
+        .map(|sc| f64::from(sc.scale))
+        .unwrap_or_else(|| monitor_scale(scale_pt, s.hwnd));
+    #[cfg(not(windows))]
     let scale = monitor_scale(scale_pt, s.hwnd);
     let anchor = s
         .anchor_with(m.prefs.bar_offset, scale)
         .unwrap_or_else(|| mioclip_core::Anchor::at(s.mouse_end, Place::Below));
+    #[cfg(windows)]
+    let anchor_screen = screen_layout
+        .screen_for_point((anchor.x, anchor.avoid_bottom))
+        .or(scale_screen);
+    #[cfg(windows)]
+    let work_area = anchor_screen
+        .map(|sc| sc.work_logical)
+        .or_else(|| monitor_work_area((anchor.x, anchor.avoid_bottom), scale));
+    #[cfg(not(windows))]
     let work_area = monitor_work_area((anchor.x, anchor.avoid_bottom), scale);
     let bar_h = f64::from(m.prefs.bar_size.height_px() * m.prefs.ui_scale.factor());
-    let above_y = anchor.avoid_top as f64 / scale - bar_h;
-    let below_y = anchor.avoid_bottom as f64 / scale;
+    #[cfg(windows)]
+    let to_logical_x = |x_px: i32| -> f64 {
+        anchor_screen.map_or_else(|| x_px as f64 / scale, |sc| sc.phys_x_to_logical(x_px))
+    };
+    #[cfg(not(windows))]
+    let to_logical_x = |x_px: i32| -> f64 { x_px as f64 / scale };
+    #[cfg(windows)]
+    let to_logical_y = |y_px: i32| -> f64 {
+        anchor_screen.map_or_else(|| y_px as f64 / scale, |sc| sc.phys_y_to_logical(y_px))
+    };
+    #[cfg(not(windows))]
+    let to_logical_y = |y_px: i32| -> f64 { y_px as f64 / scale };
+    let above_y = to_logical_y(anchor.avoid_top) - bar_h;
+    let below_y = to_logical_y(anchor.avoid_bottom);
     let fits_above = match work_area {
         Some([_, wt, _, _]) => above_y >= f64::from(wt) + 4.0,
         None => above_y >= 4.0,
@@ -2090,7 +2125,7 @@ fn deliver(event: Message) {
         && s.pos_level != mioclip_core::PosLevel::SelFull
         && (anchor.avoid_bottom - s.mouse_end.y) as f64 > 240.0 * scale
     {
-        s.mouse_end.y as f64 / scale + (14 + m.prefs.bar_offset) as f64
+        to_logical_y(s.mouse_end.y) + (14 + m.prefs.bar_offset) as f64
     } else {
         below_y
     };
@@ -2107,7 +2142,7 @@ fn deliver(event: Message) {
         stats::PopupTrigger::Selection
     };
     let rev = m.revision.wrapping_add(1);
-    let anchor_x = anchor.x as f64 / scale + m.prefs.bar_offset_x as f64;
+    let anchor_x = to_logical_x(anchor.x) + m.prefs.bar_offset_x as f64;
     let place_str = if placed_above { "above" } else { "below" };
     m.last_anchor = Some((anchor_x, y, place_str, s.hwnd, work_area));
     m.last_scale = scale;
@@ -2301,7 +2336,18 @@ impl AppBackend for LiveBackend {
     }
 
     fn cursor_pos_dip(&self) -> Option<(f32, f32)> {
-        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+        #[cfg(windows)]
+        {
+            let pt = win::cursor_pos();
+            if let Some((x, y)) =
+                screens::ScreenLayout::current().phys_point_to_logical((pt.x, pt.y))
+            {
+                return Some((x as f32, y as f32));
+            }
+            let scale = MODEL.lock().unwrap().last_scale.max(1.0);
+            Some(((pt.x as f64 / scale) as f32, (pt.y as f64 / scale) as f32))
+        }
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             let pt = win::cursor_pos();
             let scale = MODEL.lock().unwrap().last_scale.max(1.0);
