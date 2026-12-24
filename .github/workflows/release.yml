@@ -112,6 +112,8 @@ jobs:
           retention-days: 3
 
   build-macos-arm64:
+    # Temporarily disabled until macOS release is ready
+    if: false
     name: macOS (arm64)
     runs-on: macos-15
     steps:
@@ -166,7 +168,7 @@ jobs:
 
   publish-release:
     name: Manifest & Release
-    needs: [build-windows-x64, build-macos-arm64]
+    needs: [build-windows-x64]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -225,10 +227,14 @@ jobs:
             echo "WARNING: NSH_UPDATER_PRIVATE_KEY not set; generating unsigned latest.json." >&2
           fi
 
+          ARCHIVE_ARGS=("release-assets/${WIN_ARCHIVE}")
+          if [ -f "release-assets/${MAC_ARCHIVE}" ]; then
+            ARCHIVE_ARGS+=("release-assets/${MAC_ARCHIVE}")
+          fi
+
           nsh update-manifest \
             "${MANIFEST_ARGS[@]}" \
-            "release-assets/${WIN_ARCHIVE}" \
-            "release-assets/${MAC_ARCHIVE}"
+            "${ARCHIVE_ARGS[@]}"
 
           if [ -n "$KEY_FILE" ] && [ ! -f release-assets/latest.json.sig ]; then
             echo "Missing release-assets/latest.json.sig" >&2
@@ -240,22 +246,24 @@ jobs:
           fi
 
           python3 - "release-assets/latest.json" "$WIN_ARCHIVE" "$MAC_ARCHIVE" <<'PY'
-          import json, sys
+          import json, os, sys
           manifest_path, win_archive, mac_archive = sys.argv[1], sys.argv[2], sys.argv[3]
           with open(manifest_path, "r", encoding="utf-8") as f:
               manifest = json.load(f)
           platforms = manifest.get("platforms") or {}
           assert platforms.get("windows-x86_64", {}).get("url") == win_archive, f"Unexpected windows-x86_64 entry: {platforms.get('windows-x86_64')}"
-          assert platforms.get("macos-aarch64", {}).get("url") == mac_archive, f"Unexpected macos-aarch64 entry: {platforms.get('macos-aarch64')}"
+          if os.path.exists(f"release-assets/{mac_archive}"):
+              assert platforms.get("macos-aarch64", {}).get("url") == mac_archive, f"Unexpected macos-aarch64 entry: {platforms.get('macos-aarch64')}"
           assert str(manifest.get("notes", "")).strip(), "Missing release notes in latest.json"
           zh = (manifest.get("localizedNotes") or {}).get("zh-CN") or {}
           assert str(zh.get("url", "")).strip(), "Missing zh-CN localizedNotes in latest.json"
-          print("Verified latest.json with windows-x86_64 and macos-aarch64 entries.")
+          print("Verified latest.json.")
           PY
 
           cp "${NOTES_DIR}/release-body.md" release-assets/RELEASE_NOTES.md
           (
             cd release-assets
+            shopt -s nullglob
             sha256sum *.exe *.zip *.tar.gz *.dmg > SHA256SUMS.txt
           )
           cat release-assets/latest.json
@@ -277,8 +285,6 @@ jobs:
           files: |
             release-assets/*.exe
             release-assets/*.zip
-            release-assets/*.tar.gz
-            release-assets/*.dmg
             release-assets/latest.json
             release-assets/latest.json.sig
             release-assets/notes.*.md

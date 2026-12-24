@@ -9,7 +9,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - Selectable batch extension update modal triggered from a refined update indicator dot on the "Check for updates" button, allowing users to pick which extensions to upgrade.
-- macOS arm64 release packaging (`.dmg` and updater `.tar.gz`), release CI job, `mioclip://` deep links, glass UI parity, and an Accessibility permission banner with a quick Settings shortcut and zero-tray-overhead refresh.
 
 ### Changed
 - Upgraded long-selection gesture handling to a continuous activity-renewal model: 5s base window with 4s continuous renewal (up to 15s for plain drags, 30s for wheel-assisted or I-Beam text drags, non-resurrectable after stalls), wheel scrolling during drag now preserves selection state and cancels accidental Hold triggers, and direct drags into unfocused windows are allowed on edge overshoot while still blocking title-bar moves.
@@ -18,8 +17,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - Fixed toolbar and cursor coordinate offset on mixed-DPI multi-monitor Windows setups (e.g., 100% primary with a 150% secondary monitor) by aligning physical-to-logical conversion with NSH's per-monitor screen layout (#9).
 - Fixed cold-start selection misses in dormant Chromium UIA trees (bounded cold-start retry) and idle Herdr auto-copy terminals (fast path before cross-process Win32 probes plus cold-wakeup initial sample guarantee).
-- Fixed macOS live selection capture, clipboard backup, bar positioning, and transparent overlay panel hover lag (avoiding `BoxNone` `pointer_events` on macOS overlays).
-- Hardened macOS/Linux path expansion, open/reveal, process spawning, and `PATH` resolution in extension execution.
 - Fixed vertical wrapping in short button tooltips.
 
 ## [0.5.0] - 2026-12-23
