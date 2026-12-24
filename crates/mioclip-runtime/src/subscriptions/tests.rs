@@ -92,6 +92,11 @@ fn seed_official_manifest_parses_cleanly_with_zero_incompatibilities() {
             None,
         );
         assert_eq!(wt_profile.auto_copy_ms, Some(160));
+        assert!(
+            wt_profile
+                .editable_cursors
+                .contains(&mioclip_core::manifest::CursorKind::Custom)
+        );
         let wt_policy = compiled.action_policy_for_process("windowsterminal.exe");
         assert_eq!(
             wt_policy.copy_shortcut,

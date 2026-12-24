@@ -13,7 +13,7 @@
   "author": "MioClip Team",
   "homepage": "https://github.com/mioclip/mioclip-rules",
   "version": "1.3.1",
-  "updatedAt": "2026-12-24T03:38:55Z",
+  "updatedAt": "2026-12-24T10:48:00Z",
   "minAppVersion": "0.1.0",
   "ttlSec": 43200,
   "rules": [
@@ -341,7 +341,8 @@
         "editableCursors": [
           "ibeam",
           "arrow",
-          "hidden"
+          "hidden",
+          "custom"
         ],
         "clientAreaOnly": true,
         "clientInsets": {
