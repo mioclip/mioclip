@@ -579,8 +579,15 @@ pub(super) fn read_auto_copy(
     let hwnd = win::to_hwnd(trigger.hwnd);
     let same_fg = || win::foreground_window().is_some_and(|fg| win::same_root_window(fg, hwnd));
     let current = || same_fg() && win::tick_count().wrapping_sub(trigger.release_ms) <= window_ms;
+    let max_cold_ms = window_ms.max(2_000);
     let mut checked_seq: Option<u32> = None;
-    while current() {
+    let mut attempted_initial_sample = false;
+    while {
+        let elapsed = win::tick_count().wrapping_sub(trigger.release_ms);
+        same_fg() && (elapsed <= window_ms || (!attempted_initial_sample && elapsed <= max_cold_ms))
+    } {
+        let is_initial_sample = !attempted_initial_sample;
+        attempted_initial_sample = true;
         let seq = sequence_number();
         if fresh_copy(trigger.clipboard_sequence, seq) && checked_seq != Some(seq) {
             let outcome = 'lock: {
@@ -613,11 +620,12 @@ pub(super) fn read_auto_copy(
                 }
                 let text = read_text_locked();
                 let seq_after = sequence_number();
+                let within_window = win::tick_count().wrapping_sub(trigger.release_ms) <= window_ms;
                 Some(classify_auto_copy_sample(
                     trigger.clipboard_sequence,
                     locked_seq,
                     seq_after,
-                    current(),
+                    same_fg() && (within_window || is_initial_sample),
                     text,
                 ))
             };
@@ -631,6 +639,9 @@ pub(super) fn read_auto_copy(
                     AutoCopyOutcome::RetryStale => {}
                 }
             }
+        }
+        if !current() {
+            break;
         }
         std::thread::sleep(std::time::Duration::from_millis(4));
     }

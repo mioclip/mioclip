@@ -183,6 +183,60 @@ impl Engine {
             _ => None,
         };
 
+        let effective_point_hwnd = if drag_overshot_window {
+            start_hwnd
+        } else {
+            point_hwnd
+        };
+
+        // Fast path for auto-copy adapters that skip UIA (e.g. Herdr GPUI terminal).
+        // Run before `resolve_win32_target_probe` so cross-process probes cannot
+        // consume the `autoCopyMs` polling window on cold wakeup.
+        let auto_copy_eligible = profile.auto_copy_ms.filter(|&ms| ms > 0).is_some()
+            && !triggered_by_user
+            && win::same_root_window(trigger_hwnd, hwnd)
+            && trigger.clipboard_sequence != 0
+            && profile.mode != Some(crate::rules::AppCaptureMode::PureUia)
+            && (self.clipboard_enabled
+                || profile.mode == Some(crate::rules::AppCaptureMode::Aggressive));
+        if trigger.kind != crate::hook::gesture::TriggerKind::Hold
+            && profile.uia_skip
+            && auto_copy_eligible
+            && let Some(auto_ms) = profile.auto_copy_ms
+            && let Some(text) = clipboard::read_auto_copy(trigger, auto_ms)
+        {
+            let (is_editable, _) = self.resolve_editability(
+                hwnd,
+                trigger,
+                trigger_hwnd,
+                effective_point_hwnd,
+                &process,
+                &profile,
+                is_ibeam,
+                None,
+            );
+            tracing::debug!(
+                process = %process,
+                auto_ms,
+                elapsed_ms = win::tick_count().wrapping_sub(trigger.release_ms),
+                chars = text.chars().count(),
+                "captured text via auto-copy (uia skipped)"
+            );
+            return Some(Selection {
+                text,
+                is_editable,
+                prefer_place,
+                process,
+                hwnd: hwnd.0 as isize,
+                mouse_start: trigger.mouse_start,
+                mouse_end: trigger.mouse_end,
+                trigger_kind: Some(trigger.kind),
+                method: CaptureMethod::Clipboard,
+                pos_level: trigger.fallback_pos_level,
+                ..Default::default()
+            });
+        }
+
         let win32_probe = legacy::resolve_win32_target_probe(
             hwnd,
             trigger.kind,
@@ -213,12 +267,6 @@ impl Engine {
             }
             return None;
         }
-
-        let effective_point_hwnd = if drag_overshot_window {
-            start_hwnd
-        } else {
-            point_hwnd
-        };
 
         // Fast path for Hold gestures: no selected text to extract.
         if trigger.kind == crate::hook::gesture::TriggerKind::Hold {
@@ -262,51 +310,6 @@ impl Engine {
                 process,
                 hwnd: hwnd.0 as isize,
                 trigger_kind: Some(trigger.kind),
-                ..Default::default()
-            });
-        }
-
-        // Fast path for auto-copy adapters that skip UIA (e.g. Herdr GPUI terminal).
-        let auto_copy_eligible = profile.auto_copy_ms.filter(|&ms| ms > 0).is_some()
-            && !triggered_by_user
-            && win::same_root_window(trigger_hwnd, hwnd)
-            && trigger.clipboard_sequence != 0
-            && profile.mode != Some(crate::rules::AppCaptureMode::PureUia)
-            && (self.clipboard_enabled
-                || profile.mode == Some(crate::rules::AppCaptureMode::Aggressive));
-        if profile.uia_skip
-            && auto_copy_eligible
-            && let Some(auto_ms) = profile.auto_copy_ms
-            && let Some(text) = clipboard::read_auto_copy(trigger, auto_ms)
-        {
-            let (is_editable, _) = self.resolve_editability(
-                hwnd,
-                trigger,
-                trigger_hwnd,
-                effective_point_hwnd,
-                &process,
-                &profile,
-                is_ibeam,
-                win32_probe.as_ref(),
-            );
-            tracing::debug!(
-                process = %process,
-                auto_ms,
-                elapsed_ms = win::tick_count().wrapping_sub(trigger.release_ms),
-                chars = text.chars().count(),
-                "captured text via auto-copy (uia skipped)"
-            );
-            return Some(Selection {
-                text,
-                is_editable,
-                prefer_place,
-                process,
-                hwnd: hwnd.0 as isize,
-                mouse_start: trigger.mouse_start,
-                mouse_end: trigger.mouse_end,
-                trigger_kind: Some(trigger.kind),
-                method: CaptureMethod::Clipboard,
-                pos_level: trigger.fallback_pos_level,
                 ..Default::default()
             });
         }

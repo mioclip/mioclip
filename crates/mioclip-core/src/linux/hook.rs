@@ -24,9 +24,13 @@ use crate::types::{Point, Rect};
 pub const QUEUE_SIZE: usize = 512;
 
 static SENDER: Mutex<Option<SyncSender<RawMouseEvent>>> = Mutex::new(None);
+const DRAG_ACTIVITY_THROTTLE_MS: u32 = 500;
 static LEFT_DOWN: AtomicBool = AtomicBool::new(false);
 static DOWN_X: AtomicI32 = AtomicI32::new(0);
 static DOWN_Y: AtomicI32 = AtomicI32::new(0);
+static LAST_MOVE_X: AtomicI32 = AtomicI32::new(0);
+static LAST_MOVE_Y: AtomicI32 = AtomicI32::new(0);
+static LAST_MOVE_MS: AtomicU32 = AtomicU32::new(0);
 static DOWN_PRIMARY_SEQ: AtomicU32 = AtomicU32::new(0);
 static UP_PRIMARY_SEQ: AtomicU32 = AtomicU32::new(0);
 static DRAG_EXCEEDED: AtomicBool = AtomicBool::new(false);
@@ -476,6 +480,9 @@ fn parse_xrecord_event(chunk: &[u8], keymap: Option<&KeymapCache>) -> Option<Raw
                 1 => {
                     DOWN_X.store(point.x, Ordering::Relaxed);
                     DOWN_Y.store(point.y, Ordering::Relaxed);
+                    LAST_MOVE_X.store(point.x, Ordering::Relaxed);
+                    LAST_MOVE_Y.store(point.y, Ordering::Relaxed);
+                    LAST_MOVE_MS.store(now_ms, Ordering::Relaxed);
                     DOWN_PRIMARY_SEQ.store(
                         crate::capture::clipboard::primary_change_count(),
                         Ordering::Release,
@@ -486,12 +493,7 @@ fn parse_xrecord_event(chunk: &[u8], keymap: Option<&KeymapCache>) -> Option<Raw
                     LEFT_DOWN.store(true, Ordering::Relaxed);
                     MouseEventKind::LeftDown
                 }
-                4..=7 => {
-                    LEFT_DOWN.store(false, Ordering::Relaxed);
-                    DRAG_EXCEEDED.store(false, Ordering::Relaxed);
-                    DRAG_SAW_IBEAM.store(false, Ordering::Relaxed);
-                    MouseEventKind::Wheel
-                }
+                4..=7 => MouseEventKind::Wheel,
                 _ => {
                     LEFT_DOWN.store(false, Ordering::Relaxed);
                     DRAG_EXCEEDED.store(false, Ordering::Relaxed);
@@ -538,14 +540,29 @@ fn parse_xrecord_event(chunk: &[u8], keymap: Option<&KeymapCache>) -> Option<Raw
                 }
             }
             if DRAG_EXCEEDED.load(Ordering::Relaxed) {
-                return None;
+                let last_ms = LAST_MOVE_MS.load(Ordering::Relaxed);
+                if now_ms.wrapping_sub(last_ms) < DRAG_ACTIVITY_THROTTLE_MS {
+                    return None;
+                }
+                let dx = i64::from(point.x - LAST_MOVE_X.load(Ordering::Relaxed));
+                let dy = i64::from(point.y - LAST_MOVE_Y.load(Ordering::Relaxed));
+                if dx * dx + dy * dy < 64 {
+                    return None;
+                }
+                LAST_MOVE_X.store(point.x, Ordering::Relaxed);
+                LAST_MOVE_Y.store(point.y, Ordering::Relaxed);
+                LAST_MOVE_MS.store(now_ms, Ordering::Relaxed);
+            } else {
+                let dx = i64::from(point.x - DOWN_X.load(Ordering::Relaxed));
+                let dy = i64::from(point.y - DOWN_Y.load(Ordering::Relaxed));
+                if dx * dx + dy * dy < 64 {
+                    return None;
+                }
+                DRAG_EXCEEDED.store(true, Ordering::Relaxed);
+                LAST_MOVE_X.store(point.x, Ordering::Relaxed);
+                LAST_MOVE_Y.store(point.y, Ordering::Relaxed);
+                LAST_MOVE_MS.store(now_ms, Ordering::Relaxed);
             }
-            let dx = i64::from(point.x - DOWN_X.load(Ordering::Relaxed));
-            let dy = i64::from(point.y - DOWN_Y.load(Ordering::Relaxed));
-            if dx * dx + dy * dy < 64 {
-                return None;
-            }
-            DRAG_EXCEEDED.store(true, Ordering::Relaxed);
             Some(RawMouseEvent {
                 kind: MouseEventKind::Move,
                 point,

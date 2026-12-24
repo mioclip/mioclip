@@ -98,14 +98,16 @@ graph TD
 
 ### 2.2 防误触与抖动过滤 (Jitter, Drag Tolerance & Titlebar Avoidance)
 * **最小移动阈值 (`MIN_DRAG_DISTANCE = 8px`)**：用户点按鼠标时的手部生理抖动（$\sqrt{\Delta x^2 + \Delta y^2} < 8\text{px}$）不会被误判为划词。
-* **拖拽时间上限 (`MAX_DRAG_TIME_MS = 8000ms`)**：按住左键移动超过 8 秒的连续手势，属于窗口拖拽、画图涂鸦或游戏控制，状态机自动丢弃，绝不弹出动作条。
+* **拖拽时间上限（基础 `BASE_DRAG_TIME_MS = 5000ms` + 连续活跃续期 `DRAG_RENEWAL_IDLE_MS = 4000ms`）**：按下左键前 5 秒免检；超过 5 秒后需每 4 秒内持续有鼠标明显移动（`≥ 8px`）或滚轮滚动才能续期，一旦中途停滞超过 4 秒立即失效（防临松手抖动复活）。普通拖拽总封顶 **15 秒**（`MAX_DRAG_TIME_MS = 15000ms`），滚轮拖拽与 `I-Beam` 文本光标拖拽总封顶 **30 秒**（`MAX_EXTENDED_DRAG_TIME_MS = 30000ms`）。
+* **滚轮辅助拖选与钩子节流活跃追踪**：按住左键期间滚动滚轮（Windows `WM_MOUSEWHEEL` / `WM_MOUSEHWHEEL`、Linux 按钮 `4..=7`、macOS `kCGEventScrollWheel`）不会清空拖拽状态，而是标记 `drag_scrolled = true` 并刷新活跃时间戳（同时取消长按 `Hold`），从而允许起止指针位移 `< 8px` 的长文本滚动选区触发。拖拽期间的鼠标移动续期信号在钩子内按 **`500ms` 节流 + 相对上次采样点位移 `≥ 8px`** 才转发，保持热路径开销趋近于零。
 * **窗口移动避让 (`WINDOW_MOVE_TOLERANCE`)**：
   * 在鼠标按下与释放时分别比对目标窗口的 `Rect`；
-  * 若窗口自身发生了位移或尺寸变化（例如拖动标题栏移动窗口、拖动右下角调整大小），状态机判定为窗口管理行为，放弃选区生成。
+  * 若窗口自身发生了位移或尺寸变化（例如拖动标题栏移动窗口、拖动右下角调整大小），状态机判定为窗口管理行为，放弃选区生成；
+  * **未聚焦窗口直接拖选激活放行**：若按下时 `WH_MOUSE_LL` 捕获到的前台窗口仍是上一个应用、而松手时目标窗口已切为前台，只要窗口矩形未超出 `WINDOW_MOVE_TOLERANCE` 位移，即使松手越过窗口边缘也仍判定为合法拖选（拖标题栏移动/缩放依然严格拦截）。
 
 ### 2.3 四类手势判定状态机 (Drag, Click, Hold, Hotkey)
 1. **划选选择 (`TriggerKind::Drag`)**：
-   * 状态迁移：`LeftDown` $\to$ `Move`（位移 $\ge 8\text{px}$ 且时间 $< 8\text{s}$ 且窗口未移动） $\to$ `LeftUp`。
+   * 状态迁移：`LeftDown` $\to$ `Move`（位移 $\ge 8\text{px}$ 或按住期间触发过滚轮）且满足时间上限（基础 5s 免检，超 5s 后每 4s 内持续有移动或滚轮续期；普通封顶 15s，滚轮或 `I-Beam` 封顶 30s，停滞超 4s 锁死不可复活）且窗口未移动 $\to$ `LeftUp`。
 2. **多击选择 (`TriggerKind::DoubleClick` / `TripleClick`)**：
    * 状态迁移：两次 `LeftDown`/`LeftUp` 间隔小于系统双击时间（`GetDoubleClickTime()`，通常 500ms），且坐标距离 $\le 3\text{px}$。
 3. **长按手势 (`TriggerKind::Hold`)**：
@@ -248,6 +250,7 @@ graph TD
 3. **极速自旋锁 (`RESPONSE_SPIN = 30ms`)**：在发送 `Ctrl + Insert` / `Ctrl + C` 后以 2ms 细粒度自旋轮询，避免 Windows 线程调度进入深度睡眠而错失锁竞争。
 4. **阶段性写入延迟 (`STAGED_WRITE_SETTLE_MS = 135ms`)**：针对 Adobe Acrobat 先写纯文本再覆盖 RTF 的特性进行时序对齐，防止读取撕裂。
 5. **无损还原**：执行完毕后自动将用户原有的剪贴板格式（文本、位图、文件列表、自定义 OLE 格式）完整写回。
+6. **终端自动复制快路径与冷唤醒首采保底 (`read_auto_copy`)**：对于配置了 `uia: "skip"` + `autoCopyMs` 的自动复制终端适配器（如官方规则 `v1.3.1` 中的 Herdr，`autoCopyMs: 350`），跳过前置跨进程 `resolve_win32_target_probe` 直接进入剪贴板序号轮询（严格校验 `GetClipboardSequenceNumber()` 递增与 `GetClipboardOwner()` 归属 PID 一致），避免探测耗时挤占窗口；若进程长期空闲被 `trim_working_set()` 换出导致唤醒后已超过 `autoCopyMs`，只要仍在 2 秒内且前台窗口未变，仍保底执行 1 次首采读取。
 
 ---
 

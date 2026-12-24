@@ -19,8 +19,14 @@ use crate::types::{Point, PosLevel, Rect};
 
 /// Minimum travel, in px, before a press-release counts as a drag.
 const MIN_DRAG_DISTANCE: i32 = 8;
-/// A press held longer than this is not a selection.
-const MAX_DRAG_TIME_MS: u32 = 8_000;
+/// Unconditional base window for drags before continuous activity renewal applies.
+const BASE_DRAG_TIME_MS: u32 = 5_000;
+/// Maximum idle gap between drag activities (pointer move >= 8px or wheel) to keep renewing.
+const DRAG_RENEWAL_IDLE_MS: u32 = 4_000;
+/// Maximum total duration for an actively renewed plain drag.
+const MAX_DRAG_TIME_MS: u32 = 15_000;
+/// Maximum total duration for an actively renewed wheel-assisted or I-Beam text drag.
+const MAX_EXTENDED_DRAG_TIME_MS: u32 = 30_000;
 /// How far the clicks of a double-click may stray from each other.
 const DOUBLE_CLICK_MAX_DISTANCE: i32 = 3;
 /// Tolerance for [`Rect::moved_beyond`] when rejecting window drags.
@@ -191,6 +197,17 @@ pub struct GestureDetector {
     /// Furthest the pointer has strayed from the press point while held. A
     /// press that turns into a drag must not fire a hold halfway through.
     hold_travel_sq: i64,
+    /// Whether the mouse wheel scrolled while the left button was held down.
+    /// Allows scroll-assisted selections whose start and end cursor positions
+    /// end up close together while cancelling pending long-press holds.
+    drag_scrolled: bool,
+    /// Timestamp of the last drag activity (`LeftDown`, move >= 8px, or wheel).
+    last_activity_time: u32,
+    /// Position of the last move-activity sample (starts at `last_down_pos`).
+    last_activity_pos: Point,
+    /// Latched once an active drag exceeds its allowed idle gap so a late jitter
+    /// right before release cannot resurrect an already-expired drag.
+    drag_expired: bool,
 }
 
 impl GestureDetector {
@@ -214,6 +231,10 @@ impl GestureDetector {
             button_down: false,
             hold_fired: false,
             hold_travel_sq: 0,
+            drag_scrolled: false,
+            last_activity_time: 0,
+            last_activity_pos: Point::new(0, 0),
+            drag_expired: false,
         }
     }
 
@@ -231,6 +252,10 @@ impl GestureDetector {
                 self.button_down = true;
                 self.hold_fired = false;
                 self.hold_travel_sq = 0;
+                self.drag_scrolled = false;
+                self.last_activity_time = ev.time_ms;
+                self.last_activity_pos = ev.point;
+                self.drag_expired = false;
                 Some(Event::Dismiss)
             }
 
@@ -248,11 +273,22 @@ impl GestureDetector {
                 kind.map(|kind| Event::Trigger(self.build_trigger(kind, &ev)))
             }
 
-            MouseEventKind::Wheel | MouseEventKind::OtherDown => {
+            MouseEventKind::Wheel => {
+                // Keep tracking an active left-button drag so wheel-assisted
+                // selections still classify on release, while cancelling hold.
+                if self.button_down {
+                    self.drag_scrolled = true;
+                    self.record_drag_activity(ev.time_ms);
+                }
+                Some(Event::Dismiss)
+            }
+            MouseEventKind::OtherDown => {
                 // Another button while the left is held is not our gesture;
                 // cancel any pending long press along with everything else.
                 self.button_down = false;
                 self.hold_fired = false;
+                self.drag_scrolled = false;
+                self.drag_expired = false;
                 Some(Event::Dismiss)
             }
             MouseEventKind::Move => {
@@ -260,6 +296,12 @@ impl GestureDetector {
                     self.hold_travel_sq = self
                         .hold_travel_sq
                         .max(ev.point.distance_sq(self.last_down_pos));
+                    if ev.point.distance_sq(self.last_activity_pos)
+                        >= (MIN_DRAG_DISTANCE as i64).pow(2)
+                    {
+                        self.last_activity_pos = ev.point;
+                        self.record_drag_activity(ev.time_ms);
+                    }
                 }
                 None
             }
@@ -271,7 +313,7 @@ impl GestureDetector {
     /// Milliseconds remaining until a pending long-press reaches `hold_ms`,
     /// or `None` when no hold can fire for the current state.
     pub fn hold_remaining_ms(&self, now_ms: u32, hold_ms: u32) -> Option<u32> {
-        if !self.button_down || self.hold_fired {
+        if !self.button_down || self.hold_fired || self.drag_scrolled {
             return None;
         }
         if self.hold_travel_sq >= (MIN_DRAG_DISTANCE as i64).pow(2) {
@@ -291,7 +333,7 @@ impl GestureDetector {
     /// Fires at most once per press, and never for a press that has travelled
     /// beyond the drag threshold: that one is on its way to being a selection.
     pub fn tick(&mut self, now_ms: u32, hold_ms: u32) -> Option<Event> {
-        if !self.button_down || self.hold_fired {
+        if !self.button_down || self.hold_fired || self.drag_scrolled {
             return None;
         }
         if self.hold_travel_sq >= (MIN_DRAG_DISTANCE as i64).pow(2) {
@@ -318,7 +360,27 @@ impl GestureDetector {
         }))
     }
 
+    fn record_drag_activity(&mut self, now_ms: u32) {
+        if self.drag_expired {
+            return;
+        }
+        let since_down = now_ms.wrapping_sub(self.last_down_time);
+        let since_last = now_ms.wrapping_sub(self.last_activity_time);
+        let allowed_gap = if since_down <= BASE_DRAG_TIME_MS {
+            BASE_DRAG_TIME_MS
+        } else {
+            DRAG_RENEWAL_IDLE_MS
+        };
+        if since_last > allowed_gap {
+            self.drag_expired = true;
+        } else {
+            self.last_activity_time = now_ms;
+        }
+    }
+
     fn classify_release(&mut self, ev: &RawMouseEvent) -> Option<TriggerKind> {
+        let scrolled = std::mem::take(&mut self.drag_scrolled);
+        let expired = std::mem::take(&mut self.drag_expired);
         // A press that already fired its hold has shown its bar; the release
         // is just the tail of that gesture, not the start of a new one.
         if self.hold_fired {
@@ -332,13 +394,21 @@ impl GestureDetector {
         let held_ms = ev.time_ms.wrapping_sub(self.last_down_time);
         let this_click_quick = held_ms <= self.double_click_time_ms;
         let travel_sq = ev.point.distance_sq(self.last_down_pos);
+        let max_cap = if scrolled || ev.saw_ibeam {
+            MAX_EXTENDED_DRAG_TIME_MS
+        } else {
+            MAX_DRAG_TIME_MS
+        };
+        let idle_ms = ev.time_ms.wrapping_sub(self.last_activity_time);
+        let drag_time_ok = held_ms <= BASE_DRAG_TIME_MS
+            || (!expired && held_ms <= max_cap && idle_ms <= DRAG_RENEWAL_IDLE_MS);
 
-        let detected = if held_ms > MAX_DRAG_TIME_MS {
+        let detected = if !drag_time_ok {
             // Too slow to be either a drag or a click. Note this does not rule
             // out the shift-click branch below — the original checks that last,
             // outside this ladder.
             None
-        } else if travel_sq >= (MIN_DRAG_DISTANCE as i64).pow(2) {
+        } else if travel_sq >= (MIN_DRAG_DISTANCE as i64).pow(2) || scrolled {
             self.drag_window_allowed(ev).then_some(TriggerKind::Drag)
         } else if self.last_click_was_quick
             && this_click_quick
@@ -375,6 +445,9 @@ impl GestureDetector {
             Some(kind) => tracing::debug!(?kind, held_ms, "gesture"),
             None => tracing::debug!(
                 held_ms,
+                idle_ms,
+                expired,
+                scrolled,
                 travel_px = (travel_sq as f64).sqrt() as i32,
                 min_travel_px = MIN_DRAG_DISTANCE,
                 same_window = self.same_unmoved_window(ev),
@@ -402,14 +475,33 @@ impl GestureDetector {
             && !ev
                 .foreground_rect
                 .moved_beyond(self.last_foreground_rect, WINDOW_MOVE_TOLERANCE);
-        if !same_unmoved_fg {
-            return false;
+        if same_unmoved_fg {
+            let same_root = ev.root_hwnd != 0 && ev.root_hwnd == self.last_root_hwnd;
+            let overshot_from_fg = self.last_hwnd != 0
+                && self.last_root_hwnd != 0
+                && self.last_root_hwnd == self.last_foreground_hwnd;
+            return same_root || overshot_from_fg;
         }
-        let same_root = ev.root_hwnd != 0 && ev.root_hwnd == self.last_root_hwnd;
-        let overshot_from_fg = self.last_hwnd != 0
-            && self.last_root_hwnd != 0
-            && self.last_root_hwnd == self.last_foreground_hwnd;
-        same_root || overshot_from_fg
+        // On a direct drag into an unfocused window, WH_MOUSE_LL can observe
+        // the previous foreground window on LeftDown while the clicked window
+        // becomes foreground by LeftUp.
+        let activated_on_down = self.last_root_hwnd != 0
+            && ev.foreground_hwnd == self.last_root_hwnd
+            && self.last_foreground_hwnd != ev.foreground_hwnd;
+        if activated_on_down {
+            if self.last_hwnd == self.last_root_hwnd {
+                return !ev
+                    .foreground_rect
+                    .moved_beyond(self.last_window_rect, WINDOW_MOVE_TOLERANCE);
+            }
+            let r = self.last_window_rect;
+            let f = ev.foreground_rect;
+            return r.left >= f.left - WINDOW_MOVE_TOLERANCE
+                && r.top >= f.top - WINDOW_MOVE_TOLERANCE
+                && r.right <= f.right + WINDOW_MOVE_TOLERANCE
+                && r.bottom <= f.bottom + WINDOW_MOVE_TOLERANCE;
+        }
+        false
     }
 
     fn same_unmoved_window(&self, ev: &RawMouseEvent) -> bool {
@@ -1002,5 +1094,173 @@ mod tests {
         let t2 = click(&mut d2, ev(MouseEventKind::LeftDown, 100, 100, 1120), up2).unwrap();
         assert_eq!(t2.kind, TriggerKind::DoubleClick);
         assert!(!t2.saw_ibeam);
+    }
+
+    #[test]
+    fn plain_drag_past_five_seconds_without_activity_is_rejected() {
+        let mut d = detector();
+        assert_eq!(
+            click(
+                &mut d,
+                ev(MouseEventKind::LeftDown, 100, 100, 1_000),
+                ev(MouseEventKind::LeftUp, 300, 100, 5_900),
+            )
+            .map(|t| t.kind),
+            Some(TriggerKind::Drag)
+        );
+        assert_eq!(
+            click(
+                &mut d,
+                ev(MouseEventKind::LeftDown, 100, 100, 10_000),
+                ev(MouseEventKind::LeftUp, 300, 100, 16_000),
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn plain_drag_renews_with_moves_up_to_fifteen_seconds_and_stops_after_idle_gap() {
+        let mut d = detector();
+        d.on_event(ev(MouseEventKind::LeftDown, 100, 100, 1_000));
+        for (i, t) in [4_000_u32, 7_000, 10_000, 13_000].into_iter().enumerate() {
+            d.on_event(ev(MouseEventKind::Move, 100 + (i as i32 + 1) * 40, 100, t));
+        }
+        assert_eq!(
+            trigger(d.on_event(ev(MouseEventKind::LeftUp, 300, 100, 14_000))).map(|t| t.kind),
+            Some(TriggerKind::Drag)
+        );
+
+        // Mid-drag stall (> 4s after base window) cannot be resurrected by a late move.
+        d.on_event(ev(MouseEventKind::LeftDown, 100, 100, 20_000));
+        d.on_event(ev(MouseEventKind::Move, 160, 100, 22_000));
+        d.on_event(ev(MouseEventKind::Move, 220, 100, 27_500));
+        assert_eq!(
+            trigger(d.on_event(ev(MouseEventKind::LeftUp, 260, 100, 30_000))),
+            None
+        );
+
+        // Continuous moves past the 15s plain cap are still rejected.
+        d.on_event(ev(MouseEventKind::LeftDown, 100, 100, 40_000));
+        for (i, t) in [43_000_u32, 46_000, 49_000, 52_000, 55_000]
+            .into_iter()
+            .enumerate()
+        {
+            d.on_event(ev(MouseEventKind::Move, 100 + (i as i32 + 1) * 40, 100, t));
+        }
+        assert_eq!(
+            trigger(d.on_event(ev(MouseEventKind::LeftUp, 340, 100, 56_000))),
+            None
+        );
+    }
+
+    #[test]
+    fn wheel_drag_renews_up_to_thirty_seconds_and_rejects_idle_or_over_cap() {
+        let mut d = detector();
+        d.on_event(ev(MouseEventKind::LeftDown, 100, 100, 1_000));
+        for t in [4_000_u32, 7_000, 10_000, 13_000, 16_000, 19_000, 22_000, 25_000] {
+            d.on_event(ev(MouseEventKind::Wheel, 100, 100, t));
+        }
+        assert_eq!(
+            trigger(d.on_event(ev(MouseEventKind::LeftUp, 120, 100, 28_000))).map(|t| t.kind),
+            Some(TriggerKind::Drag)
+        );
+
+        // Idle gap > 4s after wheel rejects release.
+        d.on_event(ev(MouseEventKind::LeftDown, 100, 100, 40_000));
+        d.on_event(ev(MouseEventKind::Wheel, 100, 100, 44_000));
+        assert_eq!(
+            trigger(d.on_event(ev(MouseEventKind::LeftUp, 120, 100, 50_000))),
+            None
+        );
+
+        // Over 30s total cap is rejected even with continuous wheel events.
+        d.on_event(ev(MouseEventKind::LeftDown, 100, 100, 60_000));
+        for t in (63_000_u32..=90_000).step_by(3_000) {
+            d.on_event(ev(MouseEventKind::Wheel, 100, 100, t));
+        }
+        assert_eq!(
+            trigger(d.on_event(ev(MouseEventKind::LeftUp, 120, 100, 91_000))),
+            None
+        );
+    }
+
+    #[test]
+    fn ibeam_drag_renews_up_to_thirty_seconds_and_rejects_over_cap() {
+        let mut d = detector();
+        d.on_event(ev(MouseEventKind::LeftDown, 100, 100, 1_000));
+        for (i, t) in (4_000_u32..=25_000).step_by(3_000).enumerate() {
+            d.on_event(ev(MouseEventKind::Move, 100 + (i as i32 + 1) * 30, 100, t));
+        }
+        let mut up_ok = ev(MouseEventKind::LeftUp, 360, 100, 28_000);
+        up_ok.saw_ibeam = true;
+        assert_eq!(
+            trigger(d.on_event(up_ok)).map(|t| t.kind),
+            Some(TriggerKind::Drag)
+        );
+
+        d.on_event(ev(MouseEventKind::LeftDown, 100, 100, 40_000));
+        for (i, t) in (43_000_u32..=70_000).step_by(3_000).enumerate() {
+            d.on_event(ev(MouseEventKind::Move, 100 + (i as i32 + 1) * 30, 100, t));
+        }
+        let mut up_over = ev(MouseEventKind::LeftUp, 420, 100, 71_000);
+        up_over.saw_ibeam = true;
+        assert_eq!(trigger(d.on_event(up_over)), None);
+    }
+
+    #[test]
+    fn wheel_while_holding_left_button_selects_with_small_travel_and_cancels_hold() {
+        let mut d = detector();
+        assert_eq!(
+            d.on_event(ev(MouseEventKind::LeftDown, 100, 100, 1_000)),
+            Some(Event::Dismiss)
+        );
+        assert_eq!(
+            d.on_event(ev(MouseEventKind::Wheel, 100, 100, 1_200)),
+            Some(Event::Dismiss)
+        );
+        assert_eq!(d.hold_remaining_ms(1_300, 500), None);
+        assert!(d.tick(1_700, 500).is_none());
+        let t = trigger(d.on_event(ev(MouseEventKind::LeftUp, 102, 100, 2_000)))
+            .expect("wheel-assisted drag should trigger even with < 8px travel");
+        assert_eq!(t.kind, TriggerKind::Drag);
+    }
+
+    #[test]
+    fn drag_activating_unfocused_window_and_overshooting_edge_selects() {
+        let mut d = detector();
+        let mut down = ev(MouseEventKind::LeftDown, 100, 100, 1_000);
+        down.foreground_hwnd = 0xAAAA;
+        down.foreground_rect = Rect {
+            left: 900,
+            top: 0,
+            right: 1600,
+            bottom: 800,
+        };
+        let mut up = ev(MouseEventKind::LeftUp, 100, 750, 2_000);
+        up.hwnd = 0x9999;
+        up.root_hwnd = 0x9999;
+        up.foreground_hwnd = HWND;
+        let t = click(&mut d, down, up)
+            .expect("overshoot after activating unfocused window should select");
+        assert_eq!(t.kind, TriggerKind::Drag);
+        assert_eq!(t.hwnd, HWND);
+    }
+
+    #[test]
+    fn dragging_unfocused_window_title_bar_is_still_rejected() {
+        let mut d = detector();
+        let mut down = ev(MouseEventKind::LeftDown, 100, 100, 1_000);
+        down.foreground_hwnd = 0xAAAA;
+        let mut up = ev(MouseEventKind::LeftUp, 250, 100, 2_000);
+        up.hwnd = 0x9999;
+        up.root_hwnd = 0x9999;
+        up.foreground_hwnd = HWND;
+        up.foreground_rect = Rect {
+            left: 150,
+            top: 0,
+            right: 950,
+            bottom: 600,
+        };
+        assert_eq!(click(&mut d, down, up), None);
     }
 }

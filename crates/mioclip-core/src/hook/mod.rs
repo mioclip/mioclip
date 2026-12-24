@@ -46,9 +46,13 @@ mod windows_impl {
 
     /// Tracks left-button hold state inside the hook so idle WM_MOUSEMOVE events
     /// never allocate or run Win32 queries/channel sends.
+    const DRAG_ACTIVITY_THROTTLE_MS: u32 = 500;
     static LEFT_DOWN: AtomicBool = AtomicBool::new(false);
     static DOWN_X: AtomicI32 = AtomicI32::new(0);
     static DOWN_Y: AtomicI32 = AtomicI32::new(0);
+    static LAST_MOVE_X: AtomicI32 = AtomicI32::new(0);
+    static LAST_MOVE_Y: AtomicI32 = AtomicI32::new(0);
+    static LAST_MOVE_MS: AtomicU32 = AtomicU32::new(0);
     static DRAG_EXCEEDED: AtomicBool = AtomicBool::new(false);
     static DRAG_SAW_IBEAM: AtomicBool = AtomicBool::new(false);
     static LAST_CURSOR_SAMPLE_MS: AtomicU32 = AtomicU32::new(0);
@@ -241,6 +245,9 @@ mod windows_impl {
             WM_LBUTTONDOWN => {
                 DOWN_X.store(info.pt.x, Ordering::Relaxed);
                 DOWN_Y.store(info.pt.y, Ordering::Relaxed);
+                LAST_MOVE_X.store(info.pt.x, Ordering::Relaxed);
+                LAST_MOVE_Y.store(info.pt.y, Ordering::Relaxed);
+                LAST_MOVE_MS.store(info.time, Ordering::Relaxed);
                 DRAG_EXCEEDED.store(false, Ordering::Relaxed);
                 DRAG_SAW_IBEAM.store(false, Ordering::Relaxed);
                 LAST_CURSOR_SAMPLE_MS.store(info.time, Ordering::Relaxed);
@@ -267,23 +274,34 @@ mod windows_impl {
                     }
                 }
                 if DRAG_EXCEEDED.load(Ordering::Relaxed) {
-                    return None;
+                    let last_ms = LAST_MOVE_MS.load(Ordering::Relaxed);
+                    if info.time.wrapping_sub(last_ms) < DRAG_ACTIVITY_THROTTLE_MS {
+                        return None;
+                    }
+                    let dx = i64::from(info.pt.x - LAST_MOVE_X.load(Ordering::Relaxed));
+                    let dy = i64::from(info.pt.y - LAST_MOVE_Y.load(Ordering::Relaxed));
+                    if dx * dx + dy * dy < 64 {
+                        return None;
+                    }
+                    LAST_MOVE_X.store(info.pt.x, Ordering::Relaxed);
+                    LAST_MOVE_Y.store(info.pt.y, Ordering::Relaxed);
+                    LAST_MOVE_MS.store(info.time, Ordering::Relaxed);
+                    MouseEventKind::Move
+                } else {
+                    let dx = i64::from(info.pt.x - DOWN_X.load(Ordering::Relaxed));
+                    let dy = i64::from(info.pt.y - DOWN_Y.load(Ordering::Relaxed));
+                    // Only forward Move once drag exceeds the 8px hold cancellation threshold.
+                    if dx * dx + dy * dy < 64 {
+                        return None;
+                    }
+                    DRAG_EXCEEDED.store(true, Ordering::Relaxed);
+                    LAST_MOVE_X.store(info.pt.x, Ordering::Relaxed);
+                    LAST_MOVE_Y.store(info.pt.y, Ordering::Relaxed);
+                    LAST_MOVE_MS.store(info.time, Ordering::Relaxed);
+                    MouseEventKind::Move
                 }
-                let dx = i64::from(info.pt.x - DOWN_X.load(Ordering::Relaxed));
-                let dy = i64::from(info.pt.y - DOWN_Y.load(Ordering::Relaxed));
-                // Only forward Move once drag exceeds the 8px hold cancellation threshold.
-                if dx * dx + dy * dy < 64 {
-                    return None;
-                }
-                DRAG_EXCEEDED.store(true, Ordering::Relaxed);
-                MouseEventKind::Move
             }
-            WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
-                LEFT_DOWN.store(false, Ordering::Relaxed);
-                DRAG_EXCEEDED.store(false, Ordering::Relaxed);
-                DRAG_SAW_IBEAM.store(false, Ordering::Relaxed);
-                MouseEventKind::Wheel
-            }
+            WM_MOUSEWHEEL | WM_MOUSEHWHEEL => MouseEventKind::Wheel,
             WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN => {
                 LEFT_DOWN.store(false, Ordering::Relaxed);
                 DRAG_EXCEEDED.store(false, Ordering::Relaxed);

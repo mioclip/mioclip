@@ -26,9 +26,13 @@ pub const QUEUE_SIZE: usize = 512;
 
 static SENDER: Mutex<Option<SyncSender<RawMouseEvent>>> = Mutex::new(None);
 static TAP_PTR: AtomicUsize = AtomicUsize::new(0);
+const DRAG_ACTIVITY_THROTTLE_MS: u32 = 500;
 static LEFT_DOWN: AtomicBool = AtomicBool::new(false);
 static DOWN_X: AtomicI32 = AtomicI32::new(0);
 static DOWN_Y: AtomicI32 = AtomicI32::new(0);
+static LAST_MOVE_X: AtomicI32 = AtomicI32::new(0);
+static LAST_MOVE_Y: AtomicI32 = AtomicI32::new(0);
+static LAST_MOVE_MS: AtomicU32 = AtomicU32::new(0);
 static DRAG_EXCEEDED: AtomicBool = AtomicBool::new(false);
 static DRAG_SAW_IBEAM: AtomicBool = AtomicBool::new(false);
 static LAST_CURSOR_SAMPLE_MS: AtomicU32 = AtomicU32::new(0);
@@ -237,6 +241,9 @@ fn snapshot(event_type: CGEventType, event: CGEventRef) -> Option<RawMouseEvent>
         K_CG_EVENT_LEFT_MOUSE_DOWN => {
             DOWN_X.store(point.x, Ordering::Relaxed);
             DOWN_Y.store(point.y, Ordering::Relaxed);
+            LAST_MOVE_X.store(point.x, Ordering::Relaxed);
+            LAST_MOVE_Y.store(point.y, Ordering::Relaxed);
+            LAST_MOVE_MS.store(now_ms, Ordering::Relaxed);
             DRAG_EXCEEDED.store(false, Ordering::Relaxed);
             DRAG_SAW_IBEAM.store(false, Ordering::Relaxed);
             LAST_CURSOR_SAMPLE_MS.store(now_ms, Ordering::Relaxed);
@@ -264,22 +271,32 @@ fn snapshot(event_type: CGEventType, event: CGEventRef) -> Option<RawMouseEvent>
                 }
             }
             if DRAG_EXCEEDED.load(Ordering::Relaxed) {
-                return None;
+                let last_ms = LAST_MOVE_MS.load(Ordering::Relaxed);
+                if now_ms.wrapping_sub(last_ms) < DRAG_ACTIVITY_THROTTLE_MS {
+                    return None;
+                }
+                let dx = i64::from(point.x - LAST_MOVE_X.load(Ordering::Relaxed));
+                let dy = i64::from(point.y - LAST_MOVE_Y.load(Ordering::Relaxed));
+                if dx * dx + dy * dy < 64 {
+                    return None;
+                }
+                LAST_MOVE_X.store(point.x, Ordering::Relaxed);
+                LAST_MOVE_Y.store(point.y, Ordering::Relaxed);
+                LAST_MOVE_MS.store(now_ms, Ordering::Relaxed);
+            } else {
+                let dx = i64::from(point.x - DOWN_X.load(Ordering::Relaxed));
+                let dy = i64::from(point.y - DOWN_Y.load(Ordering::Relaxed));
+                if dx * dx + dy * dy < 64 {
+                    return None;
+                }
+                DRAG_EXCEEDED.store(true, Ordering::Relaxed);
+                LAST_MOVE_X.store(point.x, Ordering::Relaxed);
+                LAST_MOVE_Y.store(point.y, Ordering::Relaxed);
+                LAST_MOVE_MS.store(now_ms, Ordering::Relaxed);
             }
-            let dx = i64::from(point.x - DOWN_X.load(Ordering::Relaxed));
-            let dy = i64::from(point.y - DOWN_Y.load(Ordering::Relaxed));
-            if dx * dx + dy * dy < 64 {
-                return None;
-            }
-            DRAG_EXCEEDED.store(true, Ordering::Relaxed);
             MouseEventKind::Move
         }
-        K_CG_EVENT_SCROLL_WHEEL => {
-            LEFT_DOWN.store(false, Ordering::Relaxed);
-            DRAG_EXCEEDED.store(false, Ordering::Relaxed);
-            DRAG_SAW_IBEAM.store(false, Ordering::Relaxed);
-            MouseEventKind::Wheel
-        }
+        K_CG_EVENT_SCROLL_WHEEL => MouseEventKind::Wheel,
         K_CG_EVENT_RIGHT_MOUSE_DOWN | K_CG_EVENT_OTHER_MOUSE_DOWN => {
             LEFT_DOWN.store(false, Ordering::Relaxed);
             DRAG_EXCEEDED.store(false, Ordering::Relaxed);
