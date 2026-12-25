@@ -1208,6 +1208,17 @@ pub fn multi_translate_showcase_window() -> impl IntoElement {
                                         .rounded(px(6.0))
                                         .border_1()
                                         .border_color(move || theme().border)
+                                        .bg(AdaptiveColor::new(
+                                            rgb(0xFFFFFF).opacity(0.82),
+                                            rgb(0xFFFFFF).opacity(0.08),
+                                        ))
+                                        .hover(|s| {
+                                            s.bg(AdaptiveColor::new(
+                                                rgb(0x000000).opacity(0.06),
+                                                rgb(0xFFFFFF).opacity(0.14),
+                                            ))
+                                        })
+                                        .active(|s| s.opacity(0.80))
                                         .flex_row()
                                         .items_center()
                                         .justify_center()
@@ -1265,6 +1276,444 @@ pub fn multi_translate_showcase_window() -> impl IntoElement {
         .kind(WindowKind::Normal)
         .title("MioClip · 多引擎划词翻译 & 自定义设置")
         .default_size(size(px(480.0), px(680.0)))
+        .default_position(WindowPosition::Center)
+        .open(true)
+        .content(content)
+}
+
+/// Real-host visual/interaction showcase for the installed `english-notebook`
+/// extension (Issue #10: custom settings UI, reorderable AI commands, DPAPI secret
+/// storage, local JSONL recall/compare review notebook, and offline exports).
+pub fn english_notebook_showcase_window() -> impl IntoElement {
+    let source_code =
+        installed_extension_main_js("pkg-com.mioclip.extension.english-notebook.mioclipext")
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .unwrap_or_default();
+    let script_src = mioclip_ext::model::ScriptSource::Inline(source_code);
+    let tmp_root = std::env::temp_dir().join("mioclip-en-notebook-showcase");
+    let local_dir = tmp_root.join("local");
+    let sync_dir = tmp_root.join("sync");
+    let secret_dir = tmp_root.join("secret_storage");
+    let data_dir = tmp_root.join("data");
+    let _ = std::fs::remove_dir_all(&tmp_root);
+    let ext_id = "com.mioclip.extension.english-notebook".to_owned();
+
+    // Seed two realistic JSONL entries into the extension's isolated dataDir.
+    let ext_data = mioclip_exec::storage::extension_data_dir(&data_dir, &ext_id);
+    let _ = std::fs::create_dir_all(&ext_data);
+    let seeded_jsonl = format!(
+        "{}\n{}\n",
+        json!({
+            "id": "nb_seed_1",
+            "text": "ephemeral",
+            "result": "`/ɪˈfem.ər.əl/` · adj. 短暂的；转瞬即逝的\n\n- *Fame in the social media era is often ephemeral.*  \n  社交媒体时代的名声往往转瞬即逝。",
+            "service": "openai",
+            "command": "词解",
+            "app": "VS Code",
+            "createdAt": "2026-12-25 14:20:00"
+        }),
+        json!({
+            "id": "nb_seed_2",
+            "text": "Notwithstanding the initial skepticism, the experiment succeeded.",
+            "result": "**主干**：the experiment succeeded.\n\n**译文**：尽管最初存在怀疑，实验还是成功了。",
+            "service": "deepl",
+            "command": "长难句",
+            "app": "Chrome",
+            "createdAt": "2026-12-25 14:35:00"
+        })
+    );
+    let _ = std::fs::write(ext_data.join("notebook.jsonl"), seeded_jsonl);
+    let seeded_md = "# 英语学习本\n\n- 同步时间：2026-12-25 14:35:00\n- 条目总数：2\n\n## 1. Notwithstanding the initial skepticism, the experiment succeeded.\n> 2026-12-25 14:35:00 · deepl · 长难句 · Chrome\n\n**主干**：the experiment succeeded.\n\n**译文**：尽管最初存在怀疑，实验还是成功了。\n\n---\n\n## 2. ephemeral\n> 2026-12-25 14:20:00 · openai · 词解 · VS Code\n\n`/ɪˈfem.ər.əl/` · adj. 短暂的；转瞬即逝的\n\n- *Fame in the social media era is often ephemeral.*  \n  社交媒体时代的名声往往转瞬即逝。\n\n---\n";
+    let _ = std::fs::write(ext_data.join("EnglishNotebook.md"), seeded_md);
+
+    let opts = std::collections::HashMap::new();
+    let inv = mioclip_exec::Invocation {
+        full_text: "ephemeral",
+        matched: "ephemeral",
+        html: None,
+        markdown: None,
+        options: &opts,
+        boolean_options: None,
+        number_options: None,
+        item: None,
+        modifiers: mioclip_ext::keycombo::Modifiers::default(),
+        can_paste: false,
+        can_cut: false,
+        app_name: "VS Code",
+        process: "Code.exe",
+        copy_shortcut: mioclip_core::manifest::CopyShortcut::default(),
+        paste_shortcut: mioclip_core::manifest::PasteShortcut::default(),
+        paste_settle_ms: None,
+    };
+
+    let init_doc = match mioclip_exec::with_extension_scope_full(
+        Some(local_dir.clone()),
+        Some(sync_dir.clone()),
+        Some(secret_dir.clone()),
+        Some(data_dir.clone()),
+        ext_id.clone(),
+        || mioclip_exec::module_rt::execute_module_settings_ui(&script_src, None, None, None, &inv),
+    ) {
+        Ok(mioclip_exec::Effect::ShowCard(doc)) => *doc,
+        _ => serde_json::from_value(json!({
+            "title": "英语学习本设置",
+            "blocks": [{ "type": "text", "text": "未能加载 english-notebook/main.js", "tone": "danger" }]
+        }))
+        .expect("fallback doc"),
+    };
+
+    let sess = CardSessionHandle::new(TEST_WINDOW_ID, init_doc);
+    let seq = stored(0_u64);
+    let exec_seq = stored(1_u64);
+
+    let cbs = {
+        let sess_ev = sess.clone();
+        let src_ev = script_src.clone();
+        let l_dir = local_dir.clone();
+        let s_dir = sync_dir.clone();
+        let sec_dir = secret_dir.clone();
+        let d_dir = data_dir.clone();
+        let eid = ext_id.clone();
+        CardCallbacks {
+            on_event_for_view: Rc::new(move |vid, vgen, _src, ev| {
+                let next_seq = |s: &Stored<u64>| {
+                    s.try_with(|n| {
+                        *n += 1;
+                        *n
+                    })
+                    .unwrap_or(1)
+                };
+                let exec_id = ExecutionId(next_seq(&exec_seq));
+                sess_ev.ensure_execution_registered(exec_id, vid, vgen);
+                let opts = std::collections::HashMap::new();
+                let inv = mioclip_exec::Invocation {
+                    full_text: "ephemeral",
+                    matched: "ephemeral",
+                    html: None,
+                    markdown: None,
+                    options: &opts,
+                    boolean_options: None,
+                    number_options: None,
+                    item: None,
+                    modifiers: mioclip_ext::keycombo::Modifiers::default(),
+                    can_paste: false,
+                    can_cut: false,
+                    app_name: "VS Code",
+                    process: "Code.exe",
+                    copy_shortcut: mioclip_core::manifest::CopyShortcut::default(),
+                    paste_shortcut: mioclip_core::manifest::PasteShortcut::default(),
+                    paste_settle_ms: None,
+                };
+                let updates = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+                let u_cb = std::sync::Arc::clone(&updates);
+                let _ = mioclip_exec::with_extension_scope_full(
+                    Some(l_dir.clone()),
+                    Some(s_dir.clone()),
+                    Some(sec_dir.clone()),
+                    Some(d_dir.clone()),
+                    eid.clone(),
+                    || {
+                        mioclip_exec::with_live_card(
+                            std::sync::Arc::new(move |upd, ign| {
+                                u_cb.lock().unwrap().push((upd, ign));
+                            }),
+                            || {
+                                mioclip_exec::module_rt::execute_module_settings_ui(
+                                    &src_ev,
+                                    None,
+                                    Some(&ev),
+                                    None,
+                                    &inv,
+                                )
+                            },
+                        )
+                    },
+                );
+                let collected = std::mem::take(&mut *updates.lock().unwrap());
+                for (upd, ign) in collected {
+                    sess_ev.apply_envelope(UiEnvelope {
+                        window_id: TEST_WINDOW_ID,
+                        view_id: vid,
+                        generation: vgen,
+                        execution_id: exec_id,
+                        sequence: next_seq(&seq),
+                        update: upd,
+                        single_entry_ignore_missing: ign,
+                    });
+                }
+            }),
+            ..Default::default()
+        }
+    };
+
+    let content = move || {
+        let s_back_vis = sess.clone();
+        let s_back_title = sess.clone();
+        let s_back_act = sess.clone();
+        let sess_render = sess.clone();
+        let cbs_render = cbs.clone();
+        view()
+            .flex_1()
+            .w_full()
+            .h_full()
+            .bg(move || theme().background)
+            .p(px(12.0))
+            .child(
+                view()
+                    .w_full()
+                    .flex_1()
+                    .p(px(12.0))
+                    .gap(px(8.0))
+                    .rounded(px(12.0))
+                    .bg(move || theme().card)
+                    .border_1()
+                    .border_color(move || theme().border)
+                    .shadow_md()
+                    .child(when(
+                        move || s_back_vis.stack_depth_sig.get() > 1,
+                        move || {
+                            let s_pop = s_back_act.clone();
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    nsh_base::button()
+                                        .test_id("ext-custom-settings-back")
+                                        .h(px(24.0))
+                                        .px(px(8.0))
+                                        .rounded(px(6.0))
+                                        .border_1()
+                                        .border_color(move || theme().border)
+                                        .bg(AdaptiveColor::new(
+                                            rgb(0xFFFFFF).opacity(0.82),
+                                            rgb(0xFFFFFF).opacity(0.08),
+                                        ))
+                                        .hover(|s| {
+                                            s.bg(AdaptiveColor::new(
+                                                rgb(0x000000).opacity(0.06),
+                                                rgb(0xFFFFFF).opacity(0.14),
+                                            ))
+                                        })
+                                        .active(|s| s.opacity(0.80))
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_center()
+                                        .gap(px(4.0))
+                                        .on_press(move || {
+                                            let _ = s_pop.pop_view_user();
+                                        })
+                                        .child(crate::ui::icons::icon(
+                                            crate::ui::icons::IconName::ChevronLeft,
+                                            13.0,
+                                            1.9,
+                                            crate::ui::surface::text_primary,
+                                        ))
+                                        .child(
+                                            text("返回")
+                                                .text_size(px(12.0))
+                                                .text_color(crate::ui::surface::text_primary),
+                                        ),
+                                )
+                                .child(when(
+                                    move || {
+                                        s_back_title.top_meta_sig.with(|m| {
+                                            m.title.as_deref().is_some_and(|t| !t.is_empty())
+                                        })
+                                    },
+                                    move || {
+                                        text(move || {
+                                            s_back_title
+                                                .top_meta_sig
+                                                .with(|m| m.title.clone().unwrap_or_default())
+                                        })
+                                        .text_size(px(13.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(crate::ui::surface::text_primary)
+                                        .number_of_lines(1)
+                                    },
+                                ))
+                        },
+                    ))
+                    .child(
+                        render_card_session(
+                            sess_render,
+                            "ephemeral".to_owned(),
+                            false,
+                            Some(640.0),
+                            cbs_render,
+                        )
+                        .flex_1(),
+                    ),
+            )
+    };
+
+    app_window()
+        .id("main")
+        .kind(WindowKind::Normal)
+        .title("MioClip · 英语学习本")
+        .default_size(size(px(540.0), px(700.0)))
+        .default_position(WindowPosition::Center)
+        .open(true)
+        .content(content)
+}
+
+/// Real-host visual/interaction showcase for `ui.menu` dropdown, drop-up, and
+/// viewport-edge auto-flipping action menus.
+pub fn ui_menu_showcase_window() -> impl IntoElement {
+    let init_doc: ResultCardDoc = serde_json::from_value(json!({
+        "title": "ui.menu 实机测试",
+        "blocks": [
+            {
+                "type": "row",
+                "gap": "sm",
+                "align": "center",
+                "children": [
+                    { "type": "text", "text": "顶部工具栏", "weight": "semibold", "size": "sm" },
+                    { "type": "spacer" },
+                    {
+                        "type": "menu",
+                        "id": "menu_top",
+                        "label": "强制上拉",
+                        "placement": "top",
+                        "align": "end",
+                        "items": [
+                            { "id": "pin", "label": "置顶窗口", "icon": "pin", "action": "menu_pin" },
+                            { "id": "sync", "label": "立即同步", "icon": "refresh", "action": "menu_sync" }
+                        ]
+                    },
+                    {
+                        "type": "menu",
+                        "id": "menu_bottom",
+                        "placement": "bottom",
+                        "align": "end",
+                        "tooltip": "更多操作",
+                        "items": [
+                            { "id": "export", "label": "导出 Markdown", "icon": "download", "action": "menu_export" },
+                            { "id": "copy", "label": "复制摘要", "icon": "copy", "action": "menu_copy" },
+                            { "divider": true },
+                            {
+                                "id": "reset",
+                                "label": "恢复默认",
+                                "icon": "rotateCcw",
+                                "tone": "danger",
+                                "action": "menu_reset",
+                                "confirm": {
+                                    "title": "确认恢复默认？",
+                                    "message": "将重置当前示例状态。",
+                                    "confirmLabel": "恢复默认",
+                                    "cancelLabel": "取消"
+                                }
+                            }
+                        ]
+                    }
+                ]
+            },
+            { "type": "divider" },
+            { "type": "text", "id": "menu_status", "text": "等待点击菜单项", "tone": "muted", "size": "sm" },
+            { "type": "spacer", "size": 240 },
+            { "type": "divider" },
+            {
+                "type": "row",
+                "gap": "sm",
+                "align": "center",
+                "children": [
+                    {
+                        "type": "menu",
+                        "id": "menu_auto_bottom",
+                        "label": "底部自动翻转",
+                        "placement": "auto",
+                        "align": "start",
+                        "items": [
+                            { "id": "a1", "label": "查看详情", "icon": "info", "action": "auto_a1" },
+                            { "id": "a2", "label": "编辑配置", "icon": "settings", "action": "auto_a2" },
+                            { "id": "a3", "label": "打开目录", "icon": "folder", "action": "auto_a3" },
+                            { "divider": true },
+                            { "id": "a4", "label": "清空日志", "icon": "trash", "tone": "danger", "action": "auto_a4" },
+                            { "id": "a5", "label": "关闭面板", "icon": "x", "action": "auto_a5" }
+                        ]
+                    },
+                    { "type": "spacer" },
+                    { "type": "text", "text": "靠近窗口底部，auto 应自动向上展开", "tone": "muted", "size": "xs" }
+                ]
+            }
+        ]
+    }))
+    .expect("valid ui_menu showcase doc");
+
+    let sess = CardSessionHandle::new(TEST_WINDOW_ID, init_doc);
+    let seq = stored(0_u64);
+    let exec_seq = stored(1_u64);
+
+    let cbs = {
+        let sess_ev = sess.clone();
+        CardCallbacks {
+            on_event_for_view: Rc::new(move |vid, vgen, _src, ev| {
+                let next_seq = |s: &Stored<u64>| {
+                    s.try_with(|n| {
+                        *n += 1;
+                        *n
+                    })
+                    .unwrap_or(1)
+                };
+                let exec_id = ExecutionId(next_seq(&exec_seq));
+                sess_ev.ensure_execution_registered(exec_id, vid, vgen);
+                let action_name = ev.action.as_deref().unwrap_or("");
+                let upd = UiUpdate::single_op(UiOp::PatchNode {
+                    id: "menu_status".to_owned(),
+                    patch: Box::new(
+                        serde_json::from_value(json!({
+                            "text": format!("已执行：{action_name}")
+                        }))
+                        .expect("patch"),
+                    ),
+                });
+                sess_ev.apply_envelope(UiEnvelope {
+                    window_id: TEST_WINDOW_ID,
+                    view_id: vid,
+                    generation: vgen,
+                    execution_id: exec_id,
+                    sequence: next_seq(&seq),
+                    update: upd,
+                    single_entry_ignore_missing: false,
+                });
+            }),
+            ..Default::default()
+        }
+    };
+
+    let content = move || {
+        view()
+            .flex_1()
+            .w_full()
+            .h_full()
+            .bg(move || theme().background)
+            .p(px(12.0))
+            .child(
+                view()
+                    .w_full()
+                    .flex_1()
+                    .p(px(12.0))
+                    .rounded(px(12.0))
+                    .bg(move || theme().card)
+                    .border_1()
+                    .border_color(move || theme().border)
+                    .shadow_md()
+                    .child(render_card_session(
+                        sess.clone(),
+                        String::new(),
+                        false,
+                        None,
+                        cbs.clone(),
+                    )),
+            )
+    };
+
+    app_window()
+        .id("main")
+        .kind(WindowKind::Normal)
+        .title("MioClip · ui.menu 实机测试")
+        .default_size(size(px(560.0), px(440.0)))
         .default_position(WindowPosition::Center)
         .open(true)
         .content(content)

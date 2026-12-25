@@ -200,10 +200,11 @@ pub fn unprotect_secret(stored: &str) -> String {
 /// - **macOS / Linux**: Keychain / Secret Service account namespaced with `scope`.
 ///
 /// Unlike [`protect_named_secret`], this does not short-circuit on `is_protected(plain)`
-/// so arbitrary JSON payloads are always encrypted under `scope`.
-pub fn protect_scoped_secret(scope: &str, account: &str, plain: &str) -> String {
+/// so arbitrary JSON payloads are always encrypted under `scope`. Fails closed instead of
+/// falling back to plaintext when OS-backed encryption is unavailable.
+pub fn protect_scoped_secret(scope: &str, account: &str, plain: &str) -> Result<String, String> {
     if plain.is_empty() {
-        return String::new();
+        return Ok(String::new());
     }
     #[cfg(target_os = "windows")]
     {
@@ -211,40 +212,31 @@ pub fn protect_scoped_secret(scope: &str, account: &str, plain: &str) -> String 
         match win_dpapi::protect(plain.as_bytes(), Some(scope.as_bytes())) {
             Ok(cipher) => {
                 let encoded = base64::engine::general_purpose::STANDARD.encode(cipher);
-                format!("{DPAPI_SCOPED_PREFIX}{encoded}")
+                Ok(format!("{DPAPI_SCOPED_PREFIX}{encoded}"))
             }
-            Err(e) => {
-                tracing::warn!("scoped DPAPI protection failed, keeping plaintext: {e}");
-                plain.to_string()
-            }
+            Err(e) => Err(format!("scoped DPAPI protection failed: {e}")),
         }
     }
     #[cfg(target_os = "macos")]
     {
         let key_id = format!("{}:{}", sanitize_scope(scope), key_id_for(account, plain));
         match mac_keychain::store(&key_id, plain) {
-            Ok(()) => format!("{KEYCHAIN_PREFIX}{key_id}"),
-            Err(e) => {
-                tracing::warn!("scoped Keychain protection failed, keeping plaintext: {e}");
-                plain.to_string()
-            }
+            Ok(()) => Ok(format!("{KEYCHAIN_PREFIX}{key_id}")),
+            Err(e) => Err(format!("scoped Keychain protection failed: {e}")),
         }
     }
     #[cfg(target_os = "linux")]
     {
         let key_id = format!("{}:{}", sanitize_scope(scope), key_id_for(account, plain));
         match linux_secret_service::store(&key_id, plain) {
-            Ok(()) => format!("{SECRET_SERVICE_PREFIX}{key_id}"),
-            Err(e) => {
-                tracing::warn!("scoped Secret Service protection failed, keeping plaintext: {e}");
-                plain.to_string()
-            }
+            Ok(()) => Ok(format!("{SECRET_SERVICE_PREFIX}{key_id}")),
+            Err(e) => Err(format!("scoped Secret Service protection failed: {e}")),
         }
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     {
         let _ = (scope, account);
-        plain.to_string()
+        Err("OS-backed secret storage is unavailable on this platform".to_string())
     }
 }
 
@@ -299,17 +291,10 @@ pub fn unprotect_scoped_secret(scope: &str, stored: &str) -> Option<String> {
             None
         }
     } else {
-        #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
-        {
-            let _ = scope;
-            // Allow unprefixed plaintext only if platform fallback stored plaintext.
-            Some(stored.to_string())
-        }
-        #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
-        {
-            let _ = scope;
-            Some(stored.to_string())
-        }
+        // Reject unprefixed plaintext so tampered or legacy unencrypted values
+        // can never masquerade as scoped encrypted secrets.
+        let _ = scope;
+        None
     }
 }
 
@@ -559,7 +544,7 @@ mod tests {
     #[cfg(target_os = "windows")]
     #[test]
     fn scoped_secret_round_trip_and_cross_scope_isolation() {
-        let enc = protect_scoped_secret("ext.a", "k", "top-secret");
+        let enc = protect_scoped_secret("ext.a", "k", "top-secret").unwrap();
         assert!(enc.starts_with(DPAPI_SCOPED_PREFIX));
         assert!(!enc.contains("top-secret"));
         assert!(is_protected(&enc));
@@ -568,5 +553,6 @@ mod tests {
             Some("top-secret".to_string())
         );
         assert_eq!(unprotect_scoped_secret("ext.b", &enc), None);
+        assert_eq!(unprotect_scoped_secret("ext.a", "raw-plaintext"), None);
     }
 }

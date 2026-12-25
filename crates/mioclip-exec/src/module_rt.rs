@@ -257,6 +257,22 @@ globalThis.console = {{ log: noop, debug: noop, info: noop, warn: noop, error: n
 eval({module_json});
 var def = (module.exports && module.exports.default) ? module.exports.default : module.exports;
 var list = __mioclip_normalize_actions(def, __mioclip_input, __mioclip_options, __mioclip_context);
+function resolveTitle(v) {{
+    if (typeof v === "string") return v.trim();
+    if (v && typeof v === "object" && !Array.isArray(v)) {{
+        var lang = (__mioclip_context && typeof __mioclip_context.language === "string") ? __mioclip_context.language : "";
+        if (lang && typeof v[lang] === "string" && v[lang].trim()) return v[lang].trim();
+        var prefix = lang ? lang.split("-")[0] : "";
+        if (prefix && typeof v[prefix] === "string" && v[prefix].trim()) return v[prefix].trim();
+        if (typeof v["zh-CN"] === "string" && v["zh-CN"].trim()) return v["zh-CN"].trim();
+        if (typeof v.en === "string" && v.en.trim()) return v.en.trim();
+        var keys = Object.keys(v);
+        for (var ki = 0; ki < keys.length; ki++) {{
+            if (typeof v[keys[ki]] === "string" && v[keys[ki]].trim()) return v[keys[ki]].trim();
+        }}
+    }}
+    return "";
+}}
 function collect(arr, prefix, depth) {{
     var out = [];
     if (!Array.isArray(arr) || depth > {MAX_DYNAMIC_DEPTH}) return out;
@@ -265,7 +281,7 @@ function collect(arr, prefix, depth) {{
         var it = arr[i];
         if (!it) continue;
         if (typeof it === "function") {{
-            var fnTitle = typeof it.title === "string" && it.title.trim() ? it.title.trim() : "Action";
+            var fnTitle = resolveTitle(it.title) || "Action";
             out.push({{
                 title: fnTitle,
                 icon: typeof it.icon === "string" ? it.icon : null,
@@ -291,8 +307,8 @@ function collect(arr, prefix, depth) {{
             continue;
         }}
         if (!hasPrimary && sub.length === 0) continue;
-        var title = typeof it.title === "string" ? it.title : "";
-        if (!title && def && typeof def.name === "string") title = def.name;
+        var title = resolveTitle(it.title);
+        if (!title && def) title = resolveTitle(def.name);
         if (!title) title = "Action";
         var after = typeof it.after === "string" ? it.after : (typeof def.after === "string" ? def.after : null);
         out.push({{
@@ -1191,5 +1207,729 @@ exports.onSettingsAction = function(ev) {
                 .title
                 .contains("secret storage disabled during populate")
         );
+    }
+
+    #[test]
+    fn multi_translate_multiple_openai_compatible_engines_lifecycle() {
+        use super::execute_module_settings_ui;
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let Some(path) =
+            installed_extension_main_js("pkg-com.mioclip.extension.multi-translate.mioclipext")
+        else {
+            return;
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen_requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_clone = std::sync::Arc::clone(&seen_requests);
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 8192];
+                let mut raw = Vec::new();
+                loop {
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    let s = String::from_utf8_lossy(&raw);
+                    if let Some(pos) = s.find("\r\n\r\n") {
+                        let headers = &s[..pos];
+                        let content_len = headers
+                            .lines()
+                            .find_map(|l| {
+                                let low = l.to_ascii_lowercase();
+                                low.strip_prefix("content-length:")
+                                    .and_then(|v| v.trim().parse::<usize>().ok())
+                            })
+                            .unwrap_or(0);
+                        if raw.len() >= pos + 4 + content_len {
+                            break;
+                        }
+                    }
+                }
+                let text = String::from_utf8_lossy(&raw).into_owned();
+                let reply_content = if text.contains("deepseek-chat") {
+                    "<think>reasoning</think>\n你好（DeepSeek）"
+                } else {
+                    "你好（Ollama）"
+                };
+                seen_clone.lock().unwrap().push(text);
+                let body = serde_json::json!({
+                    "choices": [{ "message": { "role": "assistant", "content": reply_content } }]
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+            }
+        });
+
+        let code = std::fs::read_to_string(&path).unwrap();
+        let src = ScriptSource::Inline(code);
+        let opts = HashMap::new();
+        let inv = test_inv("hello", &opts);
+        let ext_id = "com.mioclip.extension.multi-translate".to_owned();
+        let tmp = std::env::temp_dir().join(format!("mioclip-exec-mt-ai-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let local_dir = tmp.join("local");
+        let sync_dir = tmp.join("sync");
+        let secret_dir = tmp.join("secret_storage");
+        let data_dir = tmp.join("data");
+
+        let make_ev = |action: &str,
+                       payload: serde_json::Value,
+                       values: HashMap<String, serde_json::Value>| {
+            crate::card::CardEventPayload {
+                event: "press".to_owned(),
+                component: "button".to_owned(),
+                id: "btn".to_owned(),
+                action: Some(action.to_owned()),
+                payload: Some(payload),
+                value: None,
+                values,
+                state: serde_json::json!({ "mode": "modal" }),
+                text: "hello".to_owned(),
+            }
+        };
+
+        // 1. Add Engine 1: DeepSeek (with API key)
+        let mut v1 = HashMap::new();
+        v1.insert("inp_ai_name".into(), serde_json::json!("DeepSeek"));
+        v1.insert(
+            "inp_ai_url".into(),
+            serde_json::json!(format!("http://{addr}")),
+        );
+        v1.insert("inp_ai_model".into(), serde_json::json!("deepseek-chat"));
+        v1.insert("inp_ai_key".into(), serde_json::json!("sk-deepseek-test"));
+        v1.insert(
+            "inp_ai_prompt".into(),
+            serde_json::json!("Translate into {targetLang}."),
+        );
+        crate::with_extension_scope_full(
+            Some(local_dir.clone()),
+            Some(sync_dir.clone()),
+            Some(secret_dir.clone()),
+            Some(data_dir.clone()),
+            ext_id.clone(),
+            || {
+                execute_module_settings_ui(
+                    &src,
+                    None,
+                    Some(&make_ev("save_openai_config", serde_json::json!(""), v1)),
+                    None,
+                    &inv,
+                )
+                .unwrap()
+            },
+        );
+
+        // 2. Add Engine 2: Local Ollama (keyless)
+        let mut v2 = HashMap::new();
+        v2.insert("inp_ai_name".into(), serde_json::json!("Local Ollama"));
+        v2.insert(
+            "inp_ai_url".into(),
+            serde_json::json!(format!("http://{addr}/v1")),
+        );
+        v2.insert("inp_ai_model".into(), serde_json::json!("qwen2.5:7b"));
+        v2.insert("inp_ai_key".into(), serde_json::json!(""));
+        crate::with_extension_scope_full(
+            Some(local_dir.clone()),
+            Some(sync_dir.clone()),
+            Some(secret_dir.clone()),
+            Some(data_dir.clone()),
+            ext_id.clone(),
+            || {
+                execute_module_settings_ui(
+                    &src,
+                    None,
+                    Some(&make_ev("save_openai_config", serde_json::json!(""), v2)),
+                    None,
+                    &inv,
+                )
+                .unwrap()
+            },
+        );
+
+        // 3. Verify storage separation (sync holds metadata; secret holds DPAPI-encrypted key)
+        let prefs = crate::storage::get(&sync_dir, &ext_id, "mt_prefs").unwrap();
+        assert_eq!(prefs["customEngines"].as_array().unwrap().len(), 2);
+        assert_eq!(prefs["enabled"]["ai_1"], serde_json::json!(true));
+        assert_eq!(prefs["enabled"]["ai_2"], serde_json::json!(true));
+        let secrets = crate::storage::secret_get(&secret_dir, &ext_id, "mt_secrets").unwrap();
+        assert_eq!(
+            secrets["aiKeys"]["ai_1"],
+            serde_json::json!("sk-deepseek-test")
+        );
+        assert!(secrets["aiKeys"].get("ai_2").is_none());
+        #[cfg(target_os = "windows")]
+        {
+            let raw_sec = std::fs::read_to_string(
+                secret_dir.join(format!("{}.json", crate::storage::sanitize_id(&ext_id))),
+            )
+            .unwrap();
+            assert!(!raw_sec.contains("sk-deepseek-test"));
+            assert!(raw_sec.contains(mioclip_core::secret::DPAPI_SCOPED_PREFIX));
+        }
+        let raw_sync = std::fs::read_to_string(
+            sync_dir.join(format!("{}.json", crate::storage::sanitize_id(&ext_id))),
+        )
+        .unwrap();
+        assert!(!raw_sync.contains("sk-deepseek-test"));
+
+        // 4. Reorder ai_1 to front, disable built-ins so only ai_1 & ai_2 run against local mock server
+        let mut only_ai_prefs = prefs.clone();
+        for b in [
+            "microsoft",
+            "google",
+            "bilibili",
+            "deepl",
+            "deeplx",
+            "youdao",
+        ] {
+            only_ai_prefs["enabled"][b] = serde_json::json!(false);
+        }
+        crate::storage::set(&sync_dir, &ext_id, "mt_prefs", only_ai_prefs, None).unwrap();
+
+        let reorder_ev = crate::card::CardEventPayload {
+            event: "reorder".to_owned(),
+            component: "col".to_owned(),
+            id: "engine_list".to_owned(),
+            action: Some("reorder_engines".to_owned()),
+            payload: None,
+            value: Some(serde_json::json!({
+                "order": ["ai_1", "ai_2", "microsoft", "google", "bilibili", "deepl", "deeplx", "youdao"]
+            })),
+            values: HashMap::new(),
+            state: serde_json::json!({ "mode": "modal" }),
+            text: "".to_owned(),
+        };
+        crate::with_extension_scope_full(
+            Some(local_dir.clone()),
+            Some(sync_dir.clone()),
+            Some(secret_dir.clone()),
+            Some(data_dir.clone()),
+            ext_id.clone(),
+            || execute_module_settings_ui(&src, None, Some(&reorder_ev), None, &inv).unwrap(),
+        );
+        let reordered = crate::storage::get(&sync_dir, &ext_id, "mt_prefs").unwrap();
+        assert_eq!(reordered["order"][0], serde_json::json!("ai_1"));
+        assert_eq!(reordered["order"][1], serde_json::json!("ai_2"));
+
+        // 5. Execute translation action -> hits both mock endpoints concurrently
+        let updates = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let u_cb = std::sync::Arc::clone(&updates);
+        crate::with_extension_scope_full(
+            Some(local_dir.clone()),
+            Some(sync_dir.clone()),
+            Some(secret_dir.clone()),
+            Some(data_dir.clone()),
+            ext_id.clone(),
+            || {
+                crate::with_live_card(
+                    std::sync::Arc::new(move |upd, _| u_cb.lock().unwrap().push(upd)),
+                    || execute_module_action(&src, None, &[0], None, false, None, &inv).unwrap(),
+                )
+            },
+        );
+        server.join().unwrap();
+
+        let reqs = seen_requests.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        let ds_req = reqs.iter().find(|r| r.contains("deepseek-chat")).unwrap();
+        let ol_req = reqs.iter().find(|r| r.contains("qwen2.5:7b")).unwrap();
+        assert!(ds_req.contains("POST /v1/chat/completions"));
+        assert!(ds_req.contains("sk-deepseek-test"));
+        assert!(ds_req.contains(r#""role":"system""#));
+        assert!(ds_req.contains(r#""role":"user","content":"hello""#));
+        assert!(ol_req.contains("POST /v1/chat/completions"));
+        assert!(!ol_req.to_ascii_lowercase().contains("authorization:"));
+
+        let dumped = format!("{:?}", *updates.lock().unwrap());
+        assert!(
+            dumped.contains("你好（DeepSeek）"),
+            "missing DeepSeek reply: {dumped}"
+        );
+        assert!(
+            !dumped.contains("<think>"),
+            "thinking block should be stripped: {dumped}"
+        );
+        assert!(
+            dumped.contains("你好（Ollama）"),
+            "missing Ollama reply: {dumped}"
+        );
+
+        // 6. Delete ai_1 -> removes metadata and encrypted secret; keeps ai_2
+        crate::with_extension_scope_full(
+            Some(local_dir),
+            Some(sync_dir.clone()),
+            Some(secret_dir.clone()),
+            Some(data_dir),
+            ext_id.clone(),
+            || {
+                execute_module_settings_ui(
+                    &src,
+                    None,
+                    Some(&make_ev(
+                        "delete_openai_engine",
+                        serde_json::json!("ai_1"),
+                        HashMap::new(),
+                    )),
+                    None,
+                    &inv,
+                )
+                .unwrap()
+            },
+        );
+        let after_del = crate::storage::get(&sync_dir, &ext_id, "mt_prefs").unwrap();
+        assert_eq!(after_del["customEngines"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            after_del["customEngines"][0]["id"],
+            serde_json::json!("ai_2")
+        );
+        assert!(
+            !after_del["order"]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!("ai_1"))
+        );
+        let after_sec = crate::storage::secret_get(&secret_dir, &ext_id, "mt_secrets").unwrap();
+        assert!(after_sec["aiKeys"].get("ai_1").is_none());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn english_notebook_extension_full_lifecycle_in_quickjs() {
+        use super::execute_module_settings_ui;
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let Some(path) =
+            installed_extension_main_js("pkg-com.mioclip.extension.english-notebook.mioclipext")
+        else {
+            return;
+        };
+        let code = std::fs::read_to_string(&path).unwrap();
+        let src = ScriptSource::Inline(code);
+        let opts = HashMap::new();
+        let inv = test_inv("ephemeral", &opts);
+        let ext_id = "com.mioclip.extension.english-notebook".to_owned();
+        let tmp = std::env::temp_dir().join(format!("mioclip-exec-en-nb-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let local_dir = tmp.join("local");
+        let sync_dir = tmp.join("sync");
+        let secret_dir = tmp.join("secret_storage");
+        let data_dir = tmp.join("data");
+
+        // 1. Populate returns 1 direct action with no submenu (no network / no secret reads).
+        let actions = populate_module(&src, None, &inv, 300).unwrap();
+        assert_eq!(actions.len(), 1);
+        assert_eq!(actions[0].title, "英语学习本");
+        assert!(
+            actions[0].submenu.is_empty(),
+            "v2 should launch directly without submenu"
+        );
+
+        // Start local mock OpenAI-compatible server expecting 2 requests:
+        // (1) action [0] translate, (2) switch_mode -> cmd_word.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured_bodies = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let captured_clone = std::sync::Arc::clone(&captured_bodies);
+        let server = std::thread::spawn(move || {
+            for idx in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 8192];
+                let mut raw = Vec::new();
+                loop {
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    let s = String::from_utf8_lossy(&raw);
+                    if let Some(pos) = s.find("\r\n\r\n") {
+                        let headers = &s[..pos];
+                        let content_len = headers
+                            .lines()
+                            .find_map(|l| {
+                                let low = l.to_ascii_lowercase();
+                                low.strip_prefix("content-length:")
+                                    .and_then(|v| v.trim().parse::<usize>().ok())
+                            })
+                            .unwrap_or(0);
+                        if raw.len() >= pos + 4 + content_len {
+                            break;
+                        }
+                    }
+                }
+                captured_clone
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&raw).into_owned());
+                let content = if idx == 0 {
+                    "短暂的"
+                } else {
+                    "**ephemeral** `/ɪˈfem.ər.əl/`\nadj. 短暂的；转瞬即逝的"
+                };
+                let body = serde_json::json!({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": content
+                        }
+                    }]
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+            }
+        });
+
+        let make_ev = |action: &str,
+                       payload: Option<serde_json::Value>,
+                       value: Option<serde_json::Value>,
+                       values: HashMap<String, serde_json::Value>| {
+            crate::card::CardEventPayload {
+                event: "press".to_owned(),
+                component: "button".to_owned(),
+                id: "btn".to_owned(),
+                action: Some(action.to_owned()),
+                payload,
+                value,
+                values,
+                state: serde_json::json!({ "mode": "modal" }),
+                text: "ephemeral".to_owned(),
+            }
+        };
+
+        // 2. Configure OpenAI endpoint + encrypted API key, switch service to openai,
+        // enable autoSave, add custom AI command.
+        let mut svc_vals = HashMap::new();
+        svc_vals.insert(
+            "inp_openai_url".into(),
+            serde_json::json!(format!("http://{addr}")),
+        );
+        svc_vals.insert("inp_openai_model".into(), serde_json::json!("gpt-4o-mini"));
+        svc_vals.insert("inp_openai_key".into(), serde_json::json!("sk-study-test"));
+        crate::with_extension_scope_full(
+            Some(local_dir.clone()),
+            Some(sync_dir.clone()),
+            Some(secret_dir.clone()),
+            Some(data_dir.clone()),
+            ext_id.clone(),
+            || {
+                execute_module_settings_ui(
+                    &src,
+                    None,
+                    Some(&make_ev("save_services_cfg", None, None, svc_vals)),
+                    None,
+                    &inv,
+                )
+                .unwrap();
+                execute_module_settings_ui(
+                    &src,
+                    None,
+                    Some(&make_ev(
+                        "set_service",
+                        None,
+                        Some(serde_json::json!("openai")),
+                        HashMap::new(),
+                    )),
+                    None,
+                    &inv,
+                )
+                .unwrap();
+                execute_module_settings_ui(
+                    &src,
+                    None,
+                    Some(&make_ev(
+                        "set_auto_save",
+                        None,
+                        Some(serde_json::json!(true)),
+                        HashMap::new(),
+                    )),
+                    None,
+                    &inv,
+                )
+                .unwrap();
+                let mut cmd_vals = HashMap::new();
+                cmd_vals.insert("inp_cmd_name".into(), serde_json::json!("考研词根"));
+                cmd_vals.insert(
+                    "inp_cmd_prompt".into(),
+                    serde_json::json!("解释考研核心词的词根与常考义项。"),
+                );
+                execute_module_settings_ui(
+                    &src,
+                    None,
+                    Some(&make_ev(
+                        "save_cmd",
+                        Some(serde_json::json!("")),
+                        None,
+                        cmd_vals,
+                    )),
+                    None,
+                    &inv,
+                )
+                .unwrap();
+            },
+        );
+
+        let secrets = crate::storage::secret_get(&secret_dir, &ext_id, "en_secrets").unwrap();
+        assert_eq!(secrets["openaiKey"], serde_json::json!("sk-study-test"));
+        #[cfg(target_os = "windows")]
+        {
+            let raw_sec = std::fs::read_to_string(
+                secret_dir.join(format!("{}.json", crate::storage::sanitize_id(&ext_id))),
+            )
+            .unwrap();
+            assert!(!raw_sec.contains("sk-study-test"));
+            assert!(raw_sec.contains(mioclip_core::secret::DPAPI_SCOPED_PREFIX));
+        }
+
+        // 3. Execute direct action [0] (translate) then switch mode tab to cmd_word (词解).
+        let ai_updates = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let ai_cb = std::sync::Arc::clone(&ai_updates);
+        let switch_ev = crate::card::CardEventPayload {
+            event: "change".to_owned(),
+            component: "tabs".to_owned(),
+            id: "mode_tabs".to_owned(),
+            action: Some("switch_mode".to_owned()),
+            payload: None,
+            value: Some(serde_json::json!("cmd_word")),
+            values: HashMap::new(),
+            state: serde_json::json!({ "view": "result", "query": "ephemeral", "modeKey": "translate" }),
+            text: "ephemeral".to_owned(),
+        };
+        crate::with_extension_scope_full(
+            Some(local_dir.clone()),
+            Some(sync_dir.clone()),
+            Some(secret_dir.clone()),
+            Some(data_dir.clone()),
+            ext_id.clone(),
+            || {
+                crate::with_live_card(
+                    std::sync::Arc::new(move |upd, _| ai_cb.lock().unwrap().push(upd)),
+                    || {
+                        execute_module_action(&src, None, &[0], None, false, None, &inv).unwrap();
+                        execute_module_card_event(&src, None, &switch_ev, None, &inv).unwrap();
+                    },
+                )
+            },
+        );
+        server.join().unwrap();
+
+        // Verify strict system / user separation in both HTTP requests.
+        let reqs = captured_bodies.lock().unwrap().clone();
+        assert_eq!(reqs.len(), 2);
+        for req_raw in &reqs {
+            assert!(req_raw.contains("POST /v1/chat/completions"));
+            assert!(req_raw.contains("sk-study-test"));
+            let req_body = req_raw.split("\r\n\r\n").nth(1).unwrap();
+            let req_json: serde_json::Value = serde_json::from_str(req_body).unwrap();
+            let msgs = req_json["messages"].as_array().unwrap();
+            assert_eq!(msgs.len(), 2);
+            assert_eq!(msgs[0]["role"], "system");
+            assert!(
+                !msgs[0]["content"].as_str().unwrap().contains("ephemeral"),
+                "selected text must never be concatenated into system prompt"
+            );
+            assert_eq!(msgs[1]["role"], "user");
+            assert_eq!(msgs[1]["content"], "ephemeral");
+        }
+
+        // Verify dual auto-saved records: notebook.jsonl + EnglishNotebook.md in dataDir.
+        let ext_data_dir = crate::storage::extension_data_dir(&data_dir, &ext_id);
+        let nb_path = ext_data_dir.join("notebook.jsonl");
+        let nb_raw = std::fs::read_to_string(&nb_path).unwrap();
+        let nb_lines: Vec<&str> = nb_raw.lines().collect();
+        assert_eq!(nb_lines.len(), 2);
+        let first_line: serde_json::Value = serde_json::from_str(nb_lines[0]).unwrap();
+        assert_eq!(first_line["text"], "ephemeral");
+        assert_eq!(first_line["service"], "openai");
+        assert_eq!(first_line["command"], "翻译");
+        let second_line: serde_json::Value = serde_json::from_str(nb_lines[1]).unwrap();
+        assert_eq!(second_line["text"], "ephemeral");
+        assert_eq!(second_line["service"], "openai");
+        assert_eq!(second_line["command"], "词解");
+        assert!(second_line["result"].as_str().unwrap().contains("转瞬即逝"));
+
+        let nb_md_path = ext_data_dir.join("EnglishNotebook.md");
+        let nb_md_raw = std::fs::read_to_string(&nb_md_path).unwrap();
+        assert!(nb_md_raw.contains("# 英语学习本"));
+        assert!(nb_md_raw.contains("ephemeral"));
+        assert!(nb_md_raw.contains("转瞬即逝"));
+        assert!(nb_md_raw.contains("词解"));
+
+        // 4. Verify failure isolation: unconfigured DeepL errors cleanly WITHOUT forwarding to Google/OpenAI.
+        let fail_updates = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let fail_cb = std::sync::Arc::clone(&fail_updates);
+        crate::with_extension_scope_full(
+            Some(local_dir.clone()),
+            Some(sync_dir.clone()),
+            Some(secret_dir.clone()),
+            Some(data_dir.clone()),
+            ext_id.clone(),
+            || {
+                execute_module_settings_ui(
+                    &src,
+                    None,
+                    Some(&make_ev(
+                        "set_service",
+                        None,
+                        Some(serde_json::json!("deepl")),
+                        HashMap::new(),
+                    )),
+                    None,
+                    &inv,
+                )
+                .unwrap();
+                crate::with_live_card(
+                    std::sync::Arc::new(move |upd, _| fail_cb.lock().unwrap().push(upd)),
+                    || execute_module_action(&src, None, &[0], None, false, None, &inv).unwrap(),
+                )
+            },
+        );
+        let fail_dump = format!("{:?}", *fail_updates.lock().unwrap());
+        assert!(
+            fail_dump.contains("未配置 DeepL API Key"),
+            "expected DeepL unconfigured error without fallback, got: {fail_dump}"
+        );
+
+        // 5. Offline review notebook & Anki TSV export (zero network calls).
+        crate::with_extension_scope_full(
+            Some(local_dir.clone()),
+            Some(sync_dir.clone()),
+            Some(secret_dir.clone()),
+            Some(data_dir.clone()),
+            ext_id.clone(),
+            || {
+                let nb_ev = make_ev("open_notebook", None, None, HashMap::new());
+                execute_module_card_event(&src, None, &nb_ev, None, &inv).unwrap();
+                let tsv_ev = make_ev("export_tsv", None, None, HashMap::new());
+                execute_module_card_event(&src, None, &tsv_ev, None, &inv).unwrap();
+            },
+        );
+
+        let exports_dir = ext_data_dir.join("exports");
+        let export_files: Vec<std::path::PathBuf> = std::fs::read_dir(&exports_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        let tsv_file = export_files
+            .iter()
+            .find(|p| p.extension().is_some_and(|e| e == "tsv"))
+            .expect("expected exported .tsv file");
+        let tsv_content = std::fs::read_to_string(tsv_file).unwrap();
+        let rows: Vec<&str> = tsv_content.lines().collect();
+        assert_eq!(rows.len(), 2);
+        let word_cols: Vec<&str> = rows[0].split('\t').collect();
+        assert_eq!(word_cols.len(), 3, "expected Front\\tBack\\tTags TSV row");
+        assert_eq!(word_cols[0], "ephemeral");
+        assert!(word_cols[1].contains("<br>"));
+        assert!(word_cols[1].contains("短暂的"));
+
+        // 6. Deleting an entry updates both notebook.jsonl and EnglishNotebook.md.
+        let del_id = second_line["id"].as_str().unwrap().to_owned();
+        crate::with_extension_scope_full(
+            Some(local_dir),
+            Some(sync_dir),
+            Some(secret_dir),
+            Some(data_dir),
+            ext_id,
+            || {
+                let del_ev = make_ev(
+                    "nb_delete",
+                    Some(serde_json::json!(del_id)),
+                    None,
+                    HashMap::new(),
+                );
+                execute_module_card_event(&src, None, &del_ev, None, &inv).unwrap();
+            },
+        );
+        let nb_after_raw = std::fs::read_to_string(&nb_path).unwrap();
+        assert_eq!(nb_after_raw.lines().count(), 1);
+        let md_after_raw = std::fs::read_to_string(&nb_md_path).unwrap();
+        assert!(md_after_raw.contains("条目总数：1"));
+        assert!(!md_after_raw.contains("转瞬即逝"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn localized_action_title_object_resolves_string() {
+        let code = r#"
+exports.actions = function() {
+  return [{
+    title: { en: "Multi-Engine Translate", "zh-CN": "多引擎翻译" },
+    requirements: ["text"],
+    code: function(input) { return input.text; }
+  }];
+};
+"#;
+        let opts = HashMap::new();
+        let inv = test_inv("hello", &opts);
+        let actions = populate_module(&ScriptSource::Inline(code.into()), None, &inv, 300).unwrap();
+        assert_eq!(actions.len(), 1);
+        assert_ne!(actions[0].title, "Action");
+        assert!(
+            actions[0].title == "多引擎翻译" || actions[0].title == "Multi-Engine Translate",
+            "unexpected localized title: {:?}",
+            actions[0].title
+        );
+    }
+
+    #[test]
+    fn fetch_all_supports_timeout_ms_and_more_than_8_requests() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for _ in 0..10 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let body = "ok";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let js = format!(
+            r#"
+var reqs = [];
+for (var i = 0; i < 10; i++) {{
+  reqs.push({{ url: "http://{addr}/" + i, method: "GET", timeoutMs: 2500 }});
+}}
+var results = mioclip.fetchAll(reqs);
+return JSON.stringify(results.map(function(r) {{ return r && r.ok ? r.text() : "ERR"; }}));
+"#
+        );
+        let opts = HashMap::new();
+        let inv = test_inv("x", &opts);
+        let out =
+            crate::javascript::run_outcome(&ScriptSource::Inline(js), None, None, &inv).unwrap();
+        server.join().unwrap();
+        let parsed: Vec<String> = serde_json::from_str(out.text.as_deref().unwrap()).unwrap();
+        assert_eq!(parsed.len(), 10);
+        assert!(parsed.iter().all(|s| s == "ok"));
     }
 }

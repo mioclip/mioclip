@@ -1303,6 +1303,8 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
                                 if !ev.open {
                                     if bubble_id_for_entry != 0 {
                                         b_close_stream.cancel_card_stream(bubble_id_for_entry);
+                                        b_close_stream
+                                            .set_card_pinned_alive(bubble_id_for_entry, false);
                                     }
                                     let became_empty = pinned_windows
                                         .try_with(|wins| {
@@ -1450,18 +1452,20 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
                                                 ev,
                                             );
                                             let s_rx = sess_for_ev_v.clone();
-                                            spawn(async move {
-                                                while let Ok(msg) = rx.recv().await {
-                                                    match msg {
-                                                        crate::backend::CardStreamEvent::Envelope(env) => {
-                                                            s_rx.apply_envelope(*env);
+                                            s_rx.owner().run(|| {
+                                                spawn(async move {
+                                                    while let Ok(msg) = rx.recv().await {
+                                                        match msg {
+                                                            crate::backend::CardStreamEvent::Envelope(env) => {
+                                                                s_rx.apply_envelope(*env);
+                                                            }
+                                                            crate::backend::CardStreamEvent::Error(err) => {
+                                                                flash(SharedString::from(err));
+                                                            }
+                                                            crate::backend::CardStreamEvent::Done => break,
                                                         }
-                                                        crate::backend::CardStreamEvent::Error(err) => {
-                                                            flash(SharedString::from(err));
-                                                        }
-                                                        crate::backend::CardStreamEvent::Done => break,
                                                     }
-                                                }
+                                                });
                                             });
                                         }),
                                     };
@@ -1587,6 +1591,9 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
                                     });
                                 });
                             }
+                        }
+                        if bubble_id_for_entry != 0 && card_session_entry.is_some() {
+                            b_pin.set_card_pinned_alive(bubble_id_for_entry, true);
                         }
                         let _ = pinned_windows.try_with(|wins| {
                             wins.push(DetachedBubbleEntry {
@@ -2007,22 +2014,24 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
                                                     ev,
                                                 );
                                                 let s_rx = sess_v.clone();
-                                                spawn(async move {
-                                                    while let Ok(msg) = rx.recv().await {
-                                                        let cur_bid = active_card_bubble_id
-                                                            .try_with(|v| *v)
-                                                            .unwrap_or(0);
-                                                        if cur_bid != bid {
-                                                            break;
-                                                        }
-                                                        match msg {
-                                                            crate::backend::CardStreamEvent::Envelope(env) => {
-                                                                s_rx.apply_envelope(*env);
+                                                s_rx.owner().run(|| {
+                                                    spawn(async move {
+                                                        while let Ok(msg) = rx.recv().await {
+                                                            let cur_bid = active_card_bubble_id
+                                                                .try_with(|v| *v)
+                                                                .unwrap_or(0);
+                                                            if cur_bid != bid {
+                                                                break;
                                                             }
-                                                            crate::backend::CardStreamEvent::Error(_) => {}
-                                                            crate::backend::CardStreamEvent::Done => break,
+                                                            match msg {
+                                                                crate::backend::CardStreamEvent::Envelope(env) => {
+                                                                    s_rx.apply_envelope(*env);
+                                                                }
+                                                                crate::backend::CardStreamEvent::Error(_) => {}
+                                                                crate::backend::CardStreamEvent::Done => break,
+                                                            }
                                                         }
-                                                    }
+                                                    });
                                                 });
                                             }
                                         }),

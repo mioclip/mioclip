@@ -1598,9 +1598,15 @@ pub fn sync_storage_dir() -> Option<PathBuf> {
     config_dir().map(|dir| dir.join("sync_storage"))
 }
 
-/// Directory for per-extension machine-local user/cache files (`mioclip.context.dataDir`).
+/// Directory for per-extension machine-local user files (`mioclip.context.dataDir`).
 pub fn extension_data_dir() -> Option<PathBuf> {
     local_dir().map(|dir| dir.join("data"))
+}
+
+/// Directory for per-extension machine-local regenerable cache files (`mioclip.context.cacheDir`).
+/// Safe to clear from the extension settings menu without touching user data in `dataDir`.
+pub fn extension_cache_dir() -> Option<PathBuf> {
+    local_dir().map(|dir| dir.join("cache"))
 }
 
 /// Where extensions are looked for.

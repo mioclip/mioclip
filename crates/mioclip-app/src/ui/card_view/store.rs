@@ -23,13 +23,18 @@ pub(crate) type ViewRootSignals = (
 /// Pending native confirmation dialog triggered by `ActionSpec.confirm`.
 #[derive(Clone)]
 pub(crate) struct PendingConfirm {
+    pub view_id: ViewId,
+    pub generation: u64,
     pub spec: ConfirmSpec,
     pub on_confirm: Rc<dyn Fn()>,
 }
 
 impl PartialEq for PendingConfirm {
     fn eq(&self, other: &Self) -> bool {
-        self.spec == other.spec && Rc::ptr_eq(&self.on_confirm, &other.on_confirm)
+        self.view_id == other.view_id
+            && self.generation == other.generation
+            && self.spec == other.spec
+            && Rc::ptr_eq(&self.on_confirm, &other.on_confirm)
     }
 }
 
@@ -178,6 +183,7 @@ struct SessionInner {
     pub views: HashMap<ViewId, ViewRenderSignals>,
     pub owner: Owner,
     pub toast_gen: u64,
+    pub session_epoch: u64,
     pub on_close: Option<Rc<dyn Fn()>>,
 }
 
@@ -185,7 +191,7 @@ struct SessionInner {
 #[derive(Clone)]
 pub struct CardSessionHandle {
     inner: Rc<RefCell<SessionInner>>,
-    pub stack_view_ids_sig: Signal<Vec<ViewId>>,
+    pub stack_view_ids_sig: Signal<Vec<(u64, ViewId)>>,
     pub top_view_id_sig: Signal<ViewId>,
     pub top_meta_sig: Signal<ViewMeta>,
     pub stack_depth_sig: Signal<usize>,
@@ -210,7 +216,7 @@ impl CardSessionHandle {
         let root_signals = owner.run(|| ViewRenderSignals::from_model(&root_view.model));
         let mut views = HashMap::new();
         views.insert(root_id, root_signals);
-        let stack_view_ids_sig = owner.run(|| signal(vec![root_id]));
+        let stack_view_ids_sig = owner.run(|| signal(vec![(1_u64, root_id)]));
         let top_view_id_sig = owner.run(|| signal(root_id));
         let top_meta_sig = owner.run(|| signal(root_meta));
         let stack_depth_sig = owner.run(|| signal(1usize));
@@ -222,6 +228,7 @@ impl CardSessionHandle {
                 views,
                 owner,
                 toast_gen: 0,
+                session_epoch: 1,
                 on_close: None,
             })),
             stack_view_ids_sig,
@@ -235,6 +242,10 @@ impl CardSessionHandle {
 
     pub fn set_on_close(&self, cb: Rc<dyn Fn()>) {
         self.inner.borrow_mut().on_close = Some(cb);
+    }
+
+    pub fn owner(&self) -> Owner {
+        self.inner.borrow().owner
     }
 
     pub fn window_id(&self) -> WindowId {
@@ -313,6 +324,7 @@ impl CardSessionHandle {
             stack_depth,
             top_id,
             top_meta,
+            clear_confirm,
         ) = {
             let mut inner = self.inner.borrow_mut();
             inner.session.executions.ensure_registered(
@@ -326,12 +338,18 @@ impl CardSessionHandle {
                 result,
                 pushed_view,
                 popped_view,
+                replaced_parent_view,
+                replaced_parent_result,
                 closed,
                 ..
             } = outcome
             else {
                 return;
             };
+            let clear_confirm = result.root_replaced
+                || popped_view.is_some()
+                || replaced_parent_view.is_some()
+                || closed;
 
             let mut auto_scroll_targets = Vec::new();
             let mut blur_targets = Vec::new();
@@ -457,8 +475,56 @@ impl CardSessionHandle {
             if let Some(pop_vid) = popped_view {
                 inner.views.remove(&pop_vid);
             }
+            if let Some(pvid) = replaced_parent_view {
+                let inner_ref = &mut *inner;
+                let owner = inner_ref.owner;
+                if let Some(parent_inst) = inner_ref.session.view_by_id(pvid) {
+                    let pmodel = &parent_inst.model;
+                    if let Some(pvsigs) = inner_ref.views.get_mut(&pvid) {
+                        if let Some(p_res) = &replaced_parent_result {
+                            pvsigs.drop_detached(&p_res.detached_keys);
+                        }
+                        owner.run(|| {
+                            for (&k, node) in &pmodel.nodes {
+                                pvsigs.ensure_node_signals(k, node, pmodel);
+                                if let Some(sig) = pvsigs.node_sigs.get(&k) {
+                                    node_sets.push((*sig, node.clone()));
+                                }
+                            }
+                        });
+                        for (&k, &c) in &pmodel.collapsed {
+                            if let Some(sig) = pvsigs.collapsed_sigs.get(&k) {
+                                bool_sets.push((*sig, c));
+                            }
+                        }
+                        for (&k, &t) in &pmodel.active_tab {
+                            if let Some(sig) = pvsigs.active_tab_sigs.get(&k) {
+                                usize_sets.push((*sig, t));
+                            }
+                        }
+                        for (&k, list) in &pmodel.children {
+                            if let Some(sig) = pvsigs.children_sigs.get(&k) {
+                                vec_key_sets.push((*sig, list.clone()));
+                            }
+                        }
+                        for (&tk, list) in &pmodel.tab_children {
+                            if let Some(sig) = pvsigs.tab_children_sigs.get(&tk) {
+                                vec_key_sets.push((*sig, list.clone()));
+                            }
+                        }
+                        opt_key_sets.push((pvsigs.root_header_sig, pmodel.root_header));
+                        vec_key_sets.push((pvsigs.root_blocks_sig, pmodel.root_blocks.clone()));
+                        opt_key_sets.push((pvsigs.root_footer_sig, pmodel.root_footer));
+                        meta_set = Some((pvsigs.meta_sig, pmodel.meta.clone()));
+                        state_set = Some((pvsigs.state_sig, pmodel.state.clone()));
+                        form_bump = Some(pvsigs.form_rev_sig);
+                    }
+                }
+            }
 
-            let ids: Vec<ViewId> = inner.session.stack.iter().map(|v| v.id).collect();
+            let epoch = inner.session_epoch;
+            let ids: Vec<(u64, ViewId)> =
+                inner.session.stack.iter().map(|v| (epoch, v.id)).collect();
             let depth = ids.len();
             let top_id = inner.session.top().map(|t| t.id);
             let top_meta = inner.session.top().map(|t| t.model.meta.clone());
@@ -500,6 +566,7 @@ impl CardSessionHandle {
                 depth,
                 top_id,
                 top_meta,
+                clear_confirm,
             )
         };
 
@@ -540,6 +607,9 @@ impl CardSessionHandle {
         if let Some(meta) = top_meta {
             let _ = self.top_meta_sig.try_set(meta);
         }
+        if clear_confirm {
+            let _ = self.confirm_sig.try_set(None);
+        }
 
         for r in blur_targets {
             r.blur();
@@ -571,20 +641,27 @@ impl CardSessionHandle {
     /// any previous `ViewStack`, toast, and confirm modal so incoming `UiEnvelope`s
     /// match the active bubble's exact `WindowId`.
     pub fn reset_for_window(&self, window_id: WindowId, doc: ResultCardDoc) {
-        let mut inner = self.inner.borrow_mut();
-        let next_session = UiSession::new(window_id, doc)
-            .unwrap_or_else(|_| UiSession::new(window_id, ResultCardDoc::default()).unwrap());
-        let root_view = next_session.top().unwrap();
-        let root_id = root_view.id;
-        let root_meta = root_view.model.meta.clone();
-        let root_signals = inner
-            .owner
-            .run(|| ViewRenderSignals::from_model(&root_view.model));
-        inner.session = next_session;
-        inner.views.clear();
-        inner.views.insert(root_id, root_signals);
-        inner.toast_gen += 1;
-        let _ = self.stack_view_ids_sig.try_set(vec![root_id]);
+        let (epoch, root_id, root_meta) = {
+            let mut inner = self.inner.borrow_mut();
+            // Keep protocol root view ALWAYS at ViewId(1) so backend initial live updates match,
+            // while bumping `session_epoch` so NSH `each()` cleanly remounts the view tree.
+            let next_session = UiSession::new(window_id, doc)
+                .unwrap_or_else(|_| UiSession::new(window_id, ResultCardDoc::default()).unwrap());
+            let root_view = next_session.top().unwrap();
+            let root_id = root_view.id;
+            let root_meta = root_view.model.meta.clone();
+            let root_signals = inner
+                .owner
+                .run(|| ViewRenderSignals::from_model(&root_view.model));
+            inner.session_epoch = inner.session_epoch.saturating_add(1);
+            let epoch = inner.session_epoch;
+            inner.session = next_session;
+            inner.views.clear();
+            inner.views.insert(root_id, root_signals);
+            inner.toast_gen += 1;
+            (epoch, root_id, root_meta)
+        };
+        let _ = self.stack_view_ids_sig.try_set(vec![(epoch, root_id)]);
         let _ = self.top_view_id_sig.try_set(root_id);
         let _ = self.top_meta_sig.try_set(root_meta);
         let _ = self.stack_depth_sig.try_set(1);
@@ -596,6 +673,15 @@ impl CardSessionHandle {
     /// *in place* when root shape matches, preserving focused inputs, selection,
     /// and collapsed siblings. Falls back to `replace_top_doc` if root shape changed.
     pub fn sync_top_doc_preserving_identity(&self, doc: ResultCardDoc) {
+        let mut node_sets = Vec::new();
+        let mut bool_sets = Vec::new();
+        let mut usize_sets = Vec::new();
+        let mut u64_sets = Vec::new();
+        let mut vec_key_sets = Vec::new();
+        let mut meta_set = None;
+        let mut top_meta_set = None;
+        let mut state_set = None;
+        let mut form_bump = None;
         {
             let mut inner = self.inner.borrow_mut();
             let inner_ref = &mut *inner;
@@ -622,17 +708,17 @@ impl CardSessionHandle {
                 for &k in &res.dirty_nodes {
                     if let (Some(node), Some(sig)) = (model.nodes.get(&k), vsigs.node_sigs.get(&k))
                     {
-                        let _ = sig.try_set(node.clone());
+                        node_sets.push((*sig, node.clone()));
                     }
                     if let (Some(&c), Some(sig)) =
                         (model.collapsed.get(&k), vsigs.collapsed_sigs.get(&k))
                     {
-                        let _ = sig.try_set(c);
+                        bool_sets.push((*sig, c));
                     }
                     if let (Some(&t), Some(sig)) =
                         (model.active_tab.get(&k), vsigs.active_tab_sigs.get(&k))
                     {
-                        let _ = sig.try_set(t);
+                        usize_sets.push((*sig, t));
                     }
                 }
                 for &k in &res.external_value_keys {
@@ -640,14 +726,14 @@ impl CardSessionHandle {
                         model.external_value_revs.get(&k),
                         vsigs.ext_value_rev_sigs.get(&k),
                     ) {
-                        let _ = sig.try_set(rev);
+                        u64_sets.push((*sig, rev));
                     }
                 }
                 for &ck in &res.dirty_containers {
                     if let (Some(list), Some(sig)) =
                         (model.children.get(&ck), vsigs.children_sigs.get(&ck))
                     {
-                        let _ = sig.try_set(list.clone());
+                        vec_key_sets.push((*sig, list.clone()));
                     }
                 }
                 for &(tk, tidx) in &res.dirty_tab_panels {
@@ -655,20 +741,47 @@ impl CardSessionHandle {
                         model.tab_children.get(&(tk, tidx)),
                         vsigs.tab_children_sigs.get(&(tk, tidx)),
                     ) {
-                        let _ = sig.try_set(list.clone());
+                        vec_key_sets.push((*sig, list.clone()));
                     }
                 }
                 if res.meta_dirty {
-                    let _ = vsigs.meta_sig.try_set(model.meta.clone());
-                    let _ = self.top_meta_sig.try_set(model.meta.clone());
+                    meta_set = Some((vsigs.meta_sig, model.meta.clone()));
+                    top_meta_set = Some(model.meta.clone());
                 }
                 if res.state_dirty {
-                    let _ = vsigs.state_sig.try_set(model.state.clone());
+                    state_set = Some((vsigs.state_sig, model.state.clone()));
                 }
                 if res.form_dirty {
-                    vsigs.form_rev_sig.update(|r| *r += 1);
+                    form_bump = Some(vsigs.form_rev_sig);
                 }
             }
+        }
+        for (sig, val) in node_sets {
+            let _ = sig.try_set(val);
+        }
+        for (sig, val) in bool_sets {
+            let _ = sig.try_set(val);
+        }
+        for (sig, val) in usize_sets {
+            let _ = sig.try_set(val);
+        }
+        for (sig, val) in u64_sets {
+            let _ = sig.try_set(val);
+        }
+        for (sig, val) in vec_key_sets {
+            let _ = sig.try_set(val);
+        }
+        if let Some((sig, val)) = meta_set {
+            let _ = sig.try_set(val);
+        }
+        if let Some(meta) = top_meta_set {
+            let _ = self.top_meta_sig.try_set(meta);
+        }
+        if let Some((sig, val)) = state_set {
+            let _ = sig.try_set(val);
+        }
+        if let Some(sig) = form_bump {
+            sig.update(|r| *r += 1);
         }
     }
 
@@ -698,45 +811,69 @@ impl CardSessionHandle {
 
     /// Pops the top view from the navigation stack (user back button / `Esc`).
     pub fn pop_view_user(&self) -> bool {
-        let mut inner = self.inner.borrow_mut();
-        let Some(pop_vid) = inner.session.pop_view_user() else {
+        let Some((ids, depth, top_pair)) = ({
+            let mut inner = self.inner.borrow_mut();
+            if let Some(pop_vid) = inner.session.pop_view_user() {
+                inner.views.remove(&pop_vid);
+                let epoch = inner.session_epoch;
+                let ids: Vec<(u64, ViewId)> =
+                    inner.session.stack.iter().map(|v| (epoch, v.id)).collect();
+                let depth = ids.len();
+                let top_pair = inner
+                    .session
+                    .top()
+                    .map(|top| (top.id, top.model.meta.clone()));
+                Some((ids, depth, top_pair))
+            } else {
+                None
+            }
+        }) else {
             return false;
         };
-        inner.views.remove(&pop_vid);
-        let ids: Vec<ViewId> = inner.session.stack.iter().map(|v| v.id).collect();
-        let depth = ids.len();
         let _ = self.stack_view_ids_sig.try_set(ids);
         let _ = self.stack_depth_sig.try_set(depth);
-        if let Some(top) = inner.session.top() {
-            let _ = self.top_view_id_sig.try_set(top.id);
-            let _ = self.top_meta_sig.try_set(top.model.meta.clone());
+        if let Some((top_id, top_meta)) = top_pair {
+            let _ = self.top_view_id_sig.try_set(top_id);
+            let _ = self.top_meta_sig.try_set(top_meta);
         }
+        let _ = self.confirm_sig.try_set(None);
         true
     }
 
     /// Shows a native toast overlay inside the card container.
     pub fn show_toast(&self, spec: ToastSpec) {
         let ms = spec.duration_ms.unwrap_or(1_800).clamp(800, 10_000) as u64;
-        let tok = {
+        let (tok, owner) = {
             let mut inner = self.inner.borrow_mut();
             inner.toast_gen += 1;
-            inner.toast_gen
+            (inner.toast_gen, inner.owner)
         };
         let _ = self.toast_sig.try_set(Some(spec));
         let handle = self.clone();
-        spawn(async move {
-            timer(Duration::from_millis(ms)).await;
-            let still_current = handle.inner.borrow().toast_gen == tok;
-            if still_current {
-                let _ = handle.toast_sig.try_set(None);
-            }
+        owner.run(|| {
+            spawn(async move {
+                timer(Duration::from_millis(ms)).await;
+                let still_current = handle.inner.borrow().toast_gen == tok;
+                if still_current {
+                    let _ = handle.toast_sig.try_set(None);
+                }
+            });
         });
     }
 
-    pub fn open_confirm(&self, spec: ConfirmSpec, on_confirm: Rc<dyn Fn()>) {
-        let _ = self
-            .confirm_sig
-            .try_set(Some(PendingConfirm { spec, on_confirm }));
+    pub fn open_confirm(
+        &self,
+        view_id: ViewId,
+        generation: u64,
+        spec: ConfirmSpec,
+        on_confirm: Rc<dyn Fn()>,
+    ) {
+        let _ = self.confirm_sig.try_set(Some(PendingConfirm {
+            view_id,
+            generation,
+            spec,
+            on_confirm,
+        }));
     }
 
     pub fn dismiss_confirm(&self) {
@@ -746,7 +883,9 @@ impl CardSessionHandle {
     pub fn confirm_accept(&self) {
         let pending = untracked(|| self.confirm_sig.try_get()).flatten();
         let _ = self.confirm_sig.try_set(None);
-        if let Some(p) = pending {
+        if let Some(p) = pending
+            && self.view_generation(p.view_id) == p.generation
+        {
             (p.on_confirm)();
         }
     }
@@ -1001,15 +1140,18 @@ impl CardSessionHandle {
             .unwrap_or_default()
     }
 
-    pub fn form_value_str(&self, view_id: ViewId, id: &str) -> String {
+    pub fn form_value_str_opt(&self, view_id: ViewId, id: &str) -> Option<String> {
         self.inner
             .borrow()
             .session
             .view_by_id(view_id)
             .and_then(|v| v.model.form_values.get(id))
             .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned()
+            .map(str::to_owned)
+    }
+
+    pub fn form_value_str(&self, view_id: ViewId, id: &str) -> String {
+        self.form_value_str_opt(view_id, id).unwrap_or_default()
     }
 
     pub fn form_value_bool(&self, view_id: ViewId, id: &str) -> bool {
@@ -1023,6 +1165,35 @@ impl CardSessionHandle {
     }
 
     pub fn set_form_value(&self, view_id: ViewId, id: &str, value: Value) {
+        let (rev_sig, ext_sig_rev) = {
+            let mut inner = self.inner.borrow_mut();
+            let mut ext_out = None;
+            if let Some(v) = inner.session.view_by_id_mut(view_id) {
+                v.model.set_form_value(id, value);
+                if let Some(&key) = v.model.id_to_key.get(id) {
+                    let rev = v.model.external_value_revs.entry(key).or_insert(0);
+                    *rev = rev.saturating_add(1);
+                    let rev_val = *rev;
+                    ext_out = inner
+                        .views
+                        .get(&view_id)
+                        .and_then(|vs| vs.ext_value_rev_sigs.get(&key).copied())
+                        .map(|s| (s, rev_val));
+                }
+            }
+            (inner.views.get(&view_id).map(|vs| vs.form_rev_sig), ext_out)
+        };
+        if let Some(sig) = rev_sig {
+            sig.update(|r| *r += 1);
+        }
+        if let Some((sig, rev)) = ext_sig_rev {
+            let _ = sig.try_set(rev);
+        }
+    }
+
+    /// Updates a form value originating from local user typing inside `CardNode::Input`,
+    /// bumping only `form_rev_sig` so `ext_value_rev_sigs` stays reserved for external updates.
+    pub fn set_form_value_local(&self, view_id: ViewId, id: &str, value: Value) {
         let rev_sig = {
             let mut inner = self.inner.borrow_mut();
             if let Some(v) = inner.session.view_by_id_mut(view_id) {

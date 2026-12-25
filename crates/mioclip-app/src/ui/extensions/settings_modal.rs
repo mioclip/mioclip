@@ -1,6 +1,6 @@
 //! Centered PopClip-style modal dialog for extension options and folder management.
 
-use std::{collections::HashMap, rc::Rc};
+use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
 use nsh_base::{PopoverEvent, button, popover, theme};
 use nsh_core::{element::input, prelude::*};
@@ -11,7 +11,7 @@ use crate::{
     ui::{
         controls::{
             SegmentedOption, apple_segmented, apple_switch, button_tooltip, choice, icon_button,
-            modal_dialog,
+            modal_dialog, wrapping_tooltip,
         },
         icon_picker::{IconPickerState, IconPickerTarget},
         icons::{IconName, icon},
@@ -29,6 +29,14 @@ enum ModalSubView {
     AppFilter,
 }
 
+type ActiveCustomSession = Rc<RefCell<Option<(u64, crate::ui::card_view::CardSessionHandle)>>>;
+
+fn clear_custom_session(slot: &ActiveCustomSession, backend: &Rc<dyn AppBackend>) {
+    if let Some((sid, _)) = slot.borrow_mut().take() {
+        backend.cancel_card_stream(sid);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn extension_settings_modal(
     ext_by_id: Memo<Rc<HashMap<String, Rc<ExtensionItem>>>>,
@@ -44,44 +52,101 @@ pub(super) fn extension_settings_modal(
 ) -> impl IntoElement {
     let subview = signal(ModalSubView::Main);
     let active_source_file = signal(None::<String>);
-    let close_modal = move || {
-        settings_modal_id.set(None);
-        subview.set(ModalSubView::Main);
-        active_source_file.set(None);
-        drafts.set(HashMap::new());
-        option_error.set(None);
+    let active_custom_session: ActiveCustomSession = Rc::new(RefCell::new(None));
+    let last_modal_id: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+
+    let clear_transient = {
+        let sess_slot = active_custom_session.clone();
+        let b_clear = backend.clone();
+        move || {
+            subview.set(ModalSubView::Main);
+            active_source_file.set(None);
+            drafts.set(HashMap::new());
+            option_error.set(None);
+            clear_custom_session(&sess_slot, &b_clear);
+        }
     };
+    let close_modal = {
+        let clear = clear_transient.clone();
+        move || {
+            settings_modal_id.set(None);
+            clear();
+        }
+    };
+    {
+        let clear_eff = clear_transient.clone();
+        let last_id_eff = last_modal_id.clone();
+        effect(move || {
+            let cur = settings_modal_id.get();
+            let changed = *last_id_eff.borrow() != cur;
+            if changed {
+                *last_id_eff.borrow_mut() = cur;
+                clear_eff();
+            }
+        });
+    }
 
     let modal_ext: Memo<Option<Rc<ExtensionItem>>> = computed(move || {
         let target_id = settings_modal_id.get()?;
         ext_by_id.with(|m| {
             m.get(&target_id).map(|orig| {
                 let mut stripped = (**orig).clone();
+                // Strip volatile header-only fields so toggling enabled or changing
+                // icon never tears down an active custom settingsUI session.
                 stripped.app_filter = None;
+                stripped.enabled = false;
+                stripped.icon = None;
+                stripped.custom_icon = None;
                 Rc::new(stripped)
             })
         })
     });
 
+    let on_cancel_modal = {
+        let sess_cancel = active_custom_session.clone();
+        let close_c = close_modal.clone();
+        move || {
+            if subview.get_untracked() == ModalSubView::Main {
+                let maybe_sess = sess_cancel.borrow().clone();
+                if let Some((_, sess)) = maybe_sess {
+                    if untracked(|| sess.confirm_sig.try_get()).flatten().is_some() {
+                        sess.dismiss_confirm();
+                        return;
+                    }
+                    if sess.pop_view_user() {
+                        return;
+                    }
+                }
+            }
+            close_c();
+        }
+    };
+
     modal_dialog(
         move || settings_modal_id.get().is_some(),
-        close_modal,
+        on_cancel_modal,
         move || {
             let backend = backend.clone();
             let installer = installer.clone();
             let on_refresh = on_refresh.clone();
             let on_change = on_change.clone();
+            let sess_slot = active_custom_session.clone();
+            let close_inner = close_modal.clone();
             dynamic(move || match subview.get() {
-                ModalSubView::Source(src) => render_source_viewer_card(
-                    src,
-                    backend.clone(),
-                    installer.clone(),
-                    subview,
-                    active_source_file,
-                    on_change.clone(),
-                )
-                .into_element(),
+                ModalSubView::Source(src) => {
+                    clear_custom_session(&sess_slot, &backend);
+                    render_source_viewer_card(
+                        src,
+                        backend.clone(),
+                        installer.clone(),
+                        subview,
+                        active_source_file,
+                        on_change.clone(),
+                    )
+                    .into_element()
+                }
                 ModalSubView::AppFilter => {
+                    clear_custom_session(&sess_slot, &backend);
                     let Some(ext_rc) = modal_ext.get() else {
                         return view().into_element();
                     };
@@ -104,11 +169,13 @@ pub(super) fn extension_settings_modal(
                 }
                 ModalSubView::Main => {
                     let Some(ext_rc) = modal_ext.get() else {
+                        clear_custom_session(&sess_slot, &backend);
                         return view().into_element();
                     };
                     let ext = (*ext_rc).clone();
                     let _ = crate::i18n::language();
                     if ext.folder {
+                        clear_custom_session(&sess_slot, &backend);
                         render_folder_modal_card(
                             ext,
                             picker_state,
@@ -134,6 +201,8 @@ pub(super) fn extension_settings_modal(
                             drafts,
                             option_error,
                             delete_target,
+                            sess_slot.clone(),
+                            Rc::new(close_inner.clone()),
                             on_change.clone(),
                         )
                         .into_element()
@@ -158,15 +227,14 @@ fn render_extension_modal_card(
     drafts: Signal<HashMap<String, String>>,
     option_error: Signal<Option<String>>,
     delete_target: Signal<Option<(String, String)>>,
+    active_custom_session: ActiveCustomSession,
+    close_modal_cb: Rc<dyn Fn()>,
     on_change: crate::ui::ChangeCallback,
 ) -> View {
-    let picker_tgt = IconPickerTarget {
-        id: ext.id.clone(),
-        title: ext.name.clone(),
-        icon: ext.icon.clone().or_else(|| ext.custom_icon.clone()),
-        custom_icon: ext.custom_icon.clone(),
-        default_icon: ext.default_icon.clone(),
-    };
+    let live_id_icon = ext.id.clone();
+    let live_id_pick = ext.id.clone();
+    let live_id_sw = ext.id.clone();
+    let fallback_ext_icon = ext.clone();
     let ver_caption = ext
         .version
         .as_deref()
@@ -174,14 +242,43 @@ fn render_extension_modal_card(
         .map(|v| format!("v{} · ", v.trim_start_matches(['v', 'V'])))
         .unwrap_or_default();
 
-    let id_upd = ext.id.clone();
-    let name_upd = ext.name.clone();
-    let inst_upd = installer.clone();
-
     let id_del = ext.id.clone();
     let name_del = ext.name.clone();
+    let compact_desc = ext.has_settings_ui || !ext.fields.is_empty();
+    let desc_tooltip: Option<SharedString> = if compact_desc {
+        ext.description
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(t_owned)
+    } else {
+        None
+    };
+    let desc_help_btn = desc_tooltip.map(|desc| {
+        button()
+            .test_id("modal-desc-help")
+            .accessibility_label(move || Some(SharedString::from(tr("扩展说明", "Description"))))
+            .tooltip(wrapping_tooltip(desc))
+            .w_8()
+            .h_8()
+            .items_center()
+            .justify_center()
+            .rounded_lg()
+            .hover(|s| {
+                s.bg(AdaptiveColor::new(
+                    rgb(0x000000).opacity(0.06),
+                    rgb(0xFFFFFF).opacity(0.10),
+                ))
+            })
+            .active(|s| s.opacity(0.6))
+            .focus_visible(|s| s.bg(move || theme().muted))
+            .child(icon(IconName::Info, 15.0, 1.8, move || {
+                theme().muted_foreground
+            }))
+    });
     let more_menu = render_more_menu_popover(
         ext.id.clone(),
+        ext.name.clone(),
+        ext.online,
         ext.builtin,
         ext_by_id,
         backend.clone(),
@@ -218,10 +315,28 @@ fn render_extension_modal_card(
                     rgb(0xFFFFFF).opacity(0.08),
                 ))
                 .hover(|s| s.border_color(move || theme().primary.opacity(0.5)))
+                .active(|s| s.opacity(0.75))
                 .items_center()
                 .justify_center()
-                .on_press(move || picker_state.open(picker_tgt.clone()))
-                .child(extension_glyph(&ext, true, 18.0)),
+                .on_press(move || {
+                    let cur = ext_by_id.with_untracked(|m| m.get(&live_id_pick).cloned());
+                    let src = cur.as_deref().unwrap_or(&fallback_ext_icon);
+                    picker_state.open(IconPickerTarget {
+                        id: src.id.clone(),
+                        title: src.name.clone(),
+                        icon: src.icon.clone().or_else(|| src.custom_icon.clone()),
+                        custom_icon: src.custom_icon.clone(),
+                        default_icon: src.default_icon.clone(),
+                    });
+                })
+                .child(dynamic({
+                    let ext_fb = ext.clone();
+                    move || {
+                        let cur = ext_by_id.with(|m| m.get(&live_id_icon).cloned());
+                        let src = cur.as_deref().unwrap_or(&ext_fb);
+                        extension_glyph(src, true, 18.0).into_element()
+                    }
+                })),
         )
         .child(
             view()
@@ -254,18 +369,9 @@ fn render_extension_modal_card(
             view()
                 .flex_row()
                 .items_center()
-                .gap(px(6.0))
+                .gap(px(4.0))
                 .flex_shrink_0()
-                .child(ext.online.then(|| {
-                    icon_button(
-                        IconName::Download,
-                        SharedString::from(tr("检查更新", "Check for updates")),
-                        false,
-                        false,
-                        false,
-                        move || inst_upd.update_one(id_upd.clone(), name_upd.clone()),
-                    )
-                }))
+                .child(desc_help_btn)
                 .child(more_menu)
                 .child((!ext.builtin).then(|| {
                     icon_button(
@@ -281,27 +387,48 @@ fn render_extension_modal_card(
                 .child(apple_switch(
                     true,
                     t_owned(&ext.name),
-                    ext.enabled,
+                    move || ext_by_id.with(|m| m.get(&live_id_sw).is_some_and(|e| e.enabled)),
                     false,
                     move |next| on_toggle("extension", &id_toggle, next),
-                )),
+                ))
+                .child(
+                    view()
+                        .w(px(1.0))
+                        .h(px(16.0))
+                        .mx(px(2.0))
+                        .bg(move || theme().border),
+                )
+                .child(
+                    icon_button(
+                        IconName::X,
+                        t_owned("关闭"),
+                        false,
+                        false,
+                        false,
+                        move || {
+                            settings_modal_id.set(None);
+                            subview.set(ModalSubView::Main);
+                            active_source_file.set(None);
+                            drafts.set(HashMap::new());
+                            option_error.set(None);
+                        },
+                    )
+                    .test_id("settings-modal-close"),
+                ),
         );
 
     let mut body_col = view().p_4().gap_3();
     if ext.has_settings_ui {
-        if let Some(desc) = ext.description.as_deref().filter(|s| !s.is_empty()) {
-            body_col = body_col.child(
-                text(t_owned(desc))
-                    .text_size(px(13.0))
-                    .text_color(text_muted),
-            );
-        }
         body_col = body_col.child(render_custom_settings_ui(
             ext.id.clone(),
             backend.clone(),
             settings_modal_id,
             option_error,
+            active_custom_session,
+            close_modal_cb,
         ));
+    } else {
+        clear_custom_session(&active_custom_session, &backend);
     }
     if !ext.has_settings_ui || !ext.fields.is_empty() {
         body_col = body_col.child(super::options::render_options_panel(
@@ -312,41 +439,19 @@ fn render_extension_modal_card(
             settings_modal_id,
             drafts,
             option_error,
+            !compact_desc,
             on_change,
         ));
     }
-    let body = scroll().max_h(px(460.0)).child(body_col);
-
-    let footer = view()
-        .flex_row()
-        .items_center()
-        .justify_end()
-        .px_4()
-        .py_3()
-        .gap_2()
-        .border_t_1()
-        .border_color(move || theme().border)
-        .child(
-            choice(
-                None,
-                || t_owned("关闭"),
-                false,
-                false,
-                move || {
-                    settings_modal_id.set(None);
-                    subview.set(ModalSubView::Main);
-                    active_source_file.set(None);
-                    drafts.set(HashMap::new());
-                    option_error.set(None);
-                },
-            )
-            .test_id("settings-modal-close"),
-        );
+    let body = scroll()
+        .max_h(move || px((window().height.0 - 110.0).clamp(320.0, 560.0)))
+        .child(body_col);
 
     view()
         .test_id("ext-settings-modal")
-        .w(px(500.0))
+        .w(px(560.0))
         .max_w(relative(0.92))
+        .max_h(relative(0.90))
         .rounded(px(12.0))
         .border_1()
         .border_color(AdaptiveColor::new(
@@ -358,7 +463,6 @@ fn render_extension_modal_card(
         .overflow_hidden()
         .child(header)
         .child(body)
-        .child(footer)
 }
 
 fn format_cache_bytes(bytes: u64) -> String {
@@ -374,6 +478,8 @@ fn format_cache_bytes(bytes: u64) -> String {
 #[allow(clippy::too_many_arguments)]
 fn render_more_menu_popover(
     ext_id: String,
+    ext_name: String,
+    online: bool,
     builtin: bool,
     ext_by_id: Memo<Rc<HashMap<String, Rc<ExtensionItem>>>>,
     backend: Rc<dyn AppBackend>,
@@ -385,10 +491,13 @@ fn render_more_menu_popover(
     let more_open = signal(false);
     let id_badge = ext_id.clone();
     let id_summary = ext_id.clone();
+    let id_upd = ext_id.clone();
+    let name_upd = ext_name;
     let id_src = ext_id.clone();
     let id_dup = ext_id.clone();
     let id_data = ext_id.clone();
     let id_clear = ext_id;
+    let inst_upd = installer.clone();
     let backend_src = backend.clone();
     let inst_src = installer.clone();
     let backend_dup = backend.clone();
@@ -518,6 +627,37 @@ fn render_more_menu_popover(
                 ))
                 .child(icon(IconName::ChevronRight, 12.0, 1.8, text_muted)),
         );
+
+    if online {
+        menu = menu.child(
+            button()
+                .test_id("modal-check-update")
+                .w_full()
+                .h(px(30.0))
+                .px(px(8.0))
+                .rounded(px(6.0))
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .hover(|s| s.bg(move || theme().muted))
+                .active(|s| s.opacity(0.8))
+                .on_press(move || {
+                    more_open.set(false);
+                    inst_upd.update_one(id_upd.clone(), name_upd.clone());
+                })
+                .child(icon(IconName::Download, 14.0, 1.8, move || {
+                    theme().muted_foreground
+                }))
+                .child(
+                    text(|| SharedString::from(tr("检查更新", "Check for updates")))
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .text_size(px(12.5))
+                        .text_color(text_primary)
+                        .number_of_lines(1),
+                ),
+        );
+    }
 
     if !builtin {
         menu = menu
@@ -699,8 +839,9 @@ fn render_app_filter_card(
 ) -> View {
     view()
         .test_id("ext-app-filter-view")
-        .w(px(500.0))
+        .w(px(560.0))
         .max_w(relative(0.92))
+        .max_h(relative(0.90))
         .rounded(px(12.0))
         .border_1()
         .border_color(AdaptiveColor::new(
@@ -749,10 +890,22 @@ fn render_app_filter_card(
                             .text_color(text_primary)
                             .number_of_lines(1),
                         ),
+                )
+                .child(
+                    icon_button(IconName::X, t_owned("关闭"), false, false, false, move || {
+                        settings_modal_id.set(None);
+                        subview.set(ModalSubView::Main);
+                        active_source_file.set(None);
+                        drafts.set(HashMap::new());
+                        option_error.set(None);
+                    })
+                    .test_id("settings-modal-close"),
                 ),
         )
         .child(
-            scroll().max_h(px(460.0)).child(
+            scroll()
+                .max_h(move || px((window().height.0 - 110.0).clamp(320.0, 560.0)))
+                .child(
                 view()
                     .p_4()
                     .gap_3()
@@ -774,41 +927,6 @@ fn render_app_filter_card(
                     )),
             ),
         )
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .px_4()
-                .py_3()
-                .border_t_1()
-                .border_color(move || theme().border)
-                .child(
-                    text(|| {
-                        SharedString::from(tr("更改自动保存", "Changes save automatically"))
-                    })
-                    .text_size(px(11.0))
-                    .text_color(text_muted)
-                    .number_of_lines(1),
-                )
-                .child(
-                    choice(
-                        None,
-                        || t_owned("关闭"),
-                        false,
-                        false,
-                        move || {
-                            settings_modal_id.set(None);
-                            subview.set(ModalSubView::Main);
-                            active_source_file.set(None);
-                            drafts.set(HashMap::new());
-                            option_error.set(None);
-                        },
-                    )
-                    .test_id("settings-modal-close"),
-                ),
-        )
 }
 
 fn next_settings_session_id() -> u64 {
@@ -821,6 +939,8 @@ fn render_custom_settings_ui(
     backend: Rc<dyn AppBackend>,
     settings_modal_id: Signal<Option<String>>,
     option_error: Signal<Option<String>>,
+    active_custom_session: ActiveCustomSession,
+    close_modal_cb: Rc<dyn Fn()>,
 ) -> View {
     use crate::backend::CardStreamEvent;
     use crate::ui::card_view::{CardCallbacks, CardSessionHandle, render_card_session};
@@ -839,6 +959,8 @@ fn render_custom_settings_ui(
         ..Default::default()
     };
     let session = CardSessionHandle::new(WindowId(session_id), loading_doc);
+    clear_custom_session(&active_custom_session, &backend);
+    *active_custom_session.borrow_mut() = Some((session_id, session.clone()));
 
     // Initial stateless load of `exports.settingsUI()`.
     {
@@ -846,23 +968,25 @@ fn render_custom_settings_ui(
         let sess_init = session.clone();
         let modal_chk = settings_modal_id;
         let expected_id = ext_id.clone();
-        spawn(async move {
-            while let Ok(ev) = rx.recv().await {
-                if modal_chk.try_get().flatten().as_deref() != Some(expected_id.as_str()) {
-                    break;
-                }
-                match ev {
-                    CardStreamEvent::Envelope(env) => {
-                        sess_init.apply_envelope(*env);
+        session.owner().run(|| {
+            spawn(async move {
+                while let Ok(ev) = rx.recv().await {
+                    if modal_chk.try_get().flatten().as_deref() != Some(expected_id.as_str()) {
+                        break;
                     }
-                    CardStreamEvent::Error(msg) => {
-                        if !msg.is_empty() {
-                            let _ = option_error.try_set(Some(msg));
+                    match ev {
+                        CardStreamEvent::Envelope(env) => {
+                            sess_init.apply_envelope(*env);
                         }
+                        CardStreamEvent::Error(msg) => {
+                            if !msg.is_empty() {
+                                let _ = option_error.try_set(Some(msg));
+                            }
+                        }
+                        CardStreamEvent::Done => break,
                     }
-                    CardStreamEvent::Done => break,
                 }
-            }
+            });
         });
     }
 
@@ -892,30 +1016,32 @@ fn render_custom_settings_ui(
             let _ = b_url.open_external_url(&url);
         }),
         on_close: Rc::new(move || {
-            let _ = settings_modal_id.try_set(None);
+            close_modal_cb();
         }),
         on_event_for_view: Rc::new(move |vid, vgen, _src, ev| {
             let rx = b_ev.dispatch_extension_settings_event(&ext_id_ev, session_id, vid, vgen, ev);
             let sess_d = sess_ev.clone();
             let modal_chk = settings_modal_id;
             let expected_id = ext_id_ev.clone();
-            spawn(async move {
-                while let Ok(stream_ev) = rx.recv().await {
-                    if modal_chk.try_get().flatten().as_deref() != Some(expected_id.as_str()) {
-                        break;
-                    }
-                    match stream_ev {
-                        CardStreamEvent::Envelope(env) => {
-                            sess_d.apply_envelope(*env);
+            sess_ev.owner().run(|| {
+                spawn(async move {
+                    while let Ok(stream_ev) = rx.recv().await {
+                        if modal_chk.try_get().flatten().as_deref() != Some(expected_id.as_str()) {
+                            break;
                         }
-                        CardStreamEvent::Error(msg) => {
-                            if !msg.is_empty() {
-                                let _ = option_error.try_set(Some(msg));
+                        match stream_ev {
+                            CardStreamEvent::Envelope(env) => {
+                                sess_d.apply_envelope(*env);
                             }
+                            CardStreamEvent::Error(msg) => {
+                                if !msg.is_empty() {
+                                    let _ = option_error.try_set(Some(msg));
+                                }
+                            }
+                            CardStreamEvent::Done => break,
                         }
-                        CardStreamEvent::Done => break,
                     }
-                }
+                });
             });
         }),
         ..Default::default()
@@ -944,6 +1070,17 @@ fn render_custom_settings_ui(
                             .rounded(px(6.0))
                             .border_1()
                             .border_color(move || theme().border)
+                            .bg(AdaptiveColor::new(
+                                rgb(0xFFFFFF).opacity(0.82),
+                                rgb(0xFFFFFF).opacity(0.08),
+                            ))
+                            .hover(|s| {
+                                s.bg(AdaptiveColor::new(
+                                    rgb(0x000000).opacity(0.06),
+                                    rgb(0xFFFFFF).opacity(0.14),
+                                ))
+                            })
+                            .active(|s| s.opacity(0.80))
                             .flex_row()
                             .items_center()
                             .justify_center()
@@ -982,7 +1119,7 @@ fn render_custom_settings_ui(
             session,
             String::new(),
             false,
-            Some(380.0),
+            Some(460.0),
             cbs,
         ))
         .child(when(
@@ -1231,6 +1368,7 @@ fn render_app_filter_section(
                                             .border_color(move || theme().border)
                                             .bg(move || theme().card)
                                             .hover(|s| s.bg(move || theme().muted))
+                                            .active(|s| s.opacity(0.75))
                                             .on_press(move || add_one(&p_press))
                                             .child(icon(IconName::Plus, 10.5, 2.2, text_muted))
                                             .child(
@@ -1320,6 +1458,7 @@ fn render_app_filter_section(
                                         .border_color(move || theme().border)
                                         .bg(move || theme().card)
                                         .hover(|s| s.bg(move || theme().muted))
+                                        .active(|s| s.opacity(0.75))
                                         .on_press(move || {
                                             let rm = app_sig.get_untracked();
                                             let mut next_apps = apps.get_untracked();
@@ -1620,6 +1759,7 @@ fn render_folder_modal_card(
                 .border_color(move || theme().primary.opacity(0.25))
                 .bg(move || theme().primary.opacity(0.10))
                 .hover(|s| s.border_color(move || theme().primary.opacity(0.5)))
+                .active(|s| s.opacity(0.75))
                 .items_center()
                 .justify_center()
                 .on_press(move || picker_state.open(picker_tgt.clone()))

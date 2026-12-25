@@ -88,26 +88,37 @@ pub(crate) fn render_display_node(
                 .number_of_lines(1)
                 .truncate(),
             );
-            if subtitle.as_deref().is_some_and(|s| !s.is_empty()) {
-                mid_col = mid_col.child(
-                    text(move || {
-                        ns_sub
-                            .and_then(|s| s.try_get())
-                            .and_then(|n| match n {
-                                CardNode::ListItem { subtitle, .. } => {
-                                    subtitle.map(SharedString::from)
-                                }
-                                _ => None,
-                            })
-                            .or_else(|| sub_fb.clone().map(SharedString::from))
-                            .unwrap_or_else(|| SharedString::from(""))
-                    })
-                    .text_size(px(11.5))
-                    .text_color(text_muted)
-                    .number_of_lines(1)
-                    .truncate(),
-                );
-            }
+            let sub_has = {
+                let fb = sub_fb.clone();
+                move || {
+                    ns_sub
+                        .and_then(|s| s.try_get())
+                        .and_then(|n| match n {
+                            CardNode::ListItem { subtitle, .. } => {
+                                Some(subtitle.is_some_and(|x| !x.is_empty()))
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| fb.as_deref().is_some_and(|x| !x.is_empty()))
+                }
+            };
+            mid_col = mid_col.child(when(sub_has, move || {
+                let fb = sub_fb.clone();
+                text(move || {
+                    ns_sub
+                        .and_then(|s| s.try_get())
+                        .and_then(|n| match n {
+                            CardNode::ListItem { subtitle, .. } => subtitle.map(SharedString::from),
+                            _ => None,
+                        })
+                        .or_else(|| fb.clone().map(SharedString::from))
+                        .unwrap_or_else(|| SharedString::from(""))
+                })
+                .text_size(px(11.5))
+                .text_color(text_muted)
+                .number_of_lines(1)
+                .truncate()
+            }));
 
             let icon_el = ic_name.as_deref().map(|icn| {
                 let ic_color = if is_selected_init {
@@ -119,7 +130,22 @@ pub(crate) fn render_display_node(
                     .flex_shrink_0()
                     .child(render_icon_or_svg(icn, 15.0, ic_color))
             });
-            let trailing_el = trailing.as_deref().filter(|s| !s.is_empty()).map(|_| {
+            let trail_has = {
+                let fb = trail_fb.clone();
+                move || {
+                    ns_trail
+                        .and_then(|s| s.try_get())
+                        .and_then(|n| match n {
+                            CardNode::ListItem { trailing, .. } => {
+                                Some(trailing.is_some_and(|x| !x.is_empty()))
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| fb.as_deref().is_some_and(|x| !x.is_empty()))
+                }
+            };
+            let trailing_el = Some(when(trail_has, move || {
+                let fb = trail_fb.clone();
                 text(move || {
                     ns_trail
                         .and_then(|s| s.try_get())
@@ -127,14 +153,14 @@ pub(crate) fn render_display_node(
                             CardNode::ListItem { trailing, .. } => trailing.map(SharedString::from),
                             _ => None,
                         })
-                        .or_else(|| trail_fb.clone().map(SharedString::from))
+                        .or_else(|| fb.clone().map(SharedString::from))
                         .unwrap_or_else(|| SharedString::from(""))
                 })
                 .flex_shrink_0()
                 .text_size(px(11.5))
                 .text_color(text_muted)
                 .number_of_lines(1)
-            });
+            }));
 
             // Separate `selected` (business state) from `activeKey` (keyboard nav highlight).
             let check_el = when(
@@ -160,7 +186,18 @@ pub(crate) fn render_display_node(
                     .flex_row()
                     .items_center()
                     .gap(px(8.0))
-                    .disabled(*disabled)
+                    .disabled({
+                        let dis_init = *disabled;
+                        move || {
+                            ns_sel
+                                .and_then(|sg| sg.try_get())
+                                .and_then(|n| match n {
+                                    CardNode::ListItem { disabled, .. } => Some(disabled),
+                                    _ => None,
+                                })
+                                .unwrap_or(dis_init)
+                        }
+                    })
                     .disabled_style(|s| s.opacity(0.45))
                     .hover(move |s| s.bg(hover_bg))
                     .style_with(move |s| {

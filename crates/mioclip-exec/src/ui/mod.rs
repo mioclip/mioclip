@@ -31,7 +31,7 @@ pub use sanitize::{
     sanitize_input_value, sanitize_input_value_with_multiline,
 };
 pub use schema::{
-    BubbleWindowOpts, CardActionRef, CardActionSpec, CardColor, CardEventPayload, CardNode,
-    CardPadding, CardRect, CardSelectOption, CardTabItem, ConfirmSpec, NodeCommon, NodeStyle,
-    NodeVisibility, ResultCardDoc, ScrollToSpec, StyleRef, ToastSpec,
+    BubbleWindowOpts, CardActionRef, CardActionSpec, CardColor, CardEventPayload, CardMenuItem,
+    CardNode, CardPadding, CardRect, CardSelectOption, CardTabItem, ConfirmSpec, NodeCommon,
+    NodeStyle, NodeVisibility, ResultCardDoc, ScrollToSpec, StyleRef, ToastSpec,
 };

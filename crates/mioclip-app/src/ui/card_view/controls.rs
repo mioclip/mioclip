@@ -8,7 +8,7 @@
 use std::{rc::Rc, time::Duration};
 
 use mioclip_exec::ui::{CardEventPayload, CardNode, NodeKey, sanitize_input_value_with_multiline};
-use nsh_base::{SelectEntry, SelectItem, button, select, theme};
+use nsh_base::{PopoverEvent, SelectEntry, SelectItem, button, popover, select, theme};
 use nsh_core::{KeyboardType, element::input, prelude::*};
 use serde_json::Value;
 
@@ -54,7 +54,7 @@ pub(crate) fn render_control_node(
             ..
         } => {
             let st = resolve_node_style(&meta, &common.style);
-            let var_kind = variant.as_deref().unwrap_or("ghost").to_ascii_lowercase();
+            let var_init = variant.as_deref().unwrap_or("ghost").to_ascii_lowercase();
             let press_spec = ctx.session.resolve_action_ref(ctx.view_id, on.get("press"));
             let right_spec = ctx
                 .session
@@ -63,18 +63,33 @@ pub(crate) fn render_control_node(
             let btn_id_r = btn_id.clone();
             let ctx_press = ctx.clone();
             let ctx_right = ctx.clone();
-            let icon_color = match var_kind.as_str() {
-                "primary" | "danger" => AdaptiveColor::from(rgb(0xFFFFFF)),
-                _ => st
-                    .as_ref()
-                    .and_then(|s| s.color.as_ref())
-                    .and_then(resolve_card_color)
-                    .unwrap_or_else(|| AdaptiveColor::rgb(0x1D1D1F, 0xF5F5F7)),
-            };
-            let el_ref = ctx.session.elem_ref(ctx.view_id, key);
             let ns_btn = node_sig_opt;
             let dis_init = *disabled;
             let lbl_init = label.clone();
+            let custom_color = st
+                .as_ref()
+                .and_then(|s| s.color.as_ref())
+                .and_then(resolve_card_color);
+            let read_variant = {
+                let vi = var_init.clone();
+                move || {
+                    ns_btn
+                        .and_then(|s| s.try_get())
+                        .and_then(|n| match n {
+                            CardNode::Button { variant, .. } => {
+                                Some(variant.as_deref().unwrap_or("ghost").to_ascii_lowercase())
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| vi.clone())
+                }
+            };
+            let rv_fg = read_variant.clone();
+            let icon_color = move || match rv_fg().as_str() {
+                "primary" | "danger" | "destructive" => AdaptiveColor::from(rgb(0xFFFFFF)),
+                _ => custom_color.unwrap_or_else(|| AdaptiveColor::rgb(0x1D1D1F, 0xF5F5F7)),
+            };
+            let el_ref = ctx.session.elem_ref(ctx.view_id, key);
 
             let mut btn = button()
                 .element_ref(&el_ref)
@@ -118,21 +133,13 @@ pub(crate) fn render_control_node(
             if let Some(nid) = &common.id {
                 btn = btn.test_id(&format!("card-btn-{nid}"));
             }
-            match var_kind.as_str() {
-                "primary" => {
-                    btn = btn
-                        .bg(move || theme().primary)
-                        .hover(|s| s.opacity(0.90))
-                        .active(|s| s.opacity(0.80));
-                }
-                "danger" => {
-                    btn = btn
-                        .bg(move || theme().destructive)
-                        .hover(|s| s.opacity(0.90))
-                        .active(|s| s.opacity(0.80));
-                }
-                "secondary" => {
-                    btn = btn
+            let rv_bg = read_variant.clone();
+            let rv_hov = read_variant;
+            btn = btn
+                .style_with(move |s| match rv_bg().as_str() {
+                    "primary" => s.bg(move || theme().primary),
+                    "danger" | "destructive" => s.bg(move || theme().destructive),
+                    "secondary" => s
                         .border_1()
                         .border_color(AdaptiveColor::new(
                             rgb(0x000000).opacity(0.10),
@@ -141,25 +148,24 @@ pub(crate) fn render_control_node(
                         .bg(AdaptiveColor::new(
                             rgb(0xFFFFFF).opacity(0.82),
                             rgb(0xFFFFFF).opacity(0.08),
-                        ))
-                        .hover(|s| {
-                            s.bg(AdaptiveColor::new(
-                                rgb(0x000000).opacity(0.06),
-                                rgb(0xFFFFFF).opacity(0.14),
-                            ))
-                        });
-                }
-                _ => {
-                    btn = btn.hover(|s| {
-                        s.bg(AdaptiveColor::new(
-                            rgb(0x000000).opacity(0.07),
-                            rgb(0xFFFFFF).opacity(0.12),
-                        ))
-                    });
-                }
-            }
+                        )),
+                    _ => s,
+                })
+                .hover(move |s| match rv_hov().as_str() {
+                    "primary" | "danger" | "destructive" => s.opacity(0.90),
+                    "secondary" => s.bg(AdaptiveColor::new(
+                        rgb(0x000000).opacity(0.06),
+                        rgb(0xFFFFFF).opacity(0.14),
+                    )),
+                    _ => s.bg(AdaptiveColor::new(
+                        rgb(0x000000).opacity(0.07),
+                        rgb(0xFFFFFF).opacity(0.12),
+                    )),
+                })
+                .active(|s| s.opacity(0.80));
             if let Some(icn) = ic_name.as_deref() {
-                btn = btn.child(render_icon_or_svg(icn, 14.0, icon_color));
+                let ic_col = icon_color.clone();
+                btn = btn.child(render_icon_or_svg(icn, 14.0, ic_col()));
             }
             if label.is_some() {
                 btn = btn.child(
@@ -181,6 +187,330 @@ pub(crate) fn render_control_node(
             }
             apply_reactive_style_and_visibility(
                 wrap_rect(view().child(btn), common.rect),
+                meta_sig_opt,
+                node_sig_opt,
+                st,
+                init_vis,
+            )
+        }
+        CardNode::Menu {
+            common,
+            label,
+            icon: ic_name,
+            tooltip,
+            variant,
+            placement,
+            align,
+            width,
+            disabled,
+            items,
+        } => {
+            let st = resolve_node_style(&meta, &common.style);
+            let default_var = if label.is_some() {
+                "secondary"
+            } else {
+                "ghost"
+            };
+            let var_kind = variant
+                .as_deref()
+                .unwrap_or(default_var)
+                .to_ascii_lowercase();
+            let placement_mode = placement.as_deref().unwrap_or("auto").to_ascii_lowercase();
+            let init_placement = if placement_mode == "top" {
+                Placement::Top
+            } else {
+                Placement::Bottom
+            };
+            let align_val = match align.as_deref().map(str::to_ascii_lowercase).as_deref() {
+                Some("start") => Align::Start,
+                Some("center") => Align::Center,
+                Some("end") => Align::End,
+                _ => {
+                    if label.is_none() {
+                        Align::End
+                    } else {
+                        Align::Start
+                    }
+                }
+            };
+            let popup_w = width.unwrap_or(196.0).clamp(120.0, 360.0);
+            let open = signal(false);
+            let pop_placement = signal(init_placement);
+            let max_list_h = signal(280.0_f32);
+            let icon_color = match var_kind.as_str() {
+                "primary" | "danger" => AdaptiveColor::from(rgb(0xFFFFFF)),
+                _ => st
+                    .as_ref()
+                    .and_then(|s| s.color.as_ref())
+                    .and_then(resolve_card_color)
+                    .unwrap_or_else(|| AdaptiveColor::rgb(0x1D1D1F, 0xF5F5F7)),
+            };
+            let el_ref = ctx.session.elem_ref(ctx.view_id, key);
+            let ns_menu = node_sig_opt;
+            let dis_init = *disabled;
+            let lbl_init = label.clone();
+            let items_init = items.clone();
+            let menu_id = common.id.clone().unwrap_or_default();
+
+            let mut trigger_btn = button()
+                .element_ref(&el_ref)
+                .disabled(move || {
+                    ns_menu
+                        .and_then(|s| s.try_get())
+                        .and_then(|n| match n {
+                            CardNode::Menu { disabled, .. } => Some(disabled),
+                            _ => None,
+                        })
+                        .unwrap_or(dis_init)
+                })
+                .h(px(st.as_ref().and_then(|s| s.height).unwrap_or(28.0)))
+                .px(px(if label.is_some() { 9.0 } else { 6.0 }))
+                .rounded(px(st.as_ref().and_then(|s| s.radius).unwrap_or(7.0)))
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .gap(px(5.0))
+                .disabled_style(|s| s.opacity(0.4));
+            if let Some(tip) = tooltip {
+                trigger_btn = trigger_btn.tooltip(button_tooltip(SharedString::from(tip.clone())));
+            }
+            if let Some(nid) = &common.id {
+                trigger_btn = trigger_btn.test_id(&format!("card-menu-{nid}"));
+            }
+            match var_kind.as_str() {
+                "primary" => {
+                    trigger_btn = trigger_btn
+                        .bg(move || theme().primary)
+                        .hover(|s| s.opacity(0.90))
+                        .active(|s| s.opacity(0.80));
+                }
+                "danger" => {
+                    trigger_btn = trigger_btn
+                        .bg(move || theme().destructive)
+                        .hover(|s| s.opacity(0.90))
+                        .active(|s| s.opacity(0.80));
+                }
+                "secondary" => {
+                    trigger_btn = trigger_btn
+                        .border_1()
+                        .border_color(AdaptiveColor::new(
+                            rgb(0x000000).opacity(0.10),
+                            rgb(0xFFFFFF).opacity(0.13),
+                        ))
+                        .bg(AdaptiveColor::new(
+                            rgb(0xFFFFFF).opacity(0.82),
+                            rgb(0xFFFFFF).opacity(0.08),
+                        ))
+                        .hover(|s| {
+                            s.bg(AdaptiveColor::new(
+                                rgb(0x000000).opacity(0.06),
+                                rgb(0xFFFFFF).opacity(0.14),
+                            ))
+                        })
+                        .active(|s| s.opacity(0.80));
+                }
+                _ => {
+                    trigger_btn = trigger_btn
+                        .hover(|s| {
+                            s.bg(AdaptiveColor::new(
+                                rgb(0x000000).opacity(0.07),
+                                rgb(0xFFFFFF).opacity(0.12),
+                            ))
+                        })
+                        .active(|s| s.opacity(0.80));
+                }
+            }
+            if let Some(icn) = ic_name.as_deref() {
+                trigger_btn = trigger_btn.child(render_icon_or_svg(icn, 14.0, icon_color));
+            } else if label.is_none() {
+                trigger_btn =
+                    trigger_btn.child(icon(IconName::MoreHorizontal, 15.0, 1.85, icon_color));
+            }
+            if label.is_some() {
+                let chev = if placement_mode == "top" {
+                    IconName::ChevronUp
+                } else {
+                    IconName::ChevronDown
+                };
+                trigger_btn = trigger_btn
+                    .child(
+                        text(move || {
+                            ns_menu
+                                .and_then(|s| s.try_get())
+                                .and_then(|n| match n {
+                                    CardNode::Menu { label, .. } => label.map(SharedString::from),
+                                    _ => None,
+                                })
+                                .or_else(|| lbl_init.clone().map(SharedString::from))
+                                .unwrap_or_else(|| SharedString::from(""))
+                        })
+                        .text_size(px(st.as_ref().and_then(|s| s.font_size).unwrap_or(12.0)))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(icon_color)
+                        .number_of_lines(1),
+                    )
+                    .child(icon(chev, 11.0, 2.0, icon_color));
+            }
+
+            let ctx_items = ctx.clone();
+            let menu_id_items = menu_id.clone();
+            let items_fallback = items_init.clone();
+            let menu_content = dynamic(move || {
+                let cur_items = ns_menu
+                    .and_then(|s| s.try_get())
+                    .and_then(|n| match n {
+                        CardNode::Menu { items, .. } => Some(items),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| items_fallback.clone());
+                let mut col = view().gap(px(1.0));
+                for (idx, item) in cur_items.into_iter().enumerate() {
+                    if item.divider {
+                        col = col.child(view().h(px(1.0)).mx(px(6.0)).my(px(3.0)).bg(
+                            AdaptiveColor::new(
+                                rgb(0x000000).opacity(0.08),
+                                rgb(0xFFFFFF).opacity(0.10),
+                            ),
+                        ));
+                        continue;
+                    }
+                    let press_spec = ctx_items
+                        .session
+                        .resolve_action_ref(ctx_items.view_id, item.on.get("press"));
+                    let is_danger = item.tone.as_deref().is_some_and(|t| {
+                        t.eq_ignore_ascii_case("danger") || t.eq_ignore_ascii_case("destructive")
+                    });
+                    let item_color = if is_danger {
+                        AdaptiveColor::rgb(0xD93025, 0xFF453A)
+                    } else {
+                        text_primary()
+                    };
+                    let ctx_it = ctx_items.clone();
+                    let mid = menu_id_items.clone();
+                    let mut row_btn = button()
+                        .w_full()
+                        .px(px(8.0))
+                        .py(px(6.0))
+                        .rounded(px(6.0))
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .disabled(item.disabled)
+                        .disabled_style(|s| s.opacity(0.4))
+                        .hover(|s| s.bg(move || theme().muted))
+                        .active(|s| s.opacity(0.8))
+                        .on_press(move || {
+                            open.set(false);
+                            if let Some(spec) = &press_spec {
+                                ctx_it.dispatch_spec(spec, "press", "menu", &mid, None, false);
+                            }
+                        });
+                    if !menu_id_items.is_empty() {
+                        let suffix = item.id.clone().unwrap_or_else(|| idx.to_string());
+                        row_btn =
+                            row_btn.test_id(&format!("card-menu-item-{menu_id_items}-{suffix}"));
+                    } else if let Some(iid) = &item.id {
+                        row_btn = row_btn.test_id(&format!("card-menu-item-{iid}"));
+                    }
+                    if let Some(icn) = item.icon.as_deref() {
+                        row_btn = row_btn.child(render_icon_or_svg(icn, 14.0, item_color));
+                    }
+                    row_btn = row_btn.child(
+                        text(item.label)
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(item_color)
+                            .number_of_lines(1),
+                    );
+                    col = col.child(row_btn);
+                }
+                col
+            });
+
+            let pmode_pos = placement_mode.clone();
+            let items_count_fallback = items_init.len();
+            let pop = popover()
+                .open(move || Some(open.get()))
+                .on_open_change(move |ev: &PopoverEvent| {
+                    if let PopoverEvent::OpenChange(next, _) = ev {
+                        if *next {
+                            pop_placement.set(init_placement);
+                            max_list_h.set(280.0);
+                        }
+                        open.set(*next);
+                    }
+                })
+                .on_position(move |ev: &PopoverEvent| {
+                    if let PopoverEvent::Position(placed, bounds, _avail) = ev {
+                        let win_h = untracked(|| window().height.0);
+                        let item_count = ns_menu
+                            .and_then(|s| untracked(|| s.try_get()))
+                            .and_then(|n| match n {
+                                CardNode::Menu { items, .. } => Some(items.len()),
+                                _ => None,
+                            })
+                            .unwrap_or(items_count_fallback);
+                        let est_h = (item_count as f32 * 32.0 + 14.0).clamp(72.0, 280.0);
+                        let room_below = (win_h - bounds.origin.y.0 - 12.0).max(0.0);
+                        let room_above = (bounds.origin.y.0 - 36.0 - 12.0).max(0.0);
+                        if pmode_pos == "auto" {
+                            if *placed == Placement::Bottom {
+                                if room_below < est_h && room_above > room_below {
+                                    pop_placement.set(Placement::Top);
+                                    let h = (room_above - 8.0).clamp(96.0, 280.0);
+                                    if (h - max_list_h.get_untracked()).abs() > 1.0 {
+                                        max_list_h.set(h);
+                                    }
+                                } else {
+                                    let h = (room_below - 8.0).clamp(96.0, 280.0);
+                                    if (h - max_list_h.get_untracked()).abs() > 1.0 {
+                                        max_list_h.set(h);
+                                    }
+                                }
+                            } else {
+                                let h = (bounds.bottom().0 - 16.0).clamp(96.0, 280.0);
+                                if (h - max_list_h.get_untracked()).abs() > 1.0 {
+                                    max_list_h.set(h);
+                                }
+                            }
+                        } else if pmode_pos == "top" {
+                            let h = (bounds.bottom().0 - 16.0).clamp(96.0, 280.0);
+                            if (h - max_list_h.get_untracked()).abs() > 1.0 {
+                                max_list_h.set(h);
+                            }
+                        } else {
+                            let h = (room_below - 8.0).clamp(96.0, 280.0);
+                            if (h - max_list_h.get_untracked()).abs() > 1.0 {
+                                max_list_h.set(h);
+                            }
+                        }
+                    }
+                })
+                .placement(move || pop_placement.get())
+                .align(align_val)
+                .offset(px(4.0))
+                .margin(px(8.0))
+                .close_on_escape(true)
+                .close_on_press_outside(true)
+                .popup_style(move |s| {
+                    s.w(px(popup_w))
+                        .p(px(5.0))
+                        .rounded(px(10.0))
+                        .bg(move || theme().popover)
+                        .border_1()
+                        .border_color(move || theme().border)
+                        .shadow_lg()
+                        .overflow_hidden()
+                })
+                .trigger(trigger_btn)
+                .child(
+                    scroll()
+                        .max_h(move || px(max_list_h.get()))
+                        .child(menu_content),
+                );
+
+            apply_reactive_style_and_visibility(
+                wrap_rect(view().child(pop), common.rect),
                 meta_sig_opt,
                 node_sig_opt,
                 st,
@@ -247,17 +577,14 @@ pub(crate) fn render_control_node(
                 move || {
                     let _ = form_rev_sig.get();
                     let _ = ext_rev_sig.get();
-                    let v = sess.form_value_str(vid, &sid);
-                    if v.is_empty() && !df.is_empty() {
-                        df.clone()
-                    } else {
-                        v
-                    }
+                    sess.form_value_str_opt(vid, &sid)
+                        .unwrap_or_else(|| df.clone())
                 }
             };
 
             let st_dyn = st.clone();
-            let is_disabled = *disabled;
+            let dis_init = *disabled;
+            let ns_sel = node_sig_opt;
             let ctrl = dynamic(move || {
                 let items: Vec<SelectItem> = opts_sig
                     .get()
@@ -266,6 +593,13 @@ pub(crate) fn render_control_node(
                         SelectItem::new(SharedString::from(o.value), SharedString::from(o.label))
                     })
                     .collect();
+                let is_disabled = ns_sel
+                    .and_then(|s| s.try_get())
+                    .and_then(|n| match n {
+                        CardNode::Select { disabled, .. } => Some(disabled),
+                        _ => None,
+                    })
+                    .unwrap_or(dis_init);
                 let st_opt = st_dyn.as_ref();
                 let rv_dyn = read_val.clone();
                 let sel_id_cb = sel_id_cb.clone();
@@ -331,7 +665,7 @@ pub(crate) fn render_control_node(
                                         "select",
                                         &sel_id_cb,
                                         Some(Value::String(v.to_owned())),
-                                        !spec.has_callback(),
+                                        false,
                                     );
                                 } else {
                                     let ev = CardEventPayload {
@@ -416,7 +750,7 @@ pub(crate) fn render_control_node(
                                     "select",
                                     &sel_id_cb,
                                     Some(Value::String(next.to_owned())),
-                                    !spec.has_callback(),
+                                    false,
                                 );
                             } else {
                                 let ev = CardEventPayload {
@@ -489,7 +823,32 @@ pub(crate) fn render_control_node(
             let ctx_chg = ctx.clone();
             let ctx_rc = ctx.clone();
             let is_pill = variant.as_deref() == Some("pill");
-            let lbl_text = label.clone().unwrap_or_default();
+            let lbl_init = label.clone().unwrap_or_default();
+            let dis_init = *disabled;
+            let ns_tg = node_sig_opt;
+            let read_lbl = {
+                let lf = lbl_init.clone();
+                move || {
+                    ns_tg
+                        .and_then(|s| s.try_get())
+                        .and_then(|n| match n {
+                            CardNode::Toggle { label, .. } => {
+                                Some(SharedString::from(label.unwrap_or_default()))
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| SharedString::from(lf.clone()))
+                }
+            };
+            let read_dis = move || {
+                ns_tg
+                    .and_then(|s| s.try_get())
+                    .and_then(|n| match n {
+                        CardNode::Toggle { disabled, .. } => Some(disabled),
+                        _ => None,
+                    })
+                    .unwrap_or(dis_init)
+            };
 
             let checked_fn = {
                 let sess = ctx.session.clone();
@@ -512,7 +871,7 @@ pub(crate) fn render_control_node(
                         "toggle",
                         &tid_cb,
                         Some(Value::Bool(next)),
-                        !spec.has_callback(),
+                        false,
                     );
                 } else {
                     let ev = CardEventPayload {
@@ -546,7 +905,8 @@ pub(crate) fn render_control_node(
                 let tid_p = id.clone();
                 let btn = button()
                     .test_id(&format!("card-toggle-{id}"))
-                    .disabled(*disabled)
+                    .disabled(read_dis)
+                    .disabled_style(|s| s.opacity(0.45))
                     .h(px(30.0))
                     .px(px(10.0))
                     .rounded_full()
@@ -554,6 +914,8 @@ pub(crate) fn render_control_node(
                     .flex_row()
                     .items_center()
                     .justify_center()
+                    .hover(|s| s.opacity(0.88))
+                    .active(|s| s.opacity(0.76))
                     .style_with(move |s| {
                         if chk_bg() {
                             s.bg(move || theme().primary)
@@ -571,7 +933,7 @@ pub(crate) fn render_control_node(
                         ot(!cur);
                     })
                     .child(
-                        text(SharedString::from(lbl_text))
+                        text(read_lbl)
                             .text_size(px(11.5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(move || {
@@ -585,26 +947,26 @@ pub(crate) fn render_control_node(
                 view().child(btn)
             } else {
                 let ot = Rc::clone(&on_toggle);
-                let sw = apple_switch(
-                    true,
-                    SharedString::from(lbl_text.clone()),
-                    checked_fn,
-                    *disabled,
-                    move |next| ot(next),
-                );
+                let lbl_a11y = read_lbl.clone();
+                let lbl_vis = read_lbl;
+                let sw = apple_switch(true, lbl_a11y, checked_fn, read_dis, move |next| ot(next));
                 let mut row = view()
                     .test_id(&format!("card-toggle-{id}"))
                     .flex_row()
                     .items_center()
                     .gap(px(6.0))
                     .child(sw);
-                if !lbl_text.is_empty() {
-                    row = row.child(
-                        text(SharedString::from(lbl_text))
+                row = row.child(when(
+                    {
+                        let l = lbl_vis.clone();
+                        move || !l().is_empty()
+                    },
+                    move || {
+                        text(lbl_vis.clone())
                             .text_size(px(12.0))
-                            .text_color(text_primary),
-                    );
-                }
+                            .text_color(text_primary)
+                    },
+                ));
                 row
             };
 
@@ -649,36 +1011,11 @@ pub(crate) fn render_control_node(
                 .unwrap_or_else(|| signal(0));
             // Local input value signal ONLY updated by user typing OR explicit external `ext_rev_sig` bumps,
             // so unrelated node updates never disturb cursor/selection/IME!
-            let init_val = ctx.session.form_value_str(ctx.view_id, &id);
-            let start_val = if init_val.is_empty() && !default_value.is_empty() {
-                default_value.clone()
-            } else {
-                init_val
-            };
-            let local_val = signal(start_val);
-            let seen_ext_rev = stored(ext_rev_sig.get_untracked());
-            {
-                let sess_e = ctx.session.clone();
-                let vid_e = ctx.view_id;
-                let id_e = id.clone();
-                effect(move || {
-                    let rev = ext_rev_sig.get();
-                    let changed = seen_ext_rev
-                        .try_with(|s| {
-                            if *s != rev {
-                                *s = rev;
-                                true
-                            } else {
-                                false
-                            }
-                        })
-                        .unwrap_or(false);
-                    if changed {
-                        let next_v = sess_e.form_value_str(vid_e, &id_e);
-                        let _ = local_val.try_set(next_v);
-                    }
-                });
-            }
+            let start_val = ctx
+                .session
+                .form_value_str_opt(ctx.view_id, &id)
+                .unwrap_or_else(|| default_value.clone());
+            let local_val = signal((ext_rev_sig.get_untracked(), start_val));
 
             let debounce_gen: Stored<u64> = stored(0);
             let owner = Owner::current();
@@ -746,7 +1083,23 @@ pub(crate) fn render_control_node(
                 .multiline(is_multiline)
                 .masked(is_password && !is_multiline)
                 .keyboard_type(kb_type)
-                .readonly(*read_only || *disabled)
+                .readonly({
+                    let ns_inp = node_sig_opt;
+                    let ro_init = *read_only || *disabled;
+                    move || {
+                        ns_inp
+                            .and_then(|s| s.try_get())
+                            .and_then(|n| match n {
+                                CardNode::Input {
+                                    read_only,
+                                    disabled,
+                                    ..
+                                } => Some(read_only || disabled),
+                                _ => None,
+                            })
+                            .unwrap_or(ro_init)
+                    }
+                })
                 .auto_focus(*auto_focus);
             if is_multiline {
                 inp = inp.py(px(if is_ghost { 4.0 } else { 7.0 }));
@@ -769,7 +1122,20 @@ pub(crate) fn render_control_node(
                     ));
             }
             inp = inp
-                .value(move || local_val.get())
+                .value({
+                    let sess_v = ctx.session.clone();
+                    let vid_v = ctx.view_id;
+                    let id_v = id.clone();
+                    move || {
+                        let ext_rev = ext_rev_sig.get();
+                        let (local_rev, local_s) = local_val.get();
+                        if ext_rev != local_rev {
+                            sess_v.form_value_str(vid_v, &id_v)
+                        } else {
+                            local_s
+                        }
+                    }
+                })
                 .on_focus(move || {
                     ctx_foc
                         .session
@@ -782,8 +1148,8 @@ pub(crate) fn render_control_node(
                         max_len,
                         is_multiline,
                     );
-                    let _ = local_val.try_set(clean.clone());
-                    ctx_chg.session.set_form_value(
+                    let _ = local_val.try_set((ext_rev_sig.get_untracked(), clean.clone()));
+                    ctx_chg.session.set_form_value_local(
                         ctx_chg.view_id,
                         &in_id_chg,
                         Value::String(clean.clone()),
@@ -834,8 +1200,8 @@ pub(crate) fn render_control_node(
                         max_len,
                         is_multiline,
                     );
-                    let _ = local_val.try_set(clean.clone());
-                    ctx_sub.session.set_form_value(
+                    let _ = local_val.try_set((ext_rev_sig.get_untracked(), clean.clone()));
+                    ctx_sub.session.set_form_value_local(
                         ctx_sub.view_id,
                         &in_id_sub,
                         Value::String(clean.clone()),

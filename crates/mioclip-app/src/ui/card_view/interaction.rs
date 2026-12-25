@@ -78,9 +78,11 @@ impl ViewCtx {
         } else if spec.detach == Some(true) {
             (self.cbs.on_detach)();
         }
-        if spec.pop == Some(true) {
-            self.session.pop_view_user();
-        }
+        let popped = if spec.pop == Some(true) {
+            self.session.pop_view_user()
+        } else {
+            false
+        };
         if spec.close == Some(true) {
             (self.cbs.on_close)();
         }
@@ -96,9 +98,14 @@ impl ViewCtx {
                 state,
                 text: self.source_text.clone(),
             };
-            let view_gen = self.session.view_generation(self.view_id);
+            let target_vid = if popped {
+                self.session.top_view_id()
+            } else {
+                self.view_id
+            };
+            let view_gen = self.session.view_generation(target_vid);
             let source_key = format!("{component}:{id}:{event_name}");
-            (self.cbs.on_event_for_view)(self.view_id, view_gen, Some(source_key), ev.clone());
+            (self.cbs.on_event_for_view)(target_vid, view_gen, Some(source_key), ev.clone());
             (self.cbs.on_event)(ev);
         }
     }
@@ -120,6 +127,8 @@ impl ViewCtx {
             let nid = id.to_owned();
             let val = value;
             self.session.open_confirm(
+                self.view_id,
+                self.session.view_generation(self.view_id),
                 confirm.clone(),
                 Rc::new(move || {
                     ctx.execute_spec_immediate(
@@ -164,11 +173,11 @@ pub(crate) fn mount_card_keybindings(root_ctx: ViewCtx) -> AnyElement {
     dynamic(move || {
         let top_vid = s.top_view_id_sig.get();
         let meta = s.top_meta_sig.get();
-        let confirm_open = s.confirm_sig.get().is_some();
+        let confirm_pending = s.confirm_sig.get();
         let (has_nav, active_sig) = s.keyboard_nav_info(top_vid);
         let has_active_item = active_sig.is_some_and(|sig| sig.get().is_some());
 
-        if confirm_open {
+        if let Some(pending) = confirm_pending {
             let s_esc = s.clone();
             let s_ent = s.clone();
             safe_bind(
@@ -181,16 +190,18 @@ pub(crate) fn mount_card_keybindings(root_ctx: ViewCtx) -> AnyElement {
                 },
                 move |_| s_esc.dismiss_confirm(),
             );
-            safe_bind(
-                "enter",
-                KeyOptions {
-                    scope: KeyScope::Window,
-                    when: When::Always,
-                    over_focused: OverFocused::Always,
-                    ..Default::default()
-                },
-                move |_| s_ent.confirm_accept(),
-            );
+            if !pending.spec.destructive {
+                safe_bind(
+                    "enter",
+                    KeyOptions {
+                        scope: KeyScope::Window,
+                        when: When::Always,
+                        over_focused: OverFocused::Never,
+                        ..Default::default()
+                    },
+                    move |_| s_ent.confirm_accept(),
+                );
+            }
             return view().into_element();
         }
 

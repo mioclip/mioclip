@@ -331,6 +331,7 @@ struct ExtensionScope {
     sync_storage_dir: Option<std::path::PathBuf>,
     secret_storage_dir: Option<std::path::PathBuf>,
     data_dir: Option<std::path::PathBuf>,
+    cache_dir: Option<std::path::PathBuf>,
     extension_id: String,
 }
 
@@ -418,11 +419,15 @@ pub fn with_extension_scope_full<R>(
             });
         }
     }
+    let cache_dir = data_dir
+        .as_ref()
+        .and_then(|d| d.parent().map(|p| p.join("cache")));
     let next = Some(ExtensionScope {
         storage_dir,
         sync_storage_dir,
         secret_storage_dir,
         data_dir,
+        cache_dir,
         extension_id,
     });
     let prev = ACTIVE_EXTENSION_SCOPE.with(|slot| slot.replace(next));
@@ -495,6 +500,14 @@ pub(crate) fn current_data_dir_target() -> Option<(std::path::PathBuf, String)> 
         slot.borrow()
             .as_ref()
             .and_then(|s| s.data_dir.clone().map(|d| (d, s.extension_id.clone())))
+    })
+}
+
+pub(crate) fn current_cache_dir_target() -> Option<(std::path::PathBuf, String)> {
+    ACTIVE_EXTENSION_SCOPE.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .and_then(|s| s.cache_dir.clone().map(|d| (d, s.extension_id.clone())))
     })
 }
 

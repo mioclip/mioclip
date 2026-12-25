@@ -749,3 +749,255 @@ fn progress_node_sanitizes_and_patches_with_null_clear() {
         CardNode::Progress { value: None, .. }
     ));
 }
+
+#[test]
+fn menu_node_sanitizes_items_placement_and_patches() {
+    let doc: ResultCardDoc = serde_json::from_value(json!({
+        "blocks": [
+            {
+                "type": "menu",
+                "id": "more_auto",
+                "label": "更多",
+                "placement": "invalid",
+                "align": "end",
+                "width": 999,
+                "items": [
+                    { "id": "export", "label": "导出", "icon": "download", "action": "do_export" },
+                    { "divider": true },
+                    {
+                        "id": "del",
+                        "label": "删除",
+                        "tone": "danger",
+                        "action": "do_delete",
+                        "confirm": { "title": "确认删除？", "message": "删除后不可恢复" }
+                    }
+                ]
+            },
+            {
+                "type": "menu",
+                "id": "more_top",
+                "placement": "TOP",
+                "items": [{ "id": "up", "label": "上拉项", "action": "go_up" }]
+            }
+        ]
+    }))
+    .unwrap();
+    let mut model = UiModel::from_doc(doc).unwrap();
+    let k_auto = model.id_to_key["more_auto"];
+    let k_top = model.id_to_key["more_top"];
+
+    match &model.nodes[&k_auto] {
+        CardNode::Menu {
+            placement,
+            align,
+            width,
+            items,
+            ..
+        } => {
+            assert_eq!(placement.as_deref(), Some("auto"));
+            assert_eq!(align.as_deref(), Some("end"));
+            assert_eq!(*width, Some(360.0));
+            assert_eq!(items.len(), 3);
+            assert!(items[1].divider);
+            assert!(items[0].on.contains_key("press"));
+            assert!(items[2].on.contains_key("press"));
+        }
+        other => panic!("expected CardNode::Menu, got {other:?}"),
+    }
+    match &model.nodes[&k_top] {
+        CardNode::Menu { placement, .. } => assert_eq!(placement.as_deref(), Some("top")),
+        other => panic!("expected CardNode::Menu, got {other:?}"),
+    }
+
+    // Patch label, disabled, and items.
+    model
+        .apply_update(
+            UiUpdate::single_op(UiOp::PatchNode {
+                id: "more_auto".into(),
+                patch: Box::new(
+                    serde_json::from_str(
+                        r#"{"label":"操作","disabled":true,"items":[{"id":"only","label":"唯一项","action":"one"}]}"#,
+                    )
+                    .unwrap(),
+                ),
+            }),
+            false,
+        )
+        .unwrap();
+    match &model.nodes[&k_auto] {
+        CardNode::Menu {
+            label,
+            disabled,
+            items,
+            ..
+        } => {
+            assert_eq!(label.as_deref(), Some("操作"));
+            assert!(*disabled);
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].label, "唯一项");
+            assert!(items[0].on.contains_key("press"));
+        }
+        other => panic!("expected CardNode::Menu, got {other:?}"),
+    }
+}
+
+#[test]
+fn pop_and_replace_pops_top_replaces_parent_and_button_variant_patches() {
+    let root: ResultCardDoc = serde_json::from_value(json!({
+        "title": "Settings",
+        "blocks": [
+            { "type": "button", "id": "save_btn", "label": "Save", "variant": "primary", "action": "save" }
+        ]
+    }))
+    .unwrap();
+    let mut session = UiSession::new(WindowId(1), root).unwrap();
+
+    // Button variant patch updates in place.
+    let (eid, _) = session.executions.begin_execution(ViewId(1), 1, None);
+    let pv = session.apply_envelope(UiEnvelope {
+        window_id: WindowId(1),
+        view_id: ViewId(1),
+        generation: 1,
+        execution_id: eid,
+        sequence: 1,
+        update: UiUpdate::single_op(UiOp::PatchNode {
+            id: "save_btn".into(),
+            patch: Box::new(
+                serde_json::from_str(r#"{"variant":"secondary","label":"Saved"}"#).unwrap(),
+            ),
+        }),
+        single_entry_ignore_missing: false,
+    });
+    assert!(matches!(pv, EnvelopeOutcome::Applied { .. }));
+    let btn_key = session.view_by_id(ViewId(1)).unwrap().model.id_to_key["save_btn"];
+    assert!(matches!(
+        &session.view_by_id(ViewId(1)).unwrap().model.nodes[&btn_key],
+        CardNode::Button { variant: Some(v), label: Some(l), .. } if v == "secondary" && l == "Saved"
+    ));
+
+    // Push child view, then PopAndReplace returns to stack depth 1 with updated parent.
+    let old_btn_key = session.view_by_id(ViewId(1)).unwrap().model.id_to_key["save_btn"];
+    let sub: ResultCardDoc = serde_json::from_value(json!({
+        "title": "Edit",
+        "blocks": [{ "type": "text", "text": "Editing" }]
+    }))
+    .unwrap();
+    let pushed = session.apply_envelope(UiEnvelope {
+        window_id: WindowId(1),
+        view_id: ViewId(1),
+        generation: 1,
+        execution_id: eid,
+        sequence: 2,
+        update: UiUpdate::single_op(UiOp::PushView { doc: Box::new(sub) }),
+        single_entry_ignore_missing: false,
+    });
+    let sub_vid = match pushed {
+        EnvelopeOutcome::Applied {
+            pushed_view: Some(v),
+            ..
+        } => v,
+        other => panic!("expected pushed view, got {other:?}"),
+    };
+    assert_eq!(session.stack_depth(), 2);
+
+    let (eid2, _) = session.executions.begin_execution(sub_vid, 1, None);
+    let updated_parent: ResultCardDoc = serde_json::from_value(json!({
+        "title": "Settings Updated",
+        "blocks": [{ "type": "text", "id": "done", "text": "Fresh List" }]
+    }))
+    .unwrap();
+    let out = session.apply_envelope(UiEnvelope {
+        window_id: WindowId(1),
+        view_id: sub_vid,
+        generation: 1,
+        execution_id: eid2,
+        sequence: 1,
+        update: UiUpdate::single_op(UiOp::PopAndReplace {
+            doc: Box::new(updated_parent),
+        }),
+        single_entry_ignore_missing: false,
+    });
+    assert!(matches!(
+        out,
+        EnvelopeOutcome::Applied {
+            popped_view: Some(p),
+            replaced_parent_view: Some(ViewId(1)),
+            ..
+        } if p == sub_vid
+    ));
+    assert_eq!(session.stack_depth(), 1);
+    assert_eq!(session.top().unwrap().id, ViewId(1));
+    assert_eq!(session.top().unwrap().generation, 2);
+    assert_eq!(
+        session.top().unwrap().model.meta.title.as_deref(),
+        Some("Settings Updated")
+    );
+    let new_done_key = session.view_by_id(ViewId(1)).unwrap().model.id_to_key["done"];
+    assert_ne!(
+        new_done_key, old_btn_key,
+        "PopAndReplace must allocate fresh monotonic NodeKeys instead of reusing old keys"
+    );
+}
+
+#[test]
+fn atomic_batch_rejects_push_over_stack_limit_without_mutating_model() {
+    let make_doc = |t: &str| {
+        serde_json::from_value::<ResultCardDoc>(json!({
+            "title": t,
+            "blocks": [{ "type": "text", "id": "lbl", "text": t }]
+        }))
+        .unwrap()
+    };
+    let mut session = UiSession::new(WindowId(1), make_doc("v1")).unwrap();
+    let mut cur_vid = ViewId(1);
+    for i in 2..=MAX_VIEW_STACK {
+        let (eid, _) = session.executions.begin_execution(cur_vid, 1, None);
+        let out = session.apply_envelope(UiEnvelope {
+            window_id: WindowId(1),
+            view_id: cur_vid,
+            generation: 1,
+            execution_id: eid,
+            sequence: 1,
+            update: UiUpdate::single_op(UiOp::PushView {
+                doc: Box::new(make_doc(&format!("v{i}"))),
+            }),
+            single_entry_ignore_missing: false,
+        });
+        cur_vid = match out {
+            EnvelopeOutcome::Applied {
+                pushed_view: Some(v),
+                ..
+            } => v,
+            other => panic!("expected push {i}, got {other:?}"),
+        };
+    }
+    assert_eq!(session.stack_depth(), MAX_VIEW_STACK);
+
+    let (eid, _) = session.executions.begin_execution(cur_vid, 1, None);
+    let rejected = session.apply_envelope(UiEnvelope {
+        window_id: WindowId(1),
+        view_id: cur_vid,
+        generation: 1,
+        execution_id: eid,
+        sequence: 1,
+        update: UiUpdate::batch(
+            vec![
+                UiOp::PatchNode {
+                    id: "lbl".into(),
+                    patch: Box::new(serde_json::from_str(r#"{"text":"MUTATED"}"#).unwrap()),
+                },
+                UiOp::PushView {
+                    doc: Box::new(make_doc("overflow")),
+                },
+            ],
+            BatchMode::Atomic,
+        ),
+        single_entry_ignore_missing: false,
+    });
+    assert!(matches!(rejected, EnvelopeOutcome::Rejected(_)));
+    let top_key = session.top().unwrap().model.id_to_key["lbl"];
+    assert!(matches!(
+        &session.top().unwrap().model.nodes[&top_key],
+        CardNode::Text { text, .. } if text == "v4"
+    ));
+}

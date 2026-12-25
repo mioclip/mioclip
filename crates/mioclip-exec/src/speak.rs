@@ -65,9 +65,6 @@ fn apply_no_window(cmd: &mut Command) {
     cmd.creation_flags(CREATE_NO_WINDOW);
 }
 
-#[cfg(not(windows))]
-fn apply_no_window(_cmd: &mut Command) {}
-
 /// Speaks `text` using the OS native TTS engine (passing user text safely via env/argv).
 pub fn speak_text(text: &str, lang: Option<&str>) -> Result<(), String> {
     let trimmed: String = text.trim().chars().take(MAX_SPEAK_CHARS).collect();

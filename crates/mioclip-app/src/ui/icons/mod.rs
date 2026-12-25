@@ -964,7 +964,7 @@ pub fn lookup_exact_icon(lower: &str) -> Option<IconName> {
         "gitbranch" | "git-branch" | "git-commit" => IconName::GitBranch,
         "code" => IconName::Code,
         "layers" => IconName::Layers,
-        "morehorizontal" | "more-horizontal" => IconName::MoreHorizontal,
+        "morehorizontal" | "more-horizontal" | "more" | "ellipsis" => IconName::MoreHorizontal,
         "zap" => IconName::Zap,
         "wifioff" | "wifi-off" => IconName::WifiOff,
         "rotateccw" | "rotate-ccw" | "undo" => IconName::RotateCcw,

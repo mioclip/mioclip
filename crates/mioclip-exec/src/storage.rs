@@ -1,8 +1,10 @@
 //! Per-extension machine-local KV state cache (`mioclip.storage`), isolated under
 //! `<config_dir>/local/storage/` so temporary tokens/caches never pollute cloud sync.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -59,6 +61,25 @@ fn now_unix_secs() -> u64 {
         .as_secs()
 }
 
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+fn lock_for_path(path: &Path) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    let table = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = normalize_path_for_compare(path);
+    let mut guard = table.lock().unwrap_or_else(|e| e.into_inner());
+    Arc::clone(guard.entry(key).or_insert_with(|| Arc::new(Mutex::new(()))))
+}
+
+fn unique_tmp_path(path: &Path, fallback_name: &str) -> PathBuf {
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(fallback_name);
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    path.with_file_name(format!(".{file_name}.tmp-{}-{seq}", std::process::id()))
+}
+
 pub(crate) fn sanitize_id(id: &str) -> String {
     let trimmed = id.trim();
     let mut modified = trimmed.is_empty();
@@ -75,14 +96,15 @@ pub(crate) fn sanitize_id(id: &str) -> String {
         out = out.replace("..", "_");
         modified = true;
     }
+    if out.is_empty() || out == "." || out == ".." {
+        out = "default".to_owned();
+        modified = true;
+    }
     if modified {
         let mut hash: u64 = 0xcbf29ce484222325;
         for b in trimmed.as_bytes() {
             hash ^= *b as u64;
             hash = hash.wrapping_mul(0x100000001b3);
-        }
-        if out.is_empty() {
-            out.push_str("default");
         }
         out.push('-');
         out.push_str(&format!("{hash:016x}"));
@@ -90,9 +112,52 @@ pub(crate) fn sanitize_id(id: &str) -> String {
     out
 }
 
+/// Validates that `ext_id` maps strictly to a single normal child directory under `base`
+/// before performing any destructive recursive removal.
+pub(crate) fn safe_child_dir(base: &Path, ext_id: &str) -> Result<PathBuf, String> {
+    use std::path::Component;
+    let seg = sanitize_id(ext_id);
+    if seg.is_empty() || seg == "." || seg == ".." {
+        return Err("invalid extension directory segment".into());
+    }
+    let mut comps = Path::new(&seg).components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(_)), None) => {}
+        _ => return Err("extension directory segment must be a single path component".into()),
+    }
+    let target = base.join(&seg);
+    if target.parent() != Some(base) || target == base {
+        return Err("extension directory escapes storage root".into());
+    }
+    Ok(target)
+}
+
 /// Returns the unique machine-local data directory path for `ext_id`.
 pub fn extension_data_dir(base_dir: &Path, ext_id: &str) -> PathBuf {
     base_dir.join(sanitize_id(ext_id))
+}
+
+/// Returns the unique machine-local regenerable cache directory path for `ext_id`.
+pub fn extension_cache_dir(base_dir: &Path, ext_id: &str) -> PathBuf {
+    base_dir.join(sanitize_id(ext_id))
+}
+
+/// Returns total machine-local bytes used by `ext_id` inside `cacheDir`.
+pub fn extension_cache_bytes(cache_base: &Path, ext_id: &str) -> u64 {
+    dir_size_bytes(&extension_cache_dir(cache_base, ext_id))
+}
+
+/// Removes an extension's machine-local regenerable `cacheDir`, preserving user files
+/// in `dataDir` and KV entries in `storage`. Returns total bytes reclaimed.
+pub fn clear_extension_cache(cache_base: &Path, ext_id: &str) -> Result<u64, String> {
+    let cache_dir = safe_child_dir(cache_base, ext_id)?;
+    let before = dir_size_bytes(&cache_dir);
+    match std::fs::remove_dir_all(&cache_dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("failed to remove extension cache directory: {e}")),
+    }
+    Ok(before)
 }
 
 /// Computes the total size in bytes of all regular files under `dir`,
@@ -140,8 +205,8 @@ pub fn clear_extension_local_data(
     storage_base: &Path,
     ext_id: &str,
 ) -> Result<u64, String> {
+    let data_dir = safe_child_dir(data_base, ext_id)?;
     let before = extension_local_bytes(data_base, storage_base, ext_id);
-    let data_dir = extension_data_dir(data_base, ext_id);
     match std::fs::remove_dir_all(&data_dir) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -255,15 +320,11 @@ fn save_map(path: &Path, map: &BTreeMap<String, StoredEntry>) -> Result<(), Stri
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("failed to create storage directory: {e}"))?;
     }
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("storage");
-    let tmp = path.with_file_name(format!(".{file_name}.tmp-{}", std::process::id()));
+    let tmp = unique_tmp_path(path, "storage");
     std::fs::write(&tmp, &bytes).map_err(|e| format!("failed to write storage temp file: {e}"))?;
-    if std::fs::rename(&tmp, path).is_err() {
+    if let Err(e) = std::fs::rename(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
-        std::fs::write(path, &bytes).map_err(|e| format!("failed to write storage file: {e}"))?;
+        return Err(format!("failed to commit storage file: {e}"));
     }
     Ok(())
 }
@@ -275,10 +336,7 @@ pub fn get(dir: &Path, ext_id: &str, key: &str) -> Result<Value, String> {
     }
     let path = storage_file(dir, ext_id);
     let now = now_unix_secs();
-    let (map, pruned) = load_map(&path, now);
-    if pruned {
-        let _ = save_map(&path, &map);
-    }
+    let (map, _) = load_map(&path, now);
     Ok(map.get(key).map(|e| e.v.clone()).unwrap_or(Value::Null))
 }
 
@@ -286,10 +344,7 @@ pub fn get(dir: &Path, ext_id: &str, key: &str) -> Result<Value, String> {
 pub fn get_all(dir: &Path, ext_id: &str) -> Result<serde_json::Map<String, Value>, String> {
     let path = storage_file(dir, ext_id);
     let now = now_unix_secs();
-    let (map, pruned) = load_map(&path, now);
-    if pruned {
-        let _ = save_map(&path, &map);
-    }
+    let (map, _) = load_map(&path, now);
     let mut out = serde_json::Map::with_capacity(map.len());
     for (k, entry) in map {
         out.insert(k, entry.v);
@@ -301,10 +356,7 @@ pub fn get_all(dir: &Path, ext_id: &str) -> Result<serde_json::Map<String, Value
 pub fn keys(dir: &Path, ext_id: &str) -> Result<Vec<String>, String> {
     let path = storage_file(dir, ext_id);
     let now = now_unix_secs();
-    let (map, pruned) = load_map(&path, now);
-    if pruned {
-        let _ = save_map(&path, &map);
-    }
+    let (map, _) = load_map(&path, now);
     Ok(map.into_keys().collect())
 }
 
@@ -320,6 +372,8 @@ pub fn set(
         return Err("storage key must not be empty".into());
     }
     let path = storage_file(dir, ext_id);
+    let lock = lock_for_path(&path);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     let now = now_unix_secs();
     let (mut map, _) = load_map(&path, now);
     let exp = ttl_secs.map(|s| now.saturating_add(s));
@@ -344,6 +398,8 @@ pub fn set_many(
         }
     }
     let path = storage_file(dir, ext_id);
+    let lock = lock_for_path(&path);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     let now = now_unix_secs();
     let (mut map, pruned) = load_map(&path, now);
     let exp = ttl_secs.map(|s| now.saturating_add(s));
@@ -366,6 +422,8 @@ pub fn remove(dir: &Path, ext_id: &str, key: &str) -> Result<bool, String> {
         return Err("storage key must not be empty".into());
     }
     let path = storage_file(dir, ext_id);
+    let lock = lock_for_path(&path);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     let now = now_unix_secs();
     let (mut map, pruned) = load_map(&path, now);
     let removed = map.remove(key).is_some();
@@ -378,6 +436,8 @@ pub fn remove(dir: &Path, ext_id: &str, key: &str) -> Result<bool, String> {
 /// Clears all entries for `ext_id`.
 pub fn clear(dir: &Path, ext_id: &str) -> Result<(), String> {
     let path = storage_file(dir, ext_id);
+    let lock = lock_for_path(&path);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     match std::fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -419,18 +479,13 @@ fn save_secret_map(path: &Path, map: &BTreeMap<String, StoredSecretEntry>) -> Re
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("failed to create secret storage directory: {e}"))?;
     }
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("secret_storage");
-    let tmp = path.with_file_name(format!(".{file_name}.tmp-{}", std::process::id()));
+    let tmp = unique_tmp_path(path, "secret_storage");
     std::fs::write(&tmp, &bytes)
         .map_err(|e| format!("failed to write secret storage temp file: {e}"))?;
     restrict_file_permissions(&tmp);
-    if std::fs::rename(&tmp, path).is_err() {
+    if let Err(e) = std::fs::rename(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
-        std::fs::write(path, &bytes)
-            .map_err(|e| format!("failed to write secret storage file: {e}"))?;
+        return Err(format!("failed to commit secret storage file: {e}"));
     }
     restrict_file_permissions(path);
     Ok(())
@@ -488,12 +543,14 @@ pub fn secret_set(dir: &Path, ext_id: &str, key: &str, value: Value) -> Result<(
         return Err("storage key must not be empty".into());
     }
     let path = storage_file(dir, ext_id);
+    let lock = lock_for_path(&path);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     let mut map = load_secret_map(&path);
     let scope = secret_scope_tag(ext_id);
     let account = secret_account_tag(ext_id, key);
     let plain =
         serde_json::to_string(&value).map_err(|e| format!("failed to encode secret value: {e}"))?;
-    let protected = mioclip_core::secret::protect_scoped_secret(&scope, &account, &plain);
+    let protected = mioclip_core::secret::protect_scoped_secret(&scope, &account, &plain)?;
     map.insert(key.to_string(), StoredSecretEntry { v: protected });
     save_secret_map(&path, &map)
 }
@@ -513,13 +570,15 @@ pub fn secret_set_many(
         return Ok(());
     }
     let path = storage_file(dir, ext_id);
+    let lock = lock_for_path(&path);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     let mut map = load_secret_map(&path);
     let scope = secret_scope_tag(ext_id);
     for (k, v) in entries {
         let account = secret_account_tag(ext_id, k);
         let plain =
             serde_json::to_string(v).map_err(|e| format!("failed to encode secret value: {e}"))?;
-        let protected = mioclip_core::secret::protect_scoped_secret(&scope, &account, &plain);
+        let protected = mioclip_core::secret::protect_scoped_secret(&scope, &account, &plain)?;
         map.insert(k.clone(), StoredSecretEntry { v: protected });
     }
     save_secret_map(&path, &map)
@@ -531,6 +590,8 @@ pub fn secret_remove(dir: &Path, ext_id: &str, key: &str) -> Result<bool, String
         return Err("storage key must not be empty".into());
     }
     let path = storage_file(dir, ext_id);
+    let lock = lock_for_path(&path);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     let mut map = load_secret_map(&path);
     let removed = map.remove(key).is_some();
     if removed {
@@ -549,17 +610,34 @@ pub fn secret_clear(dir: &Path, ext_id: &str) -> Result<(), String> {
 /// when an extension is permanently uninstalled.
 pub fn purge_extension_storage(
     data_base: Option<&Path>,
+    cache_base: Option<&Path>,
     storage_base: Option<&Path>,
     secret_base: Option<&Path>,
     sync_base: Option<&Path>,
     ext_id: &str,
 ) {
     if let Some(base) = data_base {
-        let dir = extension_data_dir(base, ext_id);
-        if let Err(e) = std::fs::remove_dir_all(&dir)
-            && e.kind() != std::io::ErrorKind::NotFound
-        {
-            tracing::warn!(ext_id, error = %e, "failed to remove extension dataDir on uninstall");
+        match safe_child_dir(base, ext_id) {
+            Ok(dir) => {
+                if let Err(e) = std::fs::remove_dir_all(&dir)
+                    && e.kind() != std::io::ErrorKind::NotFound
+                {
+                    tracing::warn!(ext_id, error = %e, "failed to remove extension dataDir on uninstall");
+                }
+            }
+            Err(e) => tracing::warn!(ext_id, error = %e, "refusing to remove unsafe dataDir"),
+        }
+    }
+    if let Some(base) = cache_base {
+        match safe_child_dir(base, ext_id) {
+            Ok(dir) => {
+                if let Err(e) = std::fs::remove_dir_all(&dir)
+                    && e.kind() != std::io::ErrorKind::NotFound
+                {
+                    tracing::warn!(ext_id, error = %e, "failed to remove extension cacheDir on uninstall");
+                }
+            }
+            Err(e) => tracing::warn!(ext_id, error = %e, "refusing to remove unsafe cacheDir"),
         }
     }
     if let Some(base) = storage_base
@@ -735,10 +813,10 @@ mod tests {
             Value::Null
         );
 
-        let path_a = storage_file(&secret_base, "ext.a");
-        let raw_a = std::fs::read_to_string(&path_a).unwrap();
         #[cfg(target_os = "windows")]
         {
+            let path_a = storage_file(&secret_base, "ext.a");
+            let raw_a = std::fs::read_to_string(&path_a).unwrap();
             assert!(!raw_a.contains("sk-super-secret-123"));
             assert!(raw_a.contains(mioclip_core::secret::DPAPI_SCOPED_PREFIX));
             // Cross-copy attack: copying ext.a.json to ext.b.json MUST fail decryption for ext.b.
@@ -762,7 +840,7 @@ mod tests {
         );
 
         assert!(secret_remove(&secret_base, "ext.a", "api").unwrap());
-        assert!(!path_a.exists());
+        assert!(!storage_file(&secret_base, "ext.a").exists());
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -772,6 +850,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("mioclip_purge_ext_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let data_base = root.join("data");
+        let cache_base = root.join("cache");
         let kv_base = root.join("storage");
         let secret_base = root.join("secret_storage");
         let sync_base = root.join("sync_storage");
@@ -779,7 +858,10 @@ mod tests {
         for id in ["ext.a", "ext.b"] {
             let d = extension_data_dir(&data_base, id);
             std::fs::create_dir_all(&d).unwrap();
-            std::fs::write(d.join("cache.bin"), b"123").unwrap();
+            std::fs::write(d.join("notebook.jsonl"), b"user").unwrap();
+            let c = extension_cache_dir(&cache_base, id);
+            std::fs::create_dir_all(&c).unwrap();
+            std::fs::write(c.join("cache.bin"), b"123").unwrap();
             set(&kv_base, id, "k", serde_json::json!(1), None).unwrap();
             secret_set(&secret_base, id, "sk", serde_json::json!("sec")).unwrap();
             set(&sync_base, id, "prefs", serde_json::json!(true), None).unwrap();
@@ -787,6 +869,7 @@ mod tests {
 
         purge_extension_storage(
             Some(&data_base),
+            Some(&cache_base),
             Some(&kv_base),
             Some(&secret_base),
             Some(&sync_base),
@@ -794,6 +877,7 @@ mod tests {
         );
 
         assert!(!extension_data_dir(&data_base, "ext.a").exists());
+        assert!(!extension_cache_dir(&cache_base, "ext.a").exists());
         assert_eq!(get(&kv_base, "ext.a", "k").unwrap(), Value::Null);
         assert_eq!(
             secret_get(&secret_base, "ext.a", "sk").unwrap(),
@@ -802,6 +886,7 @@ mod tests {
         assert_eq!(get(&sync_base, "ext.a", "prefs").unwrap(), Value::Null);
 
         assert!(extension_data_dir(&data_base, "ext.b").exists());
+        assert!(extension_cache_dir(&cache_base, "ext.b").exists());
         assert_eq!(get(&kv_base, "ext.b", "k").unwrap(), serde_json::json!(1));
         assert_eq!(
             secret_get(&secret_base, "ext.b", "sk").unwrap(),
@@ -812,6 +897,120 @@ mod tests {
             serde_json::json!(true)
         );
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sanitize_id_blocks_dot_segments_and_cache_clear_preserves_user_data() {
+        let root = std::env::temp_dir().join(format!("mioclip_safe_dir_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let data_base = root.join("data");
+        let cache_base = root.join("cache");
+        let kv_base = root.join("storage");
+        std::fs::create_dir_all(&data_base).unwrap();
+        std::fs::create_dir_all(&cache_base).unwrap();
+
+        for bad in ["", "   ", ".", "..", "../escape"] {
+            let child = safe_child_dir(&data_base, bad).unwrap();
+            assert_eq!(child.parent(), Some(data_base.as_path()));
+            assert_ne!(child, data_base);
+        }
+
+        // Clearing cache removes ONLY cacheDir, preserving dataDir user files and KV storage.
+        let user_dir = extension_data_dir(&data_base, "ext.study");
+        let cache_dir = extension_cache_dir(&cache_base, "ext.study");
+        std::fs::create_dir_all(&user_dir).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        std::fs::write(user_dir.join("notebook.jsonl"), b"{\"word\":\"keep\"}\n").unwrap();
+        std::fs::write(cache_dir.join("thumb.png"), vec![1u8; 64]).unwrap();
+        set(&kv_base, "ext.study", "pref", serde_json::json!("v"), None).unwrap();
+
+        let reclaimed = clear_extension_cache(&cache_base, "ext.study").unwrap();
+        assert_eq!(reclaimed, 64);
+        assert!(!cache_dir.exists());
+        assert!(user_dir.join("notebook.jsonl").exists());
+        assert_eq!(
+            get(&kv_base, "ext.study", "pref").unwrap(),
+            serde_json::json!("v")
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn concurrent_storage_writes_preserve_all_keys() {
+        let root = std::env::temp_dir().join(format!("mioclip_conc_kv_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut handles = Vec::new();
+        for t in 0..8 {
+            let dir = root.clone();
+            handles.push(std::thread::spawn(move || {
+                for i in 0..10 {
+                    set(
+                        &dir,
+                        "ext.conc",
+                        &format!("k_{t}_{i}"),
+                        serde_json::json!(t * 100 + i),
+                        None,
+                    )
+                    .unwrap();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let all = get_all(&root, "ext.conc").unwrap();
+        assert_eq!(all.len(), 80);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ttl_reads_do_not_clobber_concurrent_writes() {
+        let root = std::env::temp_dir().join(format!("mioclip_ttl_race_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let path = storage_file(&root, "ext.ttl_race");
+        let seed = serde_json::json!({ "expired": { "v": 1, "exp": 1 } }).to_string();
+        std::fs::write(&path, &seed).unwrap();
+
+        // Reads filter expired entries in memory without rewriting the file.
+        assert_eq!(get(&root, "ext.ttl_race", "expired").unwrap(), Value::Null);
+        assert!(keys(&root, "ext.ttl_race").unwrap().is_empty());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), seed);
+
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let dir = root.clone();
+            handles.push(std::thread::spawn(move || {
+                for _ in 0..25 {
+                    let _ = get(&dir, "ext.ttl_race", "expired");
+                    let _ = get_all(&dir, "ext.ttl_race");
+                    let _ = keys(&dir, "ext.ttl_race");
+                }
+            }));
+        }
+        for t in 0..4 {
+            let dir = root.clone();
+            handles.push(std::thread::spawn(move || {
+                for i in 0..10 {
+                    set(
+                        &dir,
+                        "ext.ttl_race",
+                        &format!("w_{t}_{i}"),
+                        serde_json::json!(t * 10 + i),
+                        None,
+                    )
+                    .unwrap();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let all = get_all(&root, "ext.ttl_race").unwrap();
+        assert_eq!(all.len(), 40);
+        assert!(!all.contains_key("expired"));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

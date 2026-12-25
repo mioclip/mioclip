@@ -75,19 +75,23 @@ pub(super) fn render_options_panel(
     _expanded_id: Signal<Option<String>>,
     drafts: Signal<HashMap<String, String>>,
     option_error: Signal<Option<String>>,
+    show_description: bool,
     on_change: crate::ui::ChangeCallback,
 ) -> View {
     let reset_tick = signal(0_u64);
-    let desc_raw = ext
-        .description
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&ext.id);
-    let mut box_view = view().gap_3().child(
-        text(t_owned(desc_raw))
-            .text_size(px(13.0))
-            .text_color(text_muted),
-    );
+    let mut box_view = view().gap_3();
+    if show_description {
+        let desc_raw = ext
+            .description
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&ext.id);
+        box_view = box_view.child(
+            text(t_owned(desc_raw))
+                .text_size(px(13.0))
+                .text_color(text_muted),
+        );
+    }
 
     for field in &ext.fields {
         box_view = box_view.child(render_option_field(

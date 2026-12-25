@@ -703,8 +703,11 @@ pub(super) fn render_extension_row(ctx: RowCtx) -> View {
             move || {
                 let id_open_modal = id_open_modal.clone();
                 let expand_test_id = expand_test_id.clone();
+                let has_custom_ui = !is_folder && row_sig.with(|r| r.item.has_settings_ui);
                 let has_fields = is_folder || row_sig.with(|r| !r.item.fields.is_empty());
-                let gear_icon = if has_fields {
+                let gear_icon = if has_custom_ui {
+                    IconName::Settings
+                } else if has_fields {
                     IconName::Sliders
                 } else {
                     IconName::Info
@@ -714,6 +717,8 @@ pub(super) fn render_extension_row(ctx: RowCtx) -> View {
                     move || {
                         if is_folder {
                             SharedString::from(tr("管理文件夹", "Manage folder"))
+                        } else if row_sig.with(|r| r.item.has_settings_ui) {
+                            SharedString::from(tr("自定义设置", "Custom settings"))
                         } else if row_sig.with(|r| r.item.fields.is_empty()) {
                             t_owned("说明")
                         } else {

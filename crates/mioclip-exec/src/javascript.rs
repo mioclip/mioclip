@@ -39,6 +39,10 @@ const MAX_TOTAL_SCRIPT_TIMEOUT: Duration = Duration::from_secs(180);
 /// Poll interval for cooperative cancellation during blocking HTTP operations.
 const HTTP_CANCEL_POLL: Duration = Duration::from_millis(80);
 
+/// Maximum in-flight async JS tasks (`fetch`, `download`, `sleep`) per execution
+/// to prevent runaway scripts from spawning unbounded OS threads.
+const MAX_PENDING_ASYNC_TASKS: usize = 64;
+
 /// Per-run quota for `console.*` calls routed into the persistent diagnostic log.
 const MAX_JS_LOG_ENTRIES_PER_RUN: usize = 50;
 const MAX_JS_LOG_BYTES_PER_RUN: usize = 16 * 1024;
@@ -572,6 +576,7 @@ pub(crate) fn build_context_json(inv: &Invocation<'_>, base: Option<&Path>) -> s
         "appVersion": env!("CARGO_PKG_VERSION"),
         "extensionDir": base.map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
         "dataDir": "",
+        "cacheDir": "",
         "canPaste": inv.can_paste,
         "canCut": inv.can_cut,
         "hasFormatting": inv.html.is_some_and(|h| !h.trim().is_empty()),
@@ -860,6 +865,27 @@ fn current_data_dir_quota() -> Option<(std::path::PathBuf, u64)> {
     Some((dir, limit))
 }
 
+fn current_cache_dir_quota() -> Option<(std::path::PathBuf, u64)> {
+    let (root, ext_id) = crate::current_cache_dir_target()?;
+    let dir = crate::storage::extension_cache_dir(&root, &ext_id);
+    #[cfg(test)]
+    let limit = TEST_DATA_DIR_QUOTA_OVERRIDE
+        .with(|c| c.get())
+        .unwrap_or(crate::storage::MAX_DATA_DIR_BYTES);
+    #[cfg(not(test))]
+    let limit = crate::storage::MAX_DATA_DIR_BYTES;
+    Some((dir, limit))
+}
+
+fn current_download_secret_dir(
+    data_dir_quota: Option<&(std::path::PathBuf, u64)>,
+) -> Option<std::path::PathBuf> {
+    if let Some((secret_dir, _)) = crate::current_secret_storage_target() {
+        return Some(secret_dir);
+    }
+    data_dir_quota.and_then(|(dd, _)| dd.parent()?.parent().map(|p| p.join("secret_storage")))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_single_download(
     url: &str,
@@ -870,6 +896,8 @@ fn execute_single_download(
     effective_timeout: Duration,
     cancel_flags: &[Arc<AtomicBool>],
     data_dir_quota: Option<&(std::path::PathBuf, u64)>,
+    cache_dir_quota: Option<&(std::path::PathBuf, u64)>,
+    secret_dir: Option<&std::path::Path>,
 ) -> Result<DownloadResult, String> {
     use std::io::{Read as _, Write as _};
 
@@ -879,7 +907,7 @@ fn execute_single_download(
         return Err("download url must start with http:// or https://".into());
     }
     let dest_path = crate::fs_ops::resolve_path(dest_raw)?;
-    crate::fs_ops::guard_not_protected_secret_path(&dest_path)?;
+    crate::fs_ops::guard_not_protected_secret_path_with(&dest_path, secret_dir)?;
     if dest_path.is_dir() {
         return Err("download destination path is a directory".into());
     }
@@ -901,10 +929,13 @@ fn execute_single_download(
         });
     }
 
-    let quota_cap = if let Some((data_dir, max_total_bytes)) = data_dir_quota
-        && crate::storage::path_is_inside_dir(&dest_path, data_dir)
-    {
-        let existing_dir_bytes = crate::storage::dir_size_bytes(data_dir);
+    let quota_target = data_dir_quota
+        .filter(|(dir, _)| crate::storage::path_is_inside_dir(&dest_path, dir))
+        .or_else(|| {
+            cache_dir_quota.filter(|(dir, _)| crate::storage::path_is_inside_dir(&dest_path, dir))
+        });
+    let quota_cap = if let Some((target_dir, max_total_bytes)) = quota_target {
+        let existing_dir_bytes = crate::storage::dir_size_bytes(target_dir);
         let existing_file_bytes = std::fs::metadata(&dest_path)
             .ok()
             .filter(|m| m.is_file())
@@ -1004,6 +1035,11 @@ fn execute_single_download(
             return Err(e);
         }
     };
+
+    if cancel_flags.iter().any(|f| f.load(Ordering::Acquire)) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err("Request cancelled".into());
+    }
 
     if let Err(e) = std::fs::rename(&tmp_path, &dest_path) {
         let _ = std::fs::remove_file(&tmp_path);
@@ -1203,6 +1239,9 @@ pub(super) fn run_outcome(
         let sleep_async_ext = ext_cancel.clone();
         let sleep_async_deadline = Arc::clone(&deadline_ms);
         let sleep_async_fn = Function::new(ctx.clone(), move |ms: u64| -> f64 {
+            if *sleep_async_pending.borrow() >= MAX_PENDING_ASYNC_TASKS {
+                return -1.0;
+            }
             let id = sleep_async_next.get();
             sleep_async_next.set(id + 1);
             *sleep_async_pending.borrow_mut() += 1;
@@ -1253,6 +1292,9 @@ pub(super) fn run_outcome(
         let fetch_async_fn = Function::new(
             ctx.clone(),
             move |url: String, opts_json: String| -> f64 {
+                if *fa_pending.borrow() >= MAX_PENDING_ASYNC_TASKS {
+                    return -1.0;
+                }
                 let id = fa_next.get();
                 fa_next.set(id + 1);
                 *fa_pending.borrow_mut() += 1;
@@ -1369,6 +1411,9 @@ pub(super) fn run_outcome(
         let download_async_fn = Function::new(
             ctx.clone(),
             move |url: String, dest_path: String, opts_json: String| -> f64 {
+                if *da_pending.borrow() >= MAX_PENDING_ASYNC_TASKS {
+                    return -1.0;
+                }
                 let id = da_next.get();
                 da_next.set(id + 1);
                 *da_pending.borrow_mut() += 1;
@@ -1429,6 +1474,8 @@ pub(super) fn run_outcome(
                 let ec_w = da_ext.clone();
                 let log_scope_w = da_log_scope.clone();
                 let data_dir_quota = current_data_dir_quota();
+                let cache_dir_quota = current_cache_dir_quota();
+                let secret_dir = current_download_secret_dir(data_dir_quota.as_ref());
                 std::thread::spawn(move || {
                     let mut cancel_flags = vec![ac_w];
                     if let Some(ec) = ec_w {
@@ -1459,6 +1506,8 @@ pub(super) fn run_outcome(
                         effective_timeout,
                         &cancel_flags,
                         data_dir_quota.as_ref(),
+                        cache_dir_quota.as_ref(),
+                        secret_dir.as_deref(),
                     ) {
                         Ok(r) => {
                             tracing::info!(
@@ -2013,7 +2062,8 @@ pub(super) fn run_outcome(
             .set("__mioclip_native_fetch_stream", fetch_stream_fn)
             .map_err(|e| ExecError::JavaScript(e.to_string()))?;
 
-        // 7a2. Native concurrent fetchAll (max 8 concurrent HTTP requests)
+        // 7a2. Native concurrent fetchAll (max 16 concurrent HTTP requests, respects timeoutMs & deadline)
+        let fetch_all_deadline = Arc::clone(&deadline_ms);
         let fetch_all_fn = Function::new(
             ctx.clone(),
             move |reqs_json: String, on_result: Function| -> String {
@@ -2026,7 +2076,7 @@ pub(super) fn run_outcome(
                     headers: Option<std::collections::HashMap<String, String>>,
                     #[serde(default)]
                     body: Option<String>,
-                    #[serde(default)]
+                    #[serde(default, alias = "timeoutMs")]
                     timeout: Option<u64>,
                 }
                 let reqs: Vec<BatchReq> = match serde_json::from_str(&reqs_json) {
@@ -2038,19 +2088,40 @@ pub(super) fn run_outcome(
                 if reqs.is_empty() {
                     return "[]".into();
                 }
-                let capped = reqs.into_iter().take(8).collect::<Vec<_>>();
+                let capped = reqs.into_iter().take(16).collect::<Vec<_>>();
                 let total = capped.len();
+                let max_timeout_ms = capped
+                    .iter()
+                    .map(|r| r.timeout.unwrap_or(15_000).clamp(500, 60_000))
+                    .max()
+                    .unwrap_or(15_000);
+                let elapsed = started.elapsed();
+                let total_remaining = MAX_TOTAL_SCRIPT_TIMEOUT
+                    .saturating_sub(elapsed)
+                    .max(Duration::from_millis(1));
+                let init_deadline_ms = (elapsed
+                    + Duration::from_millis(max_timeout_ms).min(total_remaining)
+                    + Duration::from_secs(5))
+                .min(MAX_TOTAL_SCRIPT_TIMEOUT)
+                .as_millis() as u64;
+                fetch_all_deadline.fetch_max(init_deadline_ms, Ordering::Relaxed);
+                let has_localhost = capped.iter().any(|r| {
+                    let u = r.url.trim();
+                    u.starts_with("http://127.0.0.1") || u.starts_with("http://localhost")
+                });
+                if has_localhost {
+                    allow_foreground_process();
+                }
                 let (tx, rx) = std::sync::mpsc::channel::<(usize, serde_json::Value)>();
                 let mut handles = Vec::with_capacity(total);
                 for (idx, req) in capped.into_iter().enumerate() {
                     let tx_i = tx.clone();
                     handles.push(std::thread::spawn(move || {
-                        let timeout_ms = req.timeout.unwrap_or(15_000).clamp(500, 30_000);
-                        let agent = ureq::Agent::config_builder()
-                            .timeout_global(Some(std::time::Duration::from_millis(timeout_ms)))
-                            .http_status_as_error(false)
-                            .build()
-                            .new_agent();
+                        let timeout_ms = req.timeout.unwrap_or(15_000).clamp(500, 60_000);
+                        let agent = crate::http::agent(
+                            std::time::Duration::from_millis(timeout_ms),
+                            false,
+                        );
                         let method = req
                             .method
                             .as_deref()
@@ -2072,8 +2143,10 @@ pub(super) fn run_outcome(
                                     Ok(mut r) => {
                                         let status = r.status().as_u16();
                                         let ok = (200..300).contains(&status);
-                                        let text = r.body_mut().read_to_string().unwrap_or_default();
-                                        serde_json::json!({ "status": status, "statusText": "", "ok": ok, "body": text })
+                                        match r.body_mut().read_to_string() {
+                                            Ok(text) => serde_json::json!({ "status": status, "statusText": "", "ok": ok, "body": text }),
+                                            Err(e) => serde_json::json!({ "status": status, "statusText": "", "ok": false, "body": "", "error": e.to_string() }),
+                                        }
                                     }
                                     Err(e) => {
                                         serde_json::json!({ "status": 0, "statusText": "", "ok": false, "body": "", "error": e.to_string() })
@@ -2089,8 +2162,10 @@ pub(super) fn run_outcome(
                                     Ok(mut r) => {
                                         let status = r.status().as_u16();
                                         let ok = (200..300).contains(&status);
-                                        let text = r.body_mut().read_to_string().unwrap_or_default();
-                                        serde_json::json!({ "status": status, "statusText": "", "ok": ok, "body": text })
+                                        match r.body_mut().read_to_string() {
+                                            Ok(text) => serde_json::json!({ "status": status, "statusText": "", "ok": ok, "body": text }),
+                                            Err(e) => serde_json::json!({ "status": status, "statusText": "", "ok": false, "body": "", "error": e.to_string() }),
+                                        }
                                     }
                                     Err(e) => {
                                         serde_json::json!({ "status": 0, "statusText": "", "ok": false, "body": "", "error": e.to_string() })
@@ -2106,8 +2181,10 @@ pub(super) fn run_outcome(
                                     Ok(mut r) => {
                                         let status = r.status().as_u16();
                                         let ok = (200..300).contains(&status);
-                                        let text = r.body_mut().read_to_string().unwrap_or_default();
-                                        serde_json::json!({ "status": status, "statusText": "", "ok": ok, "body": text })
+                                        match r.body_mut().read_to_string() {
+                                            Ok(text) => serde_json::json!({ "status": status, "statusText": "", "ok": ok, "body": text }),
+                                            Err(e) => serde_json::json!({ "status": status, "statusText": "", "ok": false, "body": "", "error": e.to_string() }),
+                                        }
                                     }
                                     Err(e) => {
                                         serde_json::json!({ "status": 0, "statusText": "", "ok": false, "body": "", "error": e.to_string() })
@@ -2120,19 +2197,26 @@ pub(super) fn run_outcome(
                 }
                 drop(tx);
                 let mut ordered = vec![serde_json::Value::Null; total];
-                for _ in 0..total {
+                let mut received = 0usize;
+                while received < total {
                     if crate::is_cancelled() {
                         break;
                     }
-                    let Ok((idx, val)) = rx.recv() else {
-                        break;
-                    };
-                    let val_str = val.to_string();
-                    ordered[idx] = val;
-                    let _ = on_result.call::<_, rquickjs::Value>((idx as i32, val_str));
+                    match rx.recv_timeout(std::time::Duration::from_millis(50)) {
+                        Ok((idx, val)) => {
+                            received += 1;
+                            let val_str = val.to_string();
+                            ordered[idx] = val;
+                            let _ = on_result.call::<_, rquickjs::Value>((idx as i32, val_str));
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
                 }
-                for h in handles {
-                    let _ = h.join();
+                if !crate::is_cancelled() {
+                    for h in handles {
+                        let _ = h.join();
+                    }
                 }
                 serde_json::Value::Array(ordered).to_string()
             },
@@ -2250,6 +2334,8 @@ pub(super) fn run_outcome(
                 let batch_cancel = Arc::new(AtomicBool::new(false));
                 let ext_cancel = crate::current_cancel_flag();
                 let data_dir_quota = current_data_dir_quota();
+                let cache_dir_quota = current_cache_dir_quota();
+                let secret_dir = current_download_secret_dir(data_dir_quota.as_ref());
                 let (tx, rx) = std::sync::mpsc::channel::<(usize, serde_json::Value)>();
                 let worker_count = concurrency.min(total);
                 let mut handles = Vec::with_capacity(worker_count);
@@ -2261,6 +2347,8 @@ pub(super) fn run_outcome(
                     let ext_c_w = ext_cancel.clone();
                     let def_headers_w = default_headers.clone();
                     let quota_w = data_dir_quota.clone();
+                    let cache_quota_w = cache_dir_quota.clone();
+                    let secret_dir_w = secret_dir.clone();
                     handles.push(std::thread::spawn(move || {
                         let mut cancel_flags = vec![batch_c_w];
                         if let Some(ec) = ext_c_w {
@@ -2311,6 +2399,8 @@ pub(super) fn run_outcome(
                                 eff_timeout,
                                 &cancel_flags,
                                 quota_w.as_ref(),
+                                cache_quota_w.as_ref(),
+                                secret_dir_w.as_deref(),
                             ) {
                                 Ok(r) => serde_json::json!({
                                     "status": r.status,
@@ -2977,6 +3067,26 @@ pub(super) fn run_outcome(
             .set("__mioclip_native_pop_ui", pop_ui_fn)
             .map_err(|e| ExecError::JavaScript(e.to_string()))?;
 
+        let dispatch_pop_replace = Rc::clone(&dispatch_ui);
+        let pop_ui_replace_fn = Function::new(ctx.clone(), move |json_str: String| -> bool {
+            match crate::ui::parse_card_doc_json(&json_str) {
+                Ok(doc) => dispatch_pop_replace(
+                    crate::ui::UiUpdate::single_op(crate::ui::UiOp::PopAndReplace {
+                        doc: Box::new(doc),
+                    }),
+                    false,
+                ),
+                Err(e) => {
+                    tracing::warn!(error = %e, "mioclip.popUI(doc) rejected UI document");
+                    false
+                }
+            }
+        })
+        .map_err(|e| ExecError::JavaScript(e.to_string()))?;
+        globals
+            .set("__mioclip_native_pop_ui_replace", pop_ui_replace_fn)
+            .map_err(|e| ExecError::JavaScript(e.to_string()))?;
+
         let settings_slot = Rc::clone(&show_settings);
         let show_settings_fn = Function::new(ctx.clone(), move || {
             *settings_slot.borrow_mut() = true;
@@ -3055,6 +3165,22 @@ pub(super) fn run_outcome(
         .map_err(|e| ExecError::JavaScript(e.to_string()))?;
         globals
             .set("__mioclip_native_ensure_data_dir", ensure_data_dir_fn)
+            .map_err(|e| ExecError::JavaScript(e.to_string()))?;
+
+        let ensure_cache_dir_fn = Function::new(ctx.clone(), || -> String {
+            let Some((root, ext_id)) = crate::current_cache_dir_target() else {
+                return String::new();
+            };
+            let dir = crate::storage::extension_cache_dir(&root, &ext_id);
+            if let Err(e) = std::fs::create_dir_all(&dir) {
+                tracing::warn!(error = %e, path = %dir.display(), "failed to create extension cacheDir");
+                return String::new();
+            }
+            dir.to_string_lossy().into_owned()
+        })
+        .map_err(|e| ExecError::JavaScript(e.to_string()))?;
+        globals
+            .set("__mioclip_native_ensure_cache_dir", ensure_cache_dir_fn)
             .map_err(|e| ExecError::JavaScript(e.to_string()))?;
 
         // 10. Construct options object (convert declared booleans/numbers; keep other values as strings)
@@ -3298,13 +3424,20 @@ globalThis.mioclip = {{
         return !!__mioclip_native_set_ui_state(JSON.stringify(value === undefined ? null : value), merge);
     }},
     toast: function(message, tone, durationMs) {{
+        if (tone && typeof tone === "object") {{
+            durationMs = tone.durationMs;
+            tone = tone.tone;
+        }}
         return !!__mioclip_native_toast(String(message == null ? "" : message), tone ? String(tone) : "", Number(durationMs) || 0);
     }},
     pushUI: function(doc) {{
         if (!doc || typeof doc !== "object") return false;
         return !!__mioclip_native_push_ui(JSON.stringify(doc));
     }},
-    popUI: function() {{
+    popUI: function(doc) {{
+        if (doc && typeof doc === "object") {{
+            return !!__mioclip_native_pop_ui_replace(JSON.stringify(doc));
+        }}
         return !!__mioclip_native_pop_ui();
     }},
     ui: {{
@@ -3337,6 +3470,10 @@ globalThis.mioclip = {{
             return Object.assign(typeof size === "number" ? {{ type: "spacer", size: size }} : {{ type: "spacer" }}, opts || {{}});
         }},
         button: function(opts) {{ return Object.assign({{ type: "button" }}, opts || {{}}); }},
+        menu: function(a, b) {{
+            if (Array.isArray(a)) return Object.assign({{ type: "menu", items: a }}, b || {{}});
+            return Object.assign({{ type: "menu" }}, a || {{}});
+        }},
         select: function(id, value, options, opts) {{ return Object.assign({{ type: "select", id: String(id), value: String(value == null ? "" : value), options: options || [] }}, opts || {{}}); }},
         toggle: function(id, checked, opts) {{ return Object.assign({{ type: "toggle", id: String(id), checked: !!checked }}, opts || {{}}); }},
         input: function(id, value, opts) {{ return Object.assign({{ type: "input", id: String(id), value: String(value == null ? "" : value) }}, opts || {{}}); }}
@@ -3449,12 +3586,14 @@ globalThis.mioclip = {{
         }}
         return new Promise(function(resolve, reject) {{
             var id = __mioclip_native_fetch_async(String(url || ""), JSON.stringify(opts || {{}}));
+            if (id < 0) {{ reject(new Error("Too many pending async tasks (limit: 64)")); return; }}
             __mioclip_pending_tasks[id] = {{ resolve: resolve, reject: reject }};
         }});
     }},
     download: function(url, destPath, opts) {{
         return new Promise(function(resolve, reject) {{
             var id = __mioclip_native_download_async(String(url || ""), String(destPath || ""), JSON.stringify(opts || {{}}));
+            if (id < 0) {{ reject(new Error("Too many pending async tasks (limit: 64)")); return; }}
             __mioclip_pending_tasks[id] = {{ resolve: resolve, reject: reject }};
         }});
     }},
@@ -3512,6 +3651,17 @@ globalThis.mioclip.spawn.supportsStdin = true;
                 __cachedDataDir = __mioclip_native_ensure_data_dir();
             }}
             return __cachedDataDir;
+        }}
+    }});
+    var __cachedCacheDir = null;
+    Object.defineProperty(globalThis.mioclip.context, "cacheDir", {{
+        enumerable: true,
+        configurable: true,
+        get: function() {{
+            if (__cachedCacheDir === null) {{
+                __cachedCacheDir = __mioclip_native_ensure_cache_dir();
+            }}
+            return __cachedCacheDir;
         }}
     }});
 }})();
@@ -3704,9 +3854,10 @@ globalThis.__mioclip_resolve_task = function(id, kind, rawJson) {{
 }};
 
 globalThis.sleep = function(ms) {{
-    return new Promise(function(resolve) {{
+    return new Promise(function(resolve, reject) {{
         var id = __mioclip_native_sleep_async(Number(ms) || 0);
-        __mioclip_pending_tasks[id] = {{ resolve: resolve, reject: resolve }};
+        if (id < 0) {{ reject(new Error("Too many pending async tasks (limit: 64)")); return; }}
+        __mioclip_pending_tasks[id] = {{ resolve: resolve, reject: reject }};
     }});
 }};
 "#
@@ -6215,7 +6366,7 @@ return JSON.stringify({{ got, errReadA }});
         let out_b = crate::with_extension_scope_full(
             Some(storage_dir),
             None,
-            Some(secret_dir),
+            Some(secret_dir.clone()),
             Some(local_root.join("data")),
             "com.example.b".into(),
             || run_outcome(&ScriptSource::Inline(read_b), None, None, &inv).unwrap(),
@@ -6229,7 +6380,122 @@ return JSON.stringify({{ got, errReadA }});
                 .contains("protected secret storage is denied")
         );
 
+        // Worker-thread download and downloadAll MUST also reject protected secret paths.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = std::thread::spawn(move || {
+            for _ in 0..2 {
+                if let Ok((mut s, _)) = listener.accept() {
+                    let mut buf = [0u8; 512];
+                    let _ = std::io::Read::read(&mut s, &mut buf);
+                    let _ = std::io::Write::write_all(
+                        &mut s,
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nevil",
+                    );
+                }
+            }
+        });
+        let secret_file_path = secret_dir.join("com.example.a.json");
+        let before_bytes = std::fs::read(&secret_file_path).unwrap();
+        let target_escaped = target_a.clone();
+        let host_escaped = host_secrets.replace('\\', "/");
+        let dl_script = format!(
+            r#"
+let errOne = "";
+try {{ await mioclip.download("http://{addr}/x", "{target_escaped}", {{ overwrite: true }}); }} catch (e) {{ errOne = String(e.message || e); }}
+const batch = mioclip.downloadAll([
+  {{ url: "http://{addr}/y", path: "{target_escaped}", overwrite: true }},
+  {{ url: "http://{addr}/z", path: "{host_escaped}", overwrite: true }}
+]);
+return JSON.stringify({{ errOne, b0: batch[0], b1: batch[1] }});
+"#
+        );
+        let dl_out = crate::with_extension_scope_full(
+            Some(local_root.join("storage")),
+            None,
+            Some(secret_dir.clone()),
+            Some(local_root.join("data")),
+            "com.example.a".into(),
+            || run_outcome(&ScriptSource::Inline(dl_script), None, None, &inv).unwrap(),
+        );
+        drop(srv);
+        let vd: serde_json::Value = serde_json::from_str(dl_out.text.as_deref().unwrap()).unwrap();
+        assert!(
+            vd["errOne"]
+                .as_str()
+                .unwrap_or("")
+                .contains("protected secret storage is denied")
+        );
+        assert_eq!(vd["b0"]["ok"], false);
+        assert!(
+            vd["b0"]["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("protected secret storage is denied")
+        );
+        assert_eq!(vd["b1"]["ok"], false);
+        assert!(
+            vd["b1"]["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("protected secret storage is denied")
+        );
+        assert_eq!(std::fs::read(&secret_file_path).unwrap(), before_bytes);
+
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ui_menu_helper_emits_valid_card_menu_json() {
+        let opts = HashMap::new();
+        let inv = test_inv("hi", "hi", &opts);
+        let code = ScriptSource::Inline(
+            r#"
+const m1 = mioclip.ui.menu([
+  { id: "a", label: "复制", copy: "hi" },
+  { divider: true },
+  { id: "b", label: "上拉", action: "do_b" }
+], { id: "more", placement: "top" });
+const m2 = mioclip.ui.menu({ id: "more2", label: "更多", items: [{ id: "c", label: "项", action: "do_c" }] });
+return JSON.stringify({ blocks: [m1, m2] });
+"#
+            .to_owned(),
+        );
+        let out = run_outcome(&code, None, None, &inv).unwrap();
+        let doc = crate::ui::parse_card_doc_json(out.text.as_deref().unwrap()).unwrap();
+        assert_eq!(doc.blocks.len(), 2);
+        assert!(matches!(doc.blocks[0], crate::ui::CardNode::Menu { .. }));
+        assert!(matches!(doc.blocks[1], crate::ui::CardNode::Menu { .. }));
+    }
+
+    #[test]
+    fn async_pending_task_cap_rejects_excess_without_spawning() {
+        let opts = HashMap::new();
+        let inv = test_inv("", "", &opts);
+        let code = ScriptSource::Inline(
+            r#"
+const tasks = [];
+for (let i = 0; i < 70; i++) {
+  tasks.push(sleep(30));
+}
+const settled = await Promise.allSettled(tasks);
+const fulfilled = settled.filter(r => r.status === "fulfilled").length;
+const rejected = settled.filter(r => r.status === "rejected");
+const sampleError = rejected.length > 0 ? String(rejected[0].reason.message || rejected[0].reason) : "";
+return JSON.stringify({ fulfilled, rejectedCount: rejected.length, sampleError });
+"#
+            .to_owned(),
+        );
+        let out = run_outcome(&code, None, None, &inv).unwrap();
+        let val: serde_json::Value = serde_json::from_str(out.text.as_deref().unwrap()).unwrap();
+        assert_eq!(val["fulfilled"], 64);
+        assert_eq!(val["rejectedCount"], 6);
+        assert!(
+            val["sampleError"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Too many pending async tasks (limit: 64)")
+        );
     }
 }
 

@@ -196,7 +196,10 @@ pub fn prepare(kind: &str, value: String) -> Result<String> {
     fs::create_dir_all(&root)?;
     let (temp, entry) = stage(&bytes, &root)?;
     let id = entry_id(&entry);
-    ensure!(!id.trim().is_empty() && !is_separator(&entry), "Invalid ID");
+    ensure!(
+        !id.trim().is_empty() && id == id.trim() && !is_separator(&entry),
+        "Invalid ID"
+    );
     ensure!(
         kind != "update" || id == value,
         "扩展身份不匹配 / Extension ID mismatch"
@@ -323,7 +326,10 @@ pub fn install_from_store(
     fs::create_dir_all(&root)?;
     let (temp, entry) = stage(&bytes, &root)?;
     let id = entry_id(&entry);
-    ensure!(!id.trim().is_empty() && !is_separator(&entry), "Invalid ID");
+    ensure!(
+        !id.trim().is_empty() && id == id.trim() && !is_separator(&entry),
+        "Invalid ID"
+    );
     if let Some(expected) = expected_id.as_deref() {
         ensure!(id == expected, "扩展身份不匹配 / Extension ID mismatch");
     }
@@ -683,8 +689,10 @@ pub fn uninstall(id: &str) -> Result<()> {
         model.prefs = before;
         return Err(err);
     }
+    super::revoke_extension_cards(&mut model, id);
     mioclip_exec::storage::purge_extension_storage(
         settings::extension_data_dir().as_deref(),
+        settings::extension_cache_dir().as_deref(),
         settings::storage_dir().as_deref(),
         settings::secret_storage_dir().as_deref(),
         settings::sync_storage_dir().as_deref(),

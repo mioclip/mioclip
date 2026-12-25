@@ -4,7 +4,9 @@
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
-use crate::ui::schema::{CardNode, CardSelectOption, NodeVisibility, ResultCardDoc, StyleRef};
+use crate::ui::schema::{
+    CardMenuItem, CardNode, CardSelectOption, NodeVisibility, ResultCardDoc, StyleRef,
+};
 
 /// Three-state patch field distinguishing absent (leave unchanged), explicit `null`
 /// (clear/reset to default), and explicit value (`Set(T)`).
@@ -173,12 +175,18 @@ pub enum UiOp {
         doc: Box<ResultCardDoc>,
     },
     PopView,
+    PopAndReplace {
+        doc: Box<ResultCardDoc>,
+    },
     Close,
 }
 
 impl UiOp {
     pub fn is_lifecycle(&self) -> bool {
-        matches!(self, Self::PushView { .. } | Self::PopView | Self::Close)
+        matches!(
+            self,
+            Self::PushView { .. } | Self::PopView | Self::PopAndReplace { .. } | Self::Close
+        )
     }
 }
 
@@ -201,6 +209,8 @@ pub struct NodePropsPatch {
     pub append_text: Option<String>,
     #[serde(default, skip_serializing_if = "PatchField::is_absent")]
     pub label: PatchField<String>,
+    #[serde(default, skip_serializing_if = "PatchField::is_absent")]
+    pub variant: PatchField<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -216,6 +226,8 @@ pub struct NodePropsPatch {
     pub hidden: Option<NodeVisibility>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub options: Option<Vec<CardSelectOption>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub items: Option<Vec<CardMenuItem>>,
     #[serde(default, skip_serializing_if = "PatchField::is_absent")]
     pub subtitle: PatchField<String>,
     #[serde(default, skip_serializing_if = "PatchField::is_absent")]
@@ -236,6 +248,7 @@ impl NodePropsPatch {
             && self.text.is_none()
             && self.append_text.is_none()
             && self.label.is_absent()
+            && self.variant.is_absent()
             && self.disabled.is_none()
             && self.src.is_none()
             && self.style.is_absent()
@@ -245,6 +258,7 @@ impl NodePropsPatch {
             && self.options.is_none()
             && self.subtitle.is_absent()
             && self.trailing.is_absent()
+            && self.items.is_none()
             && self.selected.is_none()
             && self.tone.is_absent()
             && self.search_text.is_absent()
@@ -262,6 +276,7 @@ impl NodePropsPatch {
             text: p.text.clone(),
             append_text: p.append_text.clone(),
             label: opt_to_pf(&p.label),
+            variant: opt_to_pf(&p.variant),
             disabled: p.disabled,
             src: p.src.clone(),
             style: match &p.style {
@@ -275,6 +290,7 @@ impl NodePropsPatch {
             checked: p.checked,
             hidden: p.hidden,
             options: p.options.clone(),
+            items: p.items.clone(),
             subtitle: opt_to_pf(&p.subtitle),
             trailing: opt_to_pf(&p.trailing),
             selected: p.selected,
@@ -302,6 +318,8 @@ pub struct CardNodePatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variant: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub src: Option<String>,
@@ -315,6 +333,8 @@ pub struct CardNodePatch {
     pub hidden: Option<NodeVisibility>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub options: Option<Vec<CardSelectOption>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub items: Option<Vec<CardMenuItem>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subtitle: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

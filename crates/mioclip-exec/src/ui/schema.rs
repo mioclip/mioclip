@@ -389,6 +389,53 @@ pub struct CardSelectOption {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct CardMenuItem {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub divider: bool,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tone: Option<String>,
+    #[serde(default)]
+    pub disabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paste: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speak: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lang: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detach: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub close: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pop: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_settings: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirm: Option<ConfirmSpec>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub on: HashMap<String, CardActionRef>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CardTabItem {
     pub id: String,
     #[serde(default)]
@@ -669,6 +716,29 @@ pub enum CardNode {
         #[serde(default, skip_serializing_if = "HashMap::is_empty")]
         on: HashMap<String, CardActionRef>,
     },
+    #[serde(rename_all = "camelCase")]
+    Menu {
+        #[serde(flatten)]
+        common: NodeCommon,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        icon: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tooltip: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        variant: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        placement: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        align: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        width: Option<f32>,
+        #[serde(default)]
+        disabled: bool,
+        #[serde(default)]
+        items: Vec<CardMenuItem>,
+    },
     Select {
         #[serde(flatten)]
         common: NodeCommon,
@@ -749,6 +819,7 @@ impl CardNode {
             | Self::Divider { common, .. }
             | Self::Spacer { common, .. }
             | Self::Button { common, .. }
+            | Self::Menu { common, .. }
             | Self::Select { common, .. }
             | Self::Toggle { common, .. }
             | Self::Input { common, .. } => Some(common),
@@ -773,6 +844,7 @@ impl CardNode {
             | Self::Divider { common, .. }
             | Self::Spacer { common, .. }
             | Self::Button { common, .. }
+            | Self::Menu { common, .. }
             | Self::Select { common, .. }
             | Self::Toggle { common, .. }
             | Self::Input { common, .. } => Some(common),
@@ -813,6 +885,7 @@ impl CardNode {
             Self::Divider { .. } => "divider",
             Self::Spacer { .. } => "spacer",
             Self::Button { .. } => "button",
+            Self::Menu { .. } => "menu",
             Self::Select { .. } => "select",
             Self::Toggle { .. } => "toggle",
             Self::Input { .. } => "input",

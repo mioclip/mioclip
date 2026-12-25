@@ -202,6 +202,8 @@ pub enum EnvelopeOutcome {
         result: Box<ApplyResult>,
         pushed_view: Option<ViewId>,
         popped_view: Option<ViewId>,
+        replaced_parent_view: Option<ViewId>,
+        replaced_parent_result: Option<Box<ApplyResult>>,
         closed: bool,
     },
     Dropped(&'static str),
@@ -219,6 +221,9 @@ pub struct UiSession {
 }
 
 impl UiSession {
+    pub fn next_view_id(&self) -> u64 {
+        self.next_view_id
+    }
     pub fn new(window_id: WindowId, initial_doc: ResultCardDoc) -> Result<Self, UiTxError> {
         let model = UiModel::from_doc(initial_doc)?;
         Ok(Self {
@@ -298,11 +303,13 @@ impl UiSession {
         }
 
         let is_replace = matches!(env.update, UiUpdate::Replace { .. });
-        let apply_res = self.stack[pos]
-            .model
-            .apply_update(env.update, env.single_entry_ignore_missing);
+        // Stage mutations on a clone so lifecycle validation failures (e.g. MAX_VIEW_STACK)
+        // never leave partial model changes committed.
+        let mut staged_model = self.stack[pos].model.clone();
+        let apply_res =
+            staged_model.apply_update_in_place(env.update, env.single_entry_ignore_missing);
 
-        let result = match apply_res {
+        let mut final_result = match apply_res {
             Ok(r) => r,
             Err(err) => {
                 // Failed `Replace` MUST NOT advance `generation`.
@@ -312,22 +319,12 @@ impl UiSession {
             }
         };
 
-        self.executions
-            .mark_sequence(env.execution_id, env.sequence);
-        let mut new_gen = self.stack[pos].generation;
-        if is_replace && result.root_replaced {
-            new_gen = new_gen.saturating_add(1);
-            self.stack[pos].generation = new_gen;
-            self.executions
-                .handoff_generation(env.execution_id, env.view_id, new_gen);
-        }
-
-        // Execute post-commit lifecycle effects (at most 1 at the end of a batch).
-        let mut pushed_view = None;
-        let mut popped_view = None;
-        let mut closed = false;
-        let mut remaining_effects = Vec::with_capacity(result.effects.len());
-        let mut final_result = result;
+        // Pre-validate ALL post-commit lifecycle effects before mutating `self.stack`.
+        let mut staged_push: Option<UiModel> = None;
+        let mut staged_pop = false;
+        let mut staged_pop_replace: Option<(UiModel, ApplyResult)> = None;
+        let mut staged_close = false;
+        let mut remaining_effects = Vec::with_capacity(final_result.effects.len());
         for eff in std::mem::take(&mut final_result.effects) {
             match eff {
                 UiModelEffect::PushView(doc) => {
@@ -337,35 +334,87 @@ impl UiSession {
                         )));
                     }
                     match UiModel::from_doc(*doc) {
-                        Ok(model) => {
-                            let vid = ViewId(self.next_view_id);
-                            self.next_view_id += 1;
-                            self.stack.push(ViewInstance {
-                                id: vid,
-                                generation: 1,
-                                model,
-                            });
-                            pushed_view = Some(vid);
-                        }
+                        Ok(model) => staged_push = Some(model),
                         Err(e) => return EnvelopeOutcome::Rejected(e),
                     }
                 }
                 UiModelEffect::PopView => {
-                    if self.stack.len() > 1
-                        && let Some(popped) = self.stack.pop()
-                    {
-                        self.executions.cancel_view(popped.id, None);
-                        popped_view = Some(popped.id);
+                    staged_pop = true;
+                }
+                UiModelEffect::PopAndReplace(doc) => {
+                    let parent_idx = if self.stack.len() > 1 {
+                        self.stack.len() - 2
+                    } else {
+                        pos
+                    };
+                    let mut p_staged = if parent_idx == pos {
+                        staged_model.clone()
+                    } else {
+                        self.stack[parent_idx].model.clone()
+                    };
+                    match p_staged.apply_update_in_place(UiUpdate::replace(*doc), false) {
+                        Ok(p_res) => {
+                            staged_pop = self.stack.len() > 1;
+                            staged_pop_replace = Some((p_staged, p_res));
+                        }
+                        Err(e) => return EnvelopeOutcome::Rejected(e),
                     }
                 }
                 UiModelEffect::Close => {
-                    self.closed = true;
-                    self.executions.cancel_all();
-                    closed = true;
+                    staged_close = true;
                     remaining_effects.push(UiModelEffect::Close);
                 }
                 other => remaining_effects.push(other),
             }
+        }
+
+        // All checks passed: commit model, sequence, generation, and lifecycle transitions.
+        self.stack[pos].model = staged_model;
+        self.executions
+            .mark_sequence(env.execution_id, env.sequence);
+        let mut new_gen = self.stack[pos].generation;
+        if is_replace && final_result.root_replaced {
+            new_gen = new_gen.saturating_add(1);
+            self.stack[pos].generation = new_gen;
+            self.executions
+                .handoff_generation(env.execution_id, env.view_id, new_gen);
+        }
+
+        let mut pushed_view = None;
+        let mut popped_view = None;
+        let mut replaced_parent_view = None;
+        let mut replaced_parent_result = None;
+        let mut closed = false;
+        if let Some(model) = staged_push {
+            let vid = ViewId(self.next_view_id);
+            self.next_view_id += 1;
+            self.stack.push(ViewInstance {
+                id: vid,
+                generation: 1,
+                model,
+            });
+            pushed_view = Some(vid);
+        }
+        if staged_pop
+            && self.stack.len() > 1
+            && let Some(popped) = self.stack.pop()
+        {
+            self.executions.cancel_view(popped.id, None);
+            popped_view = Some(popped.id);
+        }
+        if let Some((p_model, p_res)) = staged_pop_replace
+            && let Some(parent) = self.stack.last_mut()
+        {
+            parent.model = p_model;
+            parent.generation = parent.generation.saturating_add(1);
+            self.executions.cancel_view(parent.id, None);
+            replaced_parent_view = Some(parent.id);
+            replaced_parent_result = Some(Box::new(p_res));
+        }
+        if staged_close {
+            self.closed = true;
+            self.executions.cancel_all();
+            closed = true;
         }
 
         final_result.effects = remaining_effects;
@@ -375,6 +424,8 @@ impl UiSession {
             result: Box::new(final_result),
             pushed_view,
             popped_view,
+            replaced_parent_view,
+            replaced_parent_result,
             closed,
         }
     }

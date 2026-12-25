@@ -83,6 +83,12 @@ pub fn App() -> impl IntoElement {
         Some("ui_multitranslate") => {
             return crate::ui::test_scenes::multi_translate_showcase_window().into_element();
         }
+        Some("ui_english_notebook") => {
+            return crate::ui::test_scenes::english_notebook_showcase_window().into_element();
+        }
+        Some("ui_menu") => {
+            return crate::ui::test_scenes::ui_menu_showcase_window().into_element();
+        }
         _ => {}
     }
     ensure_app_initialized();

@@ -87,6 +87,7 @@ pub(crate) fn render_node_by_key(
             display::render_display_node(key, &node, ctx, in_row, active_list_sig)
         }
         CardNode::Button { .. }
+        | CardNode::Menu { .. }
         | CardNode::Select { .. }
         | CardNode::Toggle { .. }
         | CardNode::Input { .. } => controls::render_control_node(key, &node, ctx, in_row),
@@ -274,11 +275,11 @@ fn render_card_session_inner(
         .child(interaction::mount_card_keybindings(root_ctx_keys))
         .child(each(
             session.stack_view_ids_sig,
-            |vid| *vid,
-            move |vid_sig, _idx_sig| {
+            |pair| *pair,
+            move |pair_sig, _idx_sig| {
                 render_single_view(
                     s_stack.clone(),
-                    vid_sig.get_untracked(),
+                    pair_sig.get_untracked().1,
                     source_text.clone(),
                     pinned,
                     height_mode,

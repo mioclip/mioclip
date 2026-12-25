@@ -601,9 +601,21 @@ pub(crate) fn render_container_node(
                 let ctx_btn = ctx_chg.clone();
                 let fallback_label = tab.label.clone();
 
+                let dis_init = tab.disabled;
+                let ns_tabs = node_sig_opt;
                 let mut btn = button()
                     .test_id(&format!("card-tab-{id}-{tab_id}"))
-                    .disabled(tab.disabled)
+                    .disabled(move || {
+                        ns_tabs
+                            .and_then(|s| s.try_get())
+                            .and_then(|n| match n {
+                                CardNode::Tabs { tabs, .. } => {
+                                    tabs.get(tab_idx).map(|t| t.disabled)
+                                }
+                                _ => None,
+                            })
+                            .unwrap_or(dis_init)
+                    })
                     .disabled_style(|s| s.opacity(0.4))
                     .flex_row()
                     .items_center()

@@ -169,6 +169,8 @@ pub trait AppBackend: Send + Sync + 'static {
     fn open_external_url(&self, _url: &str) -> bool {
         true
     }
+    /// Marks a detached/pinned card bubble as alive or closed so live windows are never LRU-evicted.
+    fn set_card_pinned_alive(&self, _bubble_id: u64, _alive: bool) {}
     /// Returns the owning extension ID for an active declarative card bubble.
     fn card_extension_id(&self, _bubble_id: u64) -> Option<String> {
         None
@@ -539,6 +541,8 @@ pub(crate) struct Model {
     pub(crate) next_exec_id: u64,
     pub(crate) card_contexts: Vec<(u64, action_runner::CardExecContext)>,
     pub(crate) card_cancels: HashMap<u64, Arc<std::sync::atomic::AtomicBool>>,
+    pub(crate) settings_sessions: HashMap<u64, String>,
+    pub(crate) pinned_card_ids: std::collections::HashSet<u64>,
     pub(crate) window_positions: HashMap<String, RememberedWindowBounds>,
     pub(crate) undo_stack: Vec<LayoutSnapshot>,
     pub(crate) redo_stack: Vec<LayoutSnapshot>,
@@ -686,6 +690,8 @@ pub(crate) static MODEL: LazyLock<Mutex<Model>> = LazyLock::new(|| {
         next_exec_id: 1,
         card_contexts: Vec::new(),
         card_cancels: HashMap::new(),
+        settings_sessions: HashMap::new(),
+        pinned_card_ids: std::collections::HashSet::new(),
         window_positions,
         undo_stack: Vec::new(),
         redo_stack: Vec::new(),
@@ -834,6 +840,7 @@ impl Model {
         if bubble_id == 0 {
             return;
         }
+        self.settings_sessions.remove(&bubble_id);
         if let Some(flag) = self.card_cancels.remove(&bubble_id) {
             flag.store(true, Ordering::Release);
         }
@@ -1780,6 +1787,7 @@ fn run_settings_ui_channel(
         }
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         m.card_cancels.insert(session_id, Arc::clone(&cancel));
+        m.settings_sessions.insert(session_id, ext_id.to_owned());
         let exec_id = mioclip_exec::ui::ExecutionId(m.next_exec_id);
         m.next_exec_id = m.next_exec_id.saturating_add(1);
         (cancel, exec_id)
@@ -1844,6 +1852,16 @@ fn run_settings_ui_channel(
                 });
             });
         });
+        {
+            let mut m = MODEL.lock().unwrap();
+            if m.card_cancels
+                .get(&session_id)
+                .is_some_and(|cur| Arc::ptr_eq(cur, &cancel))
+            {
+                m.card_cancels.remove(&session_id);
+                m.settings_sessions.remove(&session_id);
+            }
+        }
         let _ = tx.try_send(CardStreamEvent::Done);
     });
     rx
@@ -3247,8 +3265,15 @@ impl AppBackend for LiveBackend {
                 };
                 if let Some(ctx) = maybe_ctx {
                     m.card_contexts.push((bubble_id, ctx));
-                    if m.card_contexts.len() > 16 {
-                        let (evicted, _) = m.card_contexts.remove(0);
+                    while m.card_contexts.len() > 16 {
+                        let Some(evict_idx) = m
+                            .card_contexts
+                            .iter()
+                            .position(|(id, _)| !m.pinned_card_ids.contains(id))
+                        else {
+                            break;
+                        };
+                        let (evicted, _) = m.card_contexts.remove(evict_idx);
                         m.card_cancels.remove(&evicted);
                     }
                 }
@@ -4182,21 +4207,17 @@ impl AppBackend for LiveBackend {
     }
 
     fn extension_data_bytes(&self, id: &str) -> u64 {
-        let (Some(data_base), Some(storage_base)) =
-            (settings::extension_data_dir(), settings::storage_dir())
-        else {
+        let Some(cache_base) = settings::extension_cache_dir() else {
             return 0;
         };
-        mioclip_exec::storage::extension_local_bytes(&data_base, &storage_base, id)
+        mioclip_exec::storage::extension_cache_bytes(&cache_base, id)
     }
 
     fn clear_extension_data(&self, id: &str) -> Result<u64, String> {
-        let (Some(data_base), Some(storage_base)) =
-            (settings::extension_data_dir(), settings::storage_dir())
-        else {
-            return Err("找不到本地数据目录".into());
+        let Some(cache_base) = settings::extension_cache_dir() else {
+            return Err("找不到本地缓存目录".into());
         };
-        mioclip_exec::storage::clear_extension_local_data(&data_base, &storage_base, id)
+        mioclip_exec::storage::clear_extension_cache(&cache_base, id)
     }
 
     fn extension_source(&self, id: &str) -> Result<ExtensionSourceView, String> {
@@ -4413,6 +4434,38 @@ impl AppBackend for LiveBackend {
         mioclip_exec::open_url(url).is_ok()
     }
 
+    fn set_card_pinned_alive(&self, bubble_id: u64, alive: bool) {
+        if bubble_id == 0 {
+            return;
+        }
+        let mut m = MODEL.lock().unwrap();
+        if alive {
+            m.pinned_card_ids.insert(bubble_id);
+        } else {
+            m.pinned_card_ids.remove(&bubble_id);
+            if let Some(cancel) = m.card_cancels.remove(&bubble_id) {
+                cancel.store(true, Ordering::Release);
+            }
+            // Keep closed window context in the bounded LRU so tray recall stays interactive.
+            while m.card_contexts.len() > 16 {
+                let Some(evict_idx) = m
+                    .card_contexts
+                    .iter()
+                    .position(|(id, _)| *id != bubble_id && !m.pinned_card_ids.contains(id))
+                    .or_else(|| {
+                        m.card_contexts
+                            .iter()
+                            .position(|(id, _)| !m.pinned_card_ids.contains(id))
+                    })
+                else {
+                    break;
+                };
+                let (evicted, _) = m.card_contexts.remove(evict_idx);
+                m.card_cancels.remove(&evicted);
+            }
+        }
+    }
+
     fn card_extension_id(&self, bubble_id: u64) -> Option<String> {
         let m = MODEL.lock().unwrap();
         m.card_contexts
@@ -4513,6 +4566,41 @@ impl AppBackend for LiveBackend {
         m.prefs = next;
         m.reload_after_restore();
         Ok(new_id)
+    }
+}
+
+pub(crate) fn revoke_extension_cards(m: &mut Model, ext_id: &str) {
+    if let Some(cancel) = &m.active_cancel {
+        cancel.store(true, Ordering::Release);
+    }
+    let mut dropped_ids = Vec::new();
+    m.card_contexts.retain(|(id, ctx)| {
+        if ctx.extension_id == ext_id {
+            dropped_ids.push(*id);
+            false
+        } else {
+            true
+        }
+    });
+    for id in dropped_ids {
+        m.pinned_card_ids.remove(&id);
+        if let Some(cancel) = m.card_cancels.remove(&id) {
+            cancel.store(true, Ordering::Release);
+        }
+    }
+    let mut dropped_settings = Vec::new();
+    m.settings_sessions.retain(|sid, owner| {
+        if owner == ext_id {
+            dropped_settings.push(*sid);
+            false
+        } else {
+            true
+        }
+    });
+    for sid in dropped_settings {
+        if let Some(cancel) = m.card_cancels.remove(&sid) {
+            cancel.store(true, Ordering::Release);
+        }
     }
 }
 
@@ -5286,5 +5374,56 @@ if ([System.Windows.Forms.Clipboard]::ContainsFileDropList()) {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn revoke_extension_cards_cancels_settings_sessions_and_cancel_cleans_map() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        let mut m = super::MODEL.lock().unwrap();
+        let prev_cancels = std::mem::take(&mut m.card_cancels);
+        let prev_sessions = std::mem::take(&mut m.settings_sessions);
+        let prev_active = m.active_cancel.take();
+
+        let c_target = Arc::new(AtomicBool::new(false));
+        let c_other = Arc::new(AtomicBool::new(false));
+        m.card_cancels.insert(900_001, Arc::clone(&c_target));
+        m.settings_sessions.insert(900_001, "ext.target".into());
+        m.card_cancels.insert(900_002, Arc::clone(&c_other));
+        m.settings_sessions.insert(900_002, "ext.other".into());
+
+        super::revoke_extension_cards(&mut m, "ext.target");
+        assert!(c_target.load(Ordering::Acquire));
+        assert!(!m.card_cancels.contains_key(&900_001));
+        assert!(!m.settings_sessions.contains_key(&900_001));
+        assert!(!c_other.load(Ordering::Acquire));
+        assert!(m.settings_sessions.contains_key(&900_002));
+
+        // Explicit cancel_card_stream removes both cancel token and settings session owner.
+        m.cancel_card_stream(900_002);
+        assert!(c_other.load(Ordering::Acquire));
+        assert!(!m.card_cancels.contains_key(&900_002));
+        assert!(!m.settings_sessions.contains_key(&900_002));
+
+        // Simulate stale worker completion check (Arc::ptr_eq) must not remove a newer token.
+        let c_old = Arc::new(AtomicBool::new(false));
+        let c_new = Arc::new(AtomicBool::new(false));
+        m.card_cancels.insert(900_003, Arc::clone(&c_new));
+        m.settings_sessions.insert(900_003, "ext.other".into());
+        if m.card_cancels
+            .get(&900_003)
+            .is_some_and(|cur| Arc::ptr_eq(cur, &c_old))
+        {
+            m.card_cancels.remove(&900_003);
+            m.settings_sessions.remove(&900_003);
+        }
+        assert!(m.card_cancels.contains_key(&900_003));
+        assert!(m.settings_sessions.contains_key(&900_003));
+
+        m.card_cancels = prev_cancels;
+        m.settings_sessions = prev_sessions;
+        m.active_cancel = prev_active;
     }
 }

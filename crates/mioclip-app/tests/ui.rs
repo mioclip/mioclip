@@ -9600,3 +9600,410 @@ fn settings_modal_more_menu_clears_extension_cache_data() -> Result<(), String> 
     );
     Ok(())
 }
+
+#[test]
+fn extension_settings_modal_compact_header_help_update_and_close() -> Result<(), String> {
+    use mioclip_exec::ui::ResultCardDoc;
+
+    let doc: ResultCardDoc = serde_json::from_value(serde_json::json!({
+        "title": "自定义设置",
+        "blocks": [
+            { "type": "text", "text": "参数主体区域" }
+        ]
+    }))
+    .unwrap();
+
+    let state = MockBackend::with_sample_data();
+    {
+        let mut st = state.lock().unwrap();
+        st.snapshot.extensions.push(ExtensionItem {
+            version: Some("1.0.0".into()),
+            online: true,
+            id: "com.test.custom-online".into(),
+            name: "在线自定义扩展".into(),
+            separator: false,
+            folder: false,
+            folder_items: Vec::new(),
+            parent_folder: None,
+            enabled: true,
+            builtin: false,
+            error: None,
+            icon: Some("translate".into()),
+            custom_icon: None,
+            default_icon: Some("translate".into()),
+            description: Some("这是一段只出现在悬浮帮助提示中的扩展描述".into()),
+            fields: Vec::new(),
+            has_settings_ui: true,
+            app_filter: None,
+        });
+        st.snapshot.extensions.push(ExtensionItem {
+            version: Some("1.0.0".into()),
+            online: false,
+            id: "com.test.plain-info".into(),
+            name: "纯说明扩展".into(),
+            separator: false,
+            folder: false,
+            folder_items: Vec::new(),
+            parent_folder: None,
+            enabled: true,
+            builtin: false,
+            error: None,
+            icon: Some("info".into()),
+            custom_icon: None,
+            default_icon: Some("info".into()),
+            description: Some("纯说明扩展的正文描述应直接显示".into()),
+            fields: Vec::new(),
+            has_settings_ui: false,
+            app_filter: None,
+        });
+        st.settings_ui_doc = Some(doc);
+    }
+
+    let mut app = start_app_with(
+        Arc::clone(&state),
+        MockUpdateDriver::with_update("0.2.0"),
+        1,
+    );
+
+    // 1. Custom settingsUI online extension: help icon left of more, no inline desc,
+    //    close button in top-right header, check-for-updates inside more menu.
+    app.wait_for("id:expand-com.test.custom-online")?;
+    app.press("id:expand-com.test.custom-online")?;
+    app.wait_for("id:ext-settings-modal")?;
+    app.wait_for("参数主体区域")?;
+
+    let screen = app.screen();
+    let help = screen
+        .layout("id:modal-desc-help")?
+        .ok_or("missing modal-desc-help")?;
+    let more = screen
+        .layout("id:modal-more-btn")?
+        .ok_or("missing modal-more-btn")?;
+    let close = screen
+        .layout("id:settings-modal-close")?
+        .ok_or("missing settings-modal-close")?;
+    assert!(
+        help.bounds.origin.x < more.bounds.origin.x,
+        "help icon should sit to the left of more button"
+    );
+    assert!(
+        (close.bounds.origin.y - more.bounds.origin.y).abs() < nsh_core::Points(8.0),
+        "close button should align in header row with more button"
+    );
+    assert!(
+        screen
+            .layout("这是一段只出现在悬浮帮助提示中的扩展描述")?
+            .is_none(),
+        "description should not take body space for custom settingsUI extensions"
+    );
+
+    app.press("id:modal-more-btn")?;
+    app.wait_for("id:modal-check-update")?;
+    app.press_key("escape")?;
+    app.wait_for_gone("id:modal-more-menu", Duration::from_secs(1))?;
+
+    app.press("id:settings-modal-close")?;
+    app.wait_for_gone("id:ext-settings-modal", Duration::from_secs(1))?;
+
+    // 2. Simple no-option extension: no help icon, inline description stays visible.
+    app.wait_for("id:expand-com.test.plain-info")?;
+    app.press("id:expand-com.test.plain-info")?;
+    app.wait_for("id:ext-settings-modal")?;
+    app.wait_for("纯说明扩展的正文描述应直接显示")?;
+    assert!(
+        app.screen().layout("id:modal-desc-help")?.is_none(),
+        "plain info-only extension should not render modal-desc-help"
+    );
+    Ok(())
+}
+
+#[test]
+fn card_menu_renders_dropdown_dropup_and_dispatches_actions() -> Result<(), String> {
+    let state = MockBackend::with_sample_data();
+    let doc: mioclip_exec::ui::ResultCardDoc = serde_json::from_value(serde_json::json!({
+        "title": "菜单测试",
+        "blocks": [
+            {
+                "type": "menu",
+                "id": "more_actions",
+                "label": "更多操作",
+                "placement": "auto",
+                "items": [
+                    { "id": "export", "label": "导出数据", "icon": "download", "action": "menu_export" },
+                    { "divider": true },
+                    {
+                        "id": "purge",
+                        "label": "清空缓存",
+                        "tone": "danger",
+                        "action": "menu_purge",
+                        "confirm": { "title": "确认清空？", "message": "将清除本地缓存", "confirmLabel": "清空", "cancelLabel": "取消" }
+                    }
+                ]
+            },
+            {
+                "type": "menu",
+                "id": "up_actions",
+                "label": "上拉菜单",
+                "placement": "top",
+                "items": [
+                    { "id": "ping", "label": "上拉动作", "action": "menu_ping" }
+                ]
+            }
+        ]
+    }))
+    .expect("valid menu card doc");
+
+    {
+        let mut st = state.lock().unwrap();
+        st.snapshot.extensions.push(ExtensionItem {
+            version: Some("1.0.0".into()),
+            online: false,
+            id: "com.test.menu-ext".into(),
+            name: "菜单组件测试".into(),
+            separator: false,
+            folder: false,
+            folder_items: Vec::new(),
+            parent_folder: None,
+            enabled: true,
+            builtin: false,
+            error: None,
+            icon: Some("settings".into()),
+            custom_icon: None,
+            default_icon: Some("settings".into()),
+            description: Some("测试 ui.menu 下拉/上拉菜单".into()),
+            fields: Vec::new(),
+            has_settings_ui: true,
+            app_filter: None,
+        });
+        st.settings_ui_doc = Some(doc);
+    }
+
+    let mut app = start_app_with(
+        Arc::clone(&state),
+        MockUpdateDriver::with_update("0.2.0"),
+        1,
+    );
+
+    app.wait_for("id:expand-com.test.menu-ext")?;
+    app.press("id:expand-com.test.menu-ext")?;
+    app.wait_for("id:card-menu-more_actions")?;
+
+    // Open menu and click a regular item.
+    app.press("id:card-menu-more_actions")?;
+    app.wait_for("id:card-menu-item-more_actions-export")?;
+    app.press("id:card-menu-item-more_actions-export")?;
+    app.wait_for_gone(
+        "id:card-menu-item-more_actions-export",
+        Duration::from_secs(1),
+    )?;
+    assert_eq!(
+        state.lock().unwrap().settings_ui_events,
+        vec!["menu_export".to_owned()]
+    );
+
+    // Re-open menu and click a danger item with confirm dialog.
+    app.press("id:card-menu-more_actions")?;
+    app.wait_for("id:card-menu-item-more_actions-purge")?;
+    app.press("id:card-menu-item-more_actions-purge")?;
+    app.wait_for("确认清空？")?;
+    app.press("id:card-confirm-accept")?;
+    app.wait_for_gone("确认清空？", Duration::from_secs(1))?;
+    assert_eq!(
+        state.lock().unwrap().settings_ui_events,
+        vec!["menu_export".to_owned(), "menu_purge".to_owned()]
+    );
+
+    // Open top-placement menu and verify action dispatches cleanly.
+    app.press("id:card-menu-up_actions")?;
+    app.wait_for("id:card-menu-item-up_actions-ping")?;
+    app.press("id:card-menu-item-up_actions-ping")?;
+    app.wait_for_gone("id:card-menu-item-up_actions-ping", Duration::from_secs(1))?;
+    assert_eq!(
+        state.lock().unwrap().settings_ui_events,
+        vec![
+            "menu_export".to_owned(),
+            "menu_purge".to_owned(),
+            "menu_ping".to_owned(),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn card_set_values_clears_input_and_destructive_confirm_enter_does_not_delete() -> Result<(), String>
+{
+    let state = MockBackend::with_sample_data();
+    let doc: mioclip_exec::ui::ResultCardDoc = serde_json::from_value(serde_json::json!({
+        "title": "交互回归测试",
+        "blocks": [
+            { "type": "input", "id": "query", "value": "hello world" },
+            {
+                "type": "button",
+                "id": "clear_btn",
+                "label": "清空",
+                "on": { "press": { "setValues": { "query": "" } } }
+            },
+            {
+                "type": "button",
+                "id": "danger_btn",
+                "label": "危险删除",
+                "variant": "destructive",
+                "on": {
+                    "press": {
+                        "action": "do_danger",
+                        "confirm": {
+                            "title": "确定删除？",
+                            "message": "不可撤销",
+                            "destructive": true,
+                            "confirmLabel": "删除",
+                            "cancelLabel": "取消"
+                        }
+                    }
+                }
+            }
+        ]
+    }))
+    .expect("valid regression doc");
+
+    {
+        let mut st = state.lock().unwrap();
+        st.snapshot.extensions.push(ExtensionItem {
+            version: Some("1.0.0".into()),
+            online: false,
+            id: "com.test.regress".into(),
+            name: "回归测试扩展".into(),
+            separator: false,
+            folder: false,
+            folder_items: Vec::new(),
+            parent_folder: None,
+            enabled: true,
+            builtin: false,
+            error: None,
+            icon: Some("settings".into()),
+            custom_icon: None,
+            default_icon: Some("settings".into()),
+            description: Some("回归测试".into()),
+            fields: Vec::new(),
+            has_settings_ui: true,
+            app_filter: None,
+        });
+        st.settings_ui_doc = Some(doc);
+    }
+
+    let mut app = start_app_with(
+        Arc::clone(&state),
+        MockUpdateDriver::with_update("0.2.0"),
+        1,
+    );
+
+    app.wait_for("id:expand-com.test.regress")?;
+    app.press("id:expand-com.test.regress")?;
+    app.wait_for("id:card-input-query")?;
+    app.wait_for("hello world")?;
+
+    // setValues must visually clear CardNode::Input.
+    app.press("id:card-btn-clear_btn")?;
+    app.wait_for_gone("hello world", Duration::from_secs(1))?;
+
+    // Destructive confirm focuses Cancel by default; pressing Enter MUST cancel, not execute do_danger.
+    app.press("id:card-btn-danger_btn")?;
+    app.wait_for("确定删除？")?;
+    app.press_key("enter")?;
+    app.wait_for_gone("确定删除？", Duration::from_secs(1))?;
+    assert!(
+        !state
+            .lock()
+            .unwrap()
+            .settings_ui_events
+            .iter()
+            .any(|e| e == "do_danger"),
+        "Enter on destructive confirm modal must NOT trigger destructive action"
+    );
+    Ok(())
+}
+
+#[test]
+fn card_reset_keeps_view_id_one_and_remounts_fresh_ui() -> Result<(), String> {
+    use mioclip_app::ui::card_view::{CardCallbacks, CardSessionHandle, render_card_session};
+    use mioclip_exec::ui::{
+        ExecutionId, ResultCardDoc, UiEnvelope, UiOp, UiUpdate, ViewId, WindowId,
+    };
+    use nsh_base::button;
+    use nsh_core::prelude::*;
+
+    let doc1: ResultCardDoc = serde_json::from_value(serde_json::json!({
+        "blocks": [{ "type": "text", "id": "msg", "text": "FIRST_DOC" }]
+    }))
+    .unwrap();
+    let doc2: ResultCardDoc = serde_json::from_value(serde_json::json!({
+        "blocks": [{ "type": "text", "id": "msg", "text": "SECOND_DOC" }]
+    }))
+    .unwrap();
+
+    let fid = register_test_fixture(move || {
+        let sess = CardSessionHandle::new(WindowId(1), doc1.clone());
+        let s_reset = sess.clone();
+        let s_patch = sess.clone();
+        let doc2_btn = doc2.clone();
+        view()
+            .p(px(16.0))
+            .w(px(460.0))
+            .h(px(320.0))
+            .gap(px(8.0))
+            .child(render_card_session(
+                sess,
+                String::new(),
+                false,
+                None,
+                CardCallbacks::default(),
+            ))
+            .child(
+                button()
+                    .test_id("btn-reset-win")
+                    .on_press(move || {
+                        s_reset.reset_for_window(WindowId(2), doc2_btn.clone());
+                        assert_eq!(s_reset.top_view_id(), ViewId(1));
+                    })
+                    .child(text("ResetWin")),
+            )
+            .child(
+                button()
+                    .test_id("btn-patch-v1")
+                    .on_press(move || {
+                        // Initial backend envelopes targeting ViewId(1) MUST succeed after reset_for_window.
+                        s_patch.apply_envelope(UiEnvelope {
+                            window_id: WindowId(2),
+                            view_id: ViewId(1),
+                            generation: 1,
+                            execution_id: ExecutionId(99),
+                            sequence: 1,
+                            update: UiUpdate::single_op(UiOp::PatchNode {
+                                id: "msg".into(),
+                                patch: Box::new(
+                                    serde_json::from_str(r#"{"text":"PATCHED_AFTER_RESET"}"#)
+                                        .unwrap(),
+                                ),
+                            }),
+                            single_entry_ignore_missing: false,
+                        });
+                    })
+                    .child(text("PatchV1")),
+            )
+            .into_element()
+    });
+
+    let mut app = Headless::start(EngineConfig {
+        viewport: Size::new(Points(460.0), Points(320.0)),
+        ..EngineConfig::new(windowed_root_with::<TestHost>(move || TestHostProps {
+            id: fid,
+        }))
+    })
+    .expect("start reset_for_window test");
+
+    app.wait_for("FIRST_DOC")?;
+    app.press("id:btn-reset-win")?;
+    app.wait_for("SECOND_DOC")?;
+    app.press("id:btn-patch-v1")?;
+    app.wait_for("PATCHED_AFTER_RESET")?;
+    Ok(())
+}

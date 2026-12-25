@@ -5,7 +5,8 @@ use std::collections::HashMap;
 use serde_json::Value;
 
 use crate::ui::schema::{
-    CardActionRef, CardActionSpec, CardNode, CardRect, NodeCommon, ResultCardDoc, StyleRef,
+    CardActionRef, CardActionSpec, CardMenuItem, CardNode, CardRect, NodeCommon, ResultCardDoc,
+    StyleRef,
 };
 
 pub const MAX_NODES: usize = 512;
@@ -56,6 +57,42 @@ pub(crate) fn sanitize_action_map(on: &mut HashMap<String, CardActionRef>) {
         if let CardActionRef::Inline(spec) = r {
             spec.clamp();
         }
+    }
+}
+
+pub(crate) fn sanitize_menu_items(items: &mut Vec<CardMenuItem>) {
+    const MAX_MENU_ITEMS: usize = 32;
+    if items.len() > MAX_MENU_ITEMS {
+        items.truncate(MAX_MENU_ITEMS);
+    }
+    for item in items.iter_mut() {
+        if item.divider {
+            continue;
+        }
+        clamp_text(&mut item.label);
+        let shorthand = CardActionSpec {
+            copy: item.copy.take(),
+            paste: item.paste.take(),
+            speak: item.speak.take(),
+            lang: item.lang.take(),
+            audio_url: item.audio_url.take(),
+            open_url: item.open_url.take(),
+            detach: item.detach.take(),
+            pin: item.pin.take(),
+            close: item.close.take(),
+            pop: item.pop.take(),
+            open_settings: item.open_settings.take(),
+            action: item.action.take(),
+            payload: item.payload.take(),
+            confirm: item.confirm.take(),
+            ..Default::default()
+        };
+        if !shorthand.is_empty() {
+            item.on
+                .entry("press".to_owned())
+                .or_insert_with(|| CardActionRef::Inline(Box::new(shorthand)));
+        }
+        sanitize_action_map(&mut item.on);
     }
 }
 
@@ -404,6 +441,42 @@ pub(crate) fn sanitize_node(
                     .or_insert_with(|| CardActionRef::Inline(Box::new(shorthand)));
             }
             sanitize_action_map(on);
+        }
+        CardNode::Menu {
+            label,
+            tooltip,
+            placement,
+            align,
+            width,
+            items,
+            ..
+        } => {
+            if let Some(lbl) = label {
+                clamp_text(lbl);
+            }
+            if let Some(tip) = tooltip {
+                clamp_text(tip);
+            }
+            *placement = Some(match placement.as_deref() {
+                Some(p) if p.eq_ignore_ascii_case("top") => "top".to_owned(),
+                Some(p) if p.eq_ignore_ascii_case("bottom") => "bottom".to_owned(),
+                _ => "auto".to_owned(),
+            });
+            *align = align.as_deref().and_then(|a| {
+                if a.eq_ignore_ascii_case("start") {
+                    Some("start".to_owned())
+                } else if a.eq_ignore_ascii_case("center") {
+                    Some("center".to_owned())
+                } else if a.eq_ignore_ascii_case("end") {
+                    Some("end".to_owned())
+                } else {
+                    None
+                }
+            });
+            *width = width
+                .filter(|x| x.is_finite())
+                .map(|x| x.clamp(120.0, 360.0));
+            sanitize_menu_items(items);
         }
         CardNode::Select { on, .. } | CardNode::Toggle { on, .. } => {
             sanitize_action_map(on);

@@ -12,7 +12,7 @@ use crate::ui::ops::{BatchMode, CardNodePatch, NodePropsPatch, PatchField, UiOp,
 use crate::ui::sanitize::{
     MAX_BATCH_OPS, MAX_DEPTH, MAX_NODES, MAX_STATE_BYTES, MAX_TEXT_CHARS, MAX_VIEW_TEXT_BYTES,
     clamp_text, json_byte_size, resolve_image_into_fields, sanitize_action_map,
-    sanitize_input_value_with_multiline, sanitize_node, sanitize_style_ref,
+    sanitize_input_value_with_multiline, sanitize_menu_items, sanitize_node, sanitize_style_ref,
 };
 use crate::ui::schema::{
     BubbleWindowOpts, CardActionRef, CardActionSpec, CardNode, CardTabItem, NodeStyle,
@@ -109,6 +109,7 @@ pub enum UiModelEffect {
     },
     PushView(Box<ResultCardDoc>),
     PopView,
+    PopAndReplace(Box<ResultCardDoc>),
     Close,
 }
 
@@ -549,6 +550,28 @@ impl UiModel {
         update: UiUpdate,
         single_entry_ignore_missing: bool,
     ) -> Result<ApplyResult, UiTxError> {
+        if matches!(
+            update,
+            UiUpdate::Batch {
+                mode: BatchMode::Atomic,
+                ..
+            }
+        ) {
+            let mut staged = self.clone();
+            let res = staged.apply_update_in_place(update, single_entry_ignore_missing)?;
+            *self = staged;
+            return Ok(res);
+        }
+        self.apply_update_in_place(update, single_entry_ignore_missing)
+    }
+
+    /// Applies a `UiUpdate` directly to `self` without cloning for `BatchMode::Atomic`.
+    /// Callers (e.g. `UiSession::apply_envelope`) must stage on a clone before invoking.
+    pub(crate) fn apply_update_in_place(
+        &mut self,
+        update: UiUpdate,
+        single_entry_ignore_missing: bool,
+    ) -> Result<ApplyResult, UiTxError> {
         match update {
             UiUpdate::Replace { doc } => {
                 // Carry `next_key` strictly forward so keyed UI renderers never confuse
@@ -585,10 +608,9 @@ impl UiModel {
 
                 match mode {
                     BatchMode::Atomic => {
-                        let mut staged = self.clone();
                         let mut total_res = ApplyResult::empty();
                         for op in ops {
-                            match staged.apply_single_op(op, &mut total_res) {
+                            match self.apply_single_op(op, &mut total_res) {
                                 Ok(()) => {}
                                 Err(UiTxError::MissingTarget(id))
                                     if single_entry_ignore_missing =>
@@ -599,7 +621,6 @@ impl UiModel {
                                 Err(err) => return Err(err),
                             }
                         }
-                        *self = staged;
                         Ok(total_res)
                     }
                     BatchMode::BestEffort => {
@@ -719,6 +740,12 @@ impl UiModel {
             }
             UiOp::PopView => {
                 res.effects.push(UiModelEffect::PopView);
+                Ok(())
+            }
+            UiOp::PopAndReplace { doc } => {
+                let sanitized = doc.sanitize().map_err(UiTxError::BudgetExceeded)?;
+                res.effects
+                    .push(UiModelEffect::PopAndReplace(Box::new(sanitized)));
                 Ok(())
             }
             UiOp::Close => {
@@ -949,7 +976,10 @@ impl UiModel {
                 }
             }
             CardNode::Button {
-                label, disabled, ..
+                label,
+                variant,
+                disabled,
+                ..
             } => {
                 match patch.label {
                     PatchField::Absent => {}
@@ -959,8 +989,47 @@ impl UiModel {
                         *label = Some(l);
                     }
                 }
+                match patch.variant {
+                    PatchField::Absent => {}
+                    PatchField::Clear => *variant = None,
+                    PatchField::Set(mut v) => {
+                        clamp_text(&mut v);
+                        *variant = Some(v);
+                    }
+                }
                 if let Some(d) = patch.disabled {
                     *disabled = d;
+                }
+            }
+            CardNode::Menu {
+                label,
+                variant,
+                disabled,
+                items,
+                ..
+            } => {
+                match patch.label {
+                    PatchField::Absent => {}
+                    PatchField::Clear => *label = None,
+                    PatchField::Set(mut l) => {
+                        clamp_text(&mut l);
+                        *label = Some(l);
+                    }
+                }
+                match patch.variant {
+                    PatchField::Absent => {}
+                    PatchField::Clear => *variant = None,
+                    PatchField::Set(mut v) => {
+                        clamp_text(&mut v);
+                        *variant = Some(v);
+                    }
+                }
+                if let Some(d) = patch.disabled {
+                    *disabled = d;
+                }
+                if let Some(mut next_items) = patch.items {
+                    sanitize_menu_items(&mut next_items);
+                    *items = next_items;
                 }
             }
             CardNode::Image {
@@ -1940,15 +2009,50 @@ fn v1_patch_node_recursive(node: &mut CardNode, target_id: &str, patch: &CardNod
                 return patch.hidden.is_some();
             }
             CardNode::Button {
-                label, disabled, ..
+                label,
+                variant,
+                disabled,
+                ..
             } => {
                 let mut hit = patch.hidden.is_some() || patch.style.is_some();
                 if let Some(l) = &patch.label {
                     *label = Some(l.clone());
                     hit = true;
                 }
+                if let Some(v) = &patch.variant {
+                    *variant = Some(v.clone());
+                    hit = true;
+                }
                 if let Some(d) = patch.disabled {
                     *disabled = d;
+                    hit = true;
+                }
+                return hit;
+            }
+            CardNode::Menu {
+                label,
+                variant,
+                disabled,
+                items,
+                ..
+            } => {
+                let mut hit = patch.hidden.is_some() || patch.style.is_some();
+                if let Some(l) = &patch.label {
+                    *label = Some(l.clone());
+                    hit = true;
+                }
+                if let Some(v) = &patch.variant {
+                    *variant = Some(v.clone());
+                    hit = true;
+                }
+                if let Some(d) = patch.disabled {
+                    *disabled = d;
+                    hit = true;
+                }
+                if let Some(next_items) = &patch.items {
+                    let mut clean = next_items.clone();
+                    sanitize_menu_items(&mut clean);
+                    *items = clean;
                     hit = true;
                 }
                 return hit;
