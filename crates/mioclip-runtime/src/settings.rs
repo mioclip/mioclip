@@ -1586,6 +1586,12 @@ pub fn storage_dir() -> Option<PathBuf> {
     local_dir().map(|dir| dir.join("storage"))
 }
 
+/// Directory for per-extension OS-encrypted secrets (`mioclip.storage.secret`),
+/// excluded from cloud sync and cache clearing.
+pub fn secret_storage_dir() -> Option<PathBuf> {
+    local_dir().map(|dir| dir.join("secret_storage"))
+}
+
 /// Directory for per-extension syncable JSON state (`mioclip.storage.sync`),
 /// included in backups and cloud sync.
 pub fn sync_storage_dir() -> Option<PathBuf> {

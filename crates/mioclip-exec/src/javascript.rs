@@ -9,7 +9,7 @@ use std::process::Command;
 use std::rc::Rc;
 use std::sync::{
     Arc,
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::time::{Duration, Instant};
 
@@ -600,6 +600,70 @@ pub(crate) fn build_modifiers_json(inv: &Invocation<'_>) -> serde_json::Value {
 }
 
 const MAX_STREAM_BODY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_DOWNLOAD_BYTES: usize = 20 * 1024 * 1024;
+const MAX_DOWNLOAD_BATCH_TASKS: usize = 32;
+const DEFAULT_DOWNLOAD_CONCURRENCY: usize = 4;
+const MAX_DOWNLOAD_CONCURRENCY: usize = 8;
+const MAX_ASYNC_CONCURRENCY: usize = 8;
+static NEXT_DOWNLOAD_TMP_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+struct AsyncSemaphore {
+    active: std::sync::Mutex<usize>,
+    cvar: std::sync::Condvar,
+    limit: usize,
+}
+
+struct AsyncSemaphorePermit<'a>(&'a AsyncSemaphore);
+
+impl Drop for AsyncSemaphorePermit<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut n) = self.0.active.lock() {
+            *n = n.saturating_sub(1);
+            self.0.cvar.notify_one();
+        }
+    }
+}
+
+impl AsyncSemaphore {
+    fn new(limit: usize) -> Self {
+        Self {
+            active: std::sync::Mutex::new(0),
+            cvar: std::sync::Condvar::new(),
+            limit: limit.max(1),
+        }
+    }
+
+    fn acquire(&self, cancel_flags: &[Arc<AtomicBool>]) -> Option<AsyncSemaphorePermit<'_>> {
+        let mut active = self.active.lock().ok()?;
+        loop {
+            if cancel_flags.iter().any(|f| f.load(Ordering::Acquire)) {
+                return None;
+            }
+            if *active < self.limit {
+                *active += 1;
+                return Some(AsyncSemaphorePermit(self));
+            }
+            let (guard, _) = self.cvar.wait_timeout(active, HTTP_CANCEL_POLL).ok()?;
+            active = guard;
+        }
+    }
+}
+
+enum AsyncTaskResult {
+    Fetch(u64, serde_json::Value),
+    Download(u64, serde_json::Value),
+    Sleep(u64),
+}
+
+struct DownloadResult {
+    status: u16,
+    status_text: String,
+    ok: bool,
+    path: String,
+    bytes: u64,
+    content_type: String,
+    cached: bool,
+}
 
 struct ParsedFetchOpts {
     method: String,
@@ -687,6 +751,25 @@ fn run_cancellable_http<T: Send + 'static>(
     }
 }
 
+fn execute_single_fetch(
+    url: &str,
+    opts: &ParsedFetchOpts,
+    effective_timeout: Duration,
+) -> Result<(u16, String, bool, String), String> {
+    let req = build_http_request(url, opts)?;
+    let agent = crate::http::agent(effective_timeout, false);
+    let mut resp = agent.run(req).map_err(|e| e.to_string())?;
+    let status = resp.status();
+    let status_u16 = status.as_u16();
+    let status_text = status.canonical_reason().unwrap_or_default().to_string();
+    let is_ok = status.is_success();
+    let body = resp
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| e.to_string())?;
+    Ok((status_u16, status_text, is_ok, body))
+}
+
 fn run_http_request_body(
     url: &str,
     opts: ParsedFetchOpts,
@@ -712,20 +795,8 @@ fn run_http_request_body(
     }
     tracing::info!(url = %log_url, method = %opts.method, timeout_ms = effective_timeout.as_millis(), "executing fetch from JS");
 
-    let req = build_http_request(url, &opts)?;
-    run_cancellable_http(move || {
-        let agent = crate::http::agent(effective_timeout, false);
-        let mut resp = agent.run(req).map_err(|e| e.to_string())?;
-        let status = resp.status();
-        let status_u16 = status.as_u16();
-        let status_text = status.canonical_reason().unwrap_or_default().to_string();
-        let is_ok = status.is_success();
-        let body = resp
-            .body_mut()
-            .read_to_string()
-            .map_err(|e| e.to_string())?;
-        Ok((status_u16, status_text, is_ok, body))
-    })
+    let url_owned = url.to_owned();
+    run_cancellable_http(move || execute_single_fetch(&url_owned, &opts, effective_timeout))
 }
 
 fn run_http_stream_open(
@@ -770,6 +841,184 @@ fn run_http_stream_open(
         agent.run(req).map_err(|e| e.to_string())
     })?;
     Ok((resp, idle_timeout))
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_DATA_DIR_QUOTA_OVERRIDE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+fn current_data_dir_quota() -> Option<(std::path::PathBuf, u64)> {
+    let (root, ext_id) = crate::current_data_dir_target()?;
+    let dir = crate::storage::extension_data_dir(&root, &ext_id);
+    #[cfg(test)]
+    let limit = TEST_DATA_DIR_QUOTA_OVERRIDE
+        .with(|c| c.get())
+        .unwrap_or(crate::storage::MAX_DATA_DIR_BYTES);
+    #[cfg(not(test))]
+    let limit = crate::storage::MAX_DATA_DIR_BYTES;
+    Some((dir, limit))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_single_download(
+    url: &str,
+    dest_raw: &str,
+    fetch_opts: &ParsedFetchOpts,
+    overwrite: bool,
+    max_bytes: usize,
+    effective_timeout: Duration,
+    cancel_flags: &[Arc<AtomicBool>],
+    data_dir_quota: Option<&(std::path::PathBuf, u64)>,
+) -> Result<DownloadResult, String> {
+    use std::io::{Read as _, Write as _};
+
+    let trimmed_url = url.trim();
+    let low_url = trimmed_url.to_ascii_lowercase();
+    if !low_url.starts_with("http://") && !low_url.starts_with("https://") {
+        return Err("download url must start with http:// or https://".into());
+    }
+    let dest_path = crate::fs_ops::resolve_path(dest_raw)?;
+    crate::fs_ops::guard_not_protected_secret_path(&dest_path)?;
+    if dest_path.is_dir() {
+        return Err("download destination path is a directory".into());
+    }
+    let dest_str = dest_path.to_string_lossy().into_owned();
+
+    if !overwrite
+        && let Ok(meta) = std::fs::metadata(&dest_path)
+        && meta.is_file()
+        && meta.len() > 0
+    {
+        return Ok(DownloadResult {
+            status: 0,
+            status_text: "Cached".into(),
+            ok: true,
+            path: dest_str,
+            bytes: meta.len(),
+            content_type: String::new(),
+            cached: true,
+        });
+    }
+
+    let quota_cap = if let Some((data_dir, max_total_bytes)) = data_dir_quota
+        && crate::storage::path_is_inside_dir(&dest_path, data_dir)
+    {
+        let existing_dir_bytes = crate::storage::dir_size_bytes(data_dir);
+        let existing_file_bytes = std::fs::metadata(&dest_path)
+            .ok()
+            .filter(|m| m.is_file())
+            .map_or(0, |m| m.len());
+        let base_used = existing_dir_bytes.saturating_sub(existing_file_bytes);
+        if base_used >= *max_total_bytes {
+            return Err(format!(
+                "extension dataDir quota exceeded ({max_total_bytes} bytes limit)"
+            ));
+        }
+        Some((max_total_bytes.saturating_sub(base_used), *max_total_bytes))
+    } else {
+        None
+    };
+
+    if cancel_flags.iter().any(|f| f.load(Ordering::Acquire)) {
+        return Err("Request cancelled".into());
+    }
+
+    let req = build_http_request(trimmed_url, fetch_opts)?;
+    let agent = crate::http::agent(effective_timeout, false);
+    let mut resp = agent.run(req).map_err(|e| e.to_string())?;
+    let status = resp.status();
+    let status_u16 = status.as_u16();
+    let status_text = status.canonical_reason().unwrap_or_default().to_string();
+    let is_ok = status.is_success();
+    let content_type = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_owned();
+    if !is_ok {
+        return Ok(DownloadResult {
+            status: status_u16,
+            status_text,
+            ok: false,
+            path: dest_str,
+            bytes: 0,
+            content_type,
+            cached: false,
+        });
+    }
+
+    crate::fs_ops::ensure_parent_dir(&dest_path)?;
+    let file_name = dest_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| "invalid download destination file name".to_owned())?;
+    let seq = NEXT_DOWNLOAD_TMP_ID.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(".{file_name}.mioclip-dl-{}-{seq}", std::process::id());
+    let tmp_path = dest_path.with_file_name(tmp_name);
+
+    let write_res: Result<u64, String> = (|| {
+        let mut tmp_file = std::fs::File::create(&tmp_path)
+            .map_err(|e| format!("failed to create temp download file: {e}"))?;
+        let mut reader = resp.body_mut().as_reader();
+        let mut buf = [0u8; 16 * 1024];
+        let mut written = 0usize;
+        loop {
+            if cancel_flags.iter().any(|f| f.load(Ordering::Acquire)) {
+                return Err("Request cancelled".into());
+            }
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    written = written.saturating_add(n);
+                    if written > max_bytes {
+                        return Err(format!("download exceeds {max_bytes} bytes limit"));
+                    }
+                    if let Some((rem, total_limit)) = quota_cap
+                        && (written as u64) > rem
+                    {
+                        return Err(format!(
+                            "extension dataDir quota exceeded ({total_limit} bytes limit)"
+                        ));
+                    }
+                    tmp_file
+                        .write_all(&buf[..n])
+                        .map_err(|e| format!("failed to write download file: {e}"))?;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(format!("download read failed: {e}")),
+            }
+        }
+        tmp_file
+            .flush()
+            .map_err(|e| format!("failed to flush download file: {e}"))?;
+        drop(tmp_file);
+        Ok(written as u64)
+    })();
+
+    let bytes = match write_res {
+        Ok(n) => n,
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+    };
+
+    if let Err(e) = std::fs::rename(&tmp_path, &dest_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("failed to move downloaded file into place: {e}"));
+    }
+
+    Ok(DownloadResult {
+        status: status_u16,
+        status_text,
+        ok: true,
+        path: dest_str,
+        bytes,
+        content_type,
+        cached: false,
+    })
 }
 
 fn drain_valid_utf8(pending: &mut Vec<u8>, flush: bool) -> String {
@@ -916,7 +1165,15 @@ pub(super) fn run_outcome(
             .set("__mioclip_native_press_key", press_key_fn)
             .map_err(|e| ExecError::JavaScript(e.to_string()))?;
 
-        // 3. Native sleep (clamped to remaining deadline, abortable via cancel flag)
+        // Per-invocation lightweight async task loop state (no Tokio dependency, max 8 concurrent).
+        let (async_tx, async_rx) = std::sync::mpsc::channel::<AsyncTaskResult>();
+        let pending_async = Rc::new(RefCell::new(0usize));
+        let next_async_id = Rc::new(std::cell::Cell::new(1u64));
+        let async_cancel = Arc::new(AtomicBool::new(false));
+        let async_sem = Arc::new(AsyncSemaphore::new(MAX_ASYNC_CONCURRENCY));
+        let ext_cancel = crate::current_cancel_flag();
+
+        // 3. Native sleep (sync for PopClip mioclip.sleep/wait; async Promise for globalThis.sleep)
         let sleep_deadline = Arc::clone(&deadline_ms);
         let sleep_fn = Function::new(ctx.clone(), move |ms: u64| {
             let now = Instant::now();
@@ -937,6 +1194,316 @@ pub(super) fn run_outcome(
         .map_err(|e| ExecError::JavaScript(e.to_string()))?;
         globals
             .set("__mioclip_native_sleep", sleep_fn)
+            .map_err(|e| ExecError::JavaScript(e.to_string()))?;
+
+        let sleep_async_tx = async_tx.clone();
+        let sleep_async_pending = Rc::clone(&pending_async);
+        let sleep_async_next = Rc::clone(&next_async_id);
+        let sleep_async_cancel = Arc::clone(&async_cancel);
+        let sleep_async_ext = ext_cancel.clone();
+        let sleep_async_deadline = Arc::clone(&deadline_ms);
+        let sleep_async_fn = Function::new(ctx.clone(), move |ms: u64| -> f64 {
+            let id = sleep_async_next.get();
+            sleep_async_next.set(id + 1);
+            *sleep_async_pending.borrow_mut() += 1;
+
+            let elapsed = started.elapsed();
+            let remaining = MAX_TOTAL_SCRIPT_TIMEOUT.saturating_sub(elapsed);
+            let wait_dur = Duration::from_millis(ms).min(remaining);
+            let sleep_end_ms = (elapsed + wait_dur + Duration::from_secs(2))
+                .min(MAX_TOTAL_SCRIPT_TIMEOUT)
+                .as_millis() as u64;
+            sleep_async_deadline.fetch_max(sleep_end_ms, Ordering::Relaxed);
+
+            let tx_w = sleep_async_tx.clone();
+            let ac_w = Arc::clone(&sleep_async_cancel);
+            let ec_w = sleep_async_ext.clone();
+            std::thread::spawn(move || {
+                let target_end = Instant::now() + wait_dur;
+                loop {
+                    if ac_w.load(Ordering::Acquire)
+                        || ec_w.as_ref().is_some_and(|f| f.load(Ordering::Acquire))
+                    {
+                        break;
+                    }
+                    let cur = Instant::now();
+                    if cur >= target_end {
+                        break;
+                    }
+                    std::thread::sleep((target_end - cur).min(Duration::from_millis(25)));
+                }
+                let _ = tx_w.send(AsyncTaskResult::Sleep(id));
+            });
+            id as f64
+        })
+        .map_err(|e| ExecError::JavaScript(e.to_string()))?;
+        globals
+            .set("__mioclip_native_sleep_async", sleep_async_fn)
+            .map_err(|e| ExecError::JavaScript(e.to_string()))?;
+
+        // Async fetch launcher (returns task id; resolved via event-loop pump)
+        let fa_tx = async_tx.clone();
+        let fa_pending = Rc::clone(&pending_async);
+        let fa_next = Rc::clone(&next_async_id);
+        let fa_cancel = Arc::clone(&async_cancel);
+        let fa_ext = ext_cancel.clone();
+        let fa_sem = Arc::clone(&async_sem);
+        let fa_deadline = Arc::clone(&deadline_ms);
+        let fa_log_scope = js_log_scope.clone();
+        let fetch_async_fn = Function::new(
+            ctx.clone(),
+            move |url: String, opts_json: String| -> f64 {
+                let id = fa_next.get();
+                fa_next.set(id + 1);
+                *fa_pending.borrow_mut() += 1;
+
+                if started.elapsed() >= MAX_TOTAL_SCRIPT_TIMEOUT {
+                    let _ = fa_tx.send(AsyncTaskResult::Fetch(
+                        id,
+                        serde_json::json!({
+                            "status": 504,
+                            "statusText": "Gateway Timeout",
+                            "ok": false,
+                            "body": "",
+                            "error": "Execution deadline exceeded before request could start"
+                        }),
+                    ));
+                    return id as f64;
+                }
+
+                let fetch_opts = parse_fetch_opts(&opts_json);
+                let elapsed = started.elapsed();
+                let total_remaining = MAX_TOTAL_SCRIPT_TIMEOUT
+                    .saturating_sub(elapsed)
+                    .max(Duration::from_millis(1));
+                let effective_timeout = Duration::from_millis(
+                    fetch_opts
+                        .timeout_ms
+                        .clamp(1, MAX_FETCH_TIMEOUT.as_millis() as u64),
+                )
+                .min(total_remaining);
+                let fetch_deadline_ms = (elapsed + effective_timeout + Duration::from_secs(5))
+                    .min(MAX_TOTAL_SCRIPT_TIMEOUT)
+                    .as_millis() as u64;
+                fa_deadline.fetch_max(fetch_deadline_ms, Ordering::Relaxed);
+                let log_url = url.split('?').next().unwrap_or(&url).to_owned();
+                if log_url.starts_with("http://127.0.0.1")
+                    || log_url.starts_with("http://localhost")
+                {
+                    allow_foreground_process();
+                }
+                tracing::info!(
+                    url = %log_url,
+                    method = %fetch_opts.method,
+                    timeout_ms = effective_timeout.as_millis(),
+                    "executing async fetch from JS"
+                );
+
+                let tx_w = fa_tx.clone();
+                let sem_w = Arc::clone(&fa_sem);
+                let ac_w = Arc::clone(&fa_cancel);
+                let ec_w = fa_ext.clone();
+                let log_scope_w = fa_log_scope.clone();
+                std::thread::spawn(move || {
+                    let mut cancel_flags = vec![ac_w];
+                    if let Some(ec) = ec_w {
+                        cancel_flags.push(ec);
+                    }
+                    let Some(_permit) = sem_w.acquire(&cancel_flags) else {
+                        let _ = tx_w.send(AsyncTaskResult::Fetch(
+                            id,
+                            serde_json::json!({
+                                "status": 0,
+                                "statusText": "Request cancelled",
+                                "ok": false,
+                                "body": "",
+                                "error": "Request cancelled"
+                            }),
+                        ));
+                        return;
+                    };
+                    let val = match execute_single_fetch(&url, &fetch_opts, effective_timeout) {
+                        Ok((status_u16, status_text, is_ok, body)) => {
+                            tracing::info!(url = %log_url, status = status_u16, body_len = body.len(), "async fetch response received");
+                            serde_json::json!({
+                                "status": status_u16,
+                                "statusText": status_text,
+                                "ok": is_ok,
+                                "body": body
+                            })
+                        }
+                        Err(e) => {
+                            tracing::warn!(url = %log_url, error = %e, "async fetch transport error");
+                            mioclip_core::diag_log::warn(
+                                &log_scope_w,
+                                &format!("fetch failed ({log_url}): {e}"),
+                            );
+                            serde_json::json!({
+                                "status": 500,
+                                "statusText": e,
+                                "ok": false,
+                                "body": "",
+                                "error": e
+                            })
+                        }
+                    };
+                    let _ = tx_w.send(AsyncTaskResult::Fetch(id, val));
+                });
+                id as f64
+            },
+        )
+        .map_err(|e| ExecError::JavaScript(e.to_string()))?;
+        globals
+            .set("__mioclip_native_fetch_async", fetch_async_fn)
+            .map_err(|e| ExecError::JavaScript(e.to_string()))?;
+
+        // Async download launcher (returns task id; resolved via event-loop pump)
+        let da_tx = async_tx.clone();
+        let da_pending = Rc::clone(&pending_async);
+        let da_next = Rc::clone(&next_async_id);
+        let da_cancel = Arc::clone(&async_cancel);
+        let da_ext = ext_cancel.clone();
+        let da_sem = Arc::clone(&async_sem);
+        let da_deadline = Arc::clone(&deadline_ms);
+        let da_log_scope = js_log_scope.clone();
+        let download_async_fn = Function::new(
+            ctx.clone(),
+            move |url: String, dest_path: String, opts_json: String| -> f64 {
+                let id = da_next.get();
+                da_next.set(id + 1);
+                *da_pending.borrow_mut() += 1;
+
+                if started.elapsed() >= MAX_TOTAL_SCRIPT_TIMEOUT {
+                    let _ = da_tx.send(AsyncTaskResult::Download(
+                        id,
+                        serde_json::json!({
+                            "status": 504,
+                            "statusText": "Gateway Timeout",
+                            "ok": false,
+                            "path": "",
+                            "bytes": 0,
+                            "contentType": "",
+                            "cached": false,
+                            "error": "Execution deadline exceeded before download could start"
+                        }),
+                    ));
+                    return id as f64;
+                }
+
+                let opts_val: serde_json::Value =
+                    serde_json::from_str(&opts_json).unwrap_or(serde_json::Value::Null);
+                let fetch_opts = parse_fetch_opts(&opts_json);
+                let overwrite = opts_val
+                    .get("overwrite")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let max_bytes = opts_val
+                    .get("maxBytes")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| (n as usize).clamp(1, MAX_DOWNLOAD_BYTES))
+                    .unwrap_or(MAX_DOWNLOAD_BYTES);
+                let elapsed = started.elapsed();
+                let total_remaining = MAX_TOTAL_SCRIPT_TIMEOUT
+                    .saturating_sub(elapsed)
+                    .max(Duration::from_millis(1));
+                let effective_timeout = Duration::from_millis(
+                    fetch_opts
+                        .timeout_ms
+                        .clamp(1, MAX_FETCH_TIMEOUT.as_millis() as u64),
+                )
+                .min(total_remaining);
+                let fetch_deadline_ms = (elapsed + effective_timeout + Duration::from_secs(5))
+                    .min(MAX_TOTAL_SCRIPT_TIMEOUT)
+                    .as_millis() as u64;
+                da_deadline.fetch_max(fetch_deadline_ms, Ordering::Relaxed);
+                let log_url = url.split('?').next().unwrap_or(&url).to_owned();
+                if log_url.starts_with("http://127.0.0.1")
+                    || log_url.starts_with("http://localhost")
+                {
+                    allow_foreground_process();
+                }
+
+                let tx_w = da_tx.clone();
+                let sem_w = Arc::clone(&da_sem);
+                let ac_w = Arc::clone(&da_cancel);
+                let ec_w = da_ext.clone();
+                let log_scope_w = da_log_scope.clone();
+                let data_dir_quota = current_data_dir_quota();
+                std::thread::spawn(move || {
+                    let mut cancel_flags = vec![ac_w];
+                    if let Some(ec) = ec_w {
+                        cancel_flags.push(ec);
+                    }
+                    let Some(_permit) = sem_w.acquire(&cancel_flags) else {
+                        let _ = tx_w.send(AsyncTaskResult::Download(
+                            id,
+                            serde_json::json!({
+                                "status": 0,
+                                "statusText": "Request cancelled",
+                                "ok": false,
+                                "path": "",
+                                "bytes": 0,
+                                "contentType": "",
+                                "cached": false,
+                                "error": "Request cancelled"
+                            }),
+                        ));
+                        return;
+                    };
+                    let val = match execute_single_download(
+                        &url,
+                        &dest_path,
+                        &fetch_opts,
+                        overwrite,
+                        max_bytes,
+                        effective_timeout,
+                        &cancel_flags,
+                        data_dir_quota.as_ref(),
+                    ) {
+                        Ok(r) => {
+                            tracing::info!(
+                                url = %log_url,
+                                status = r.status,
+                                bytes = r.bytes,
+                                cached = r.cached,
+                                "async download completed"
+                            );
+                            serde_json::json!({
+                                "status": r.status,
+                                "statusText": r.status_text,
+                                "ok": r.ok,
+                                "path": r.path,
+                                "bytes": r.bytes,
+                                "contentType": r.content_type,
+                                "cached": r.cached
+                            })
+                        }
+                        Err(e) => {
+                            tracing::warn!(url = %log_url, error = %e, "async download error");
+                            mioclip_core::diag_log::warn(
+                                &log_scope_w,
+                                &format!("download failed ({log_url}): {e}"),
+                            );
+                            serde_json::json!({
+                                "status": 500,
+                                "statusText": e,
+                                "ok": false,
+                                "path": "",
+                                "bytes": 0,
+                                "contentType": "",
+                                "cached": false,
+                                "error": e
+                            })
+                        }
+                    };
+                    let _ = tx_w.send(AsyncTaskResult::Download(id, val));
+                });
+                id as f64
+            },
+        )
+        .map_err(|e| ExecError::JavaScript(e.to_string()))?;
+        globals
+            .set("__mioclip_native_download_async", download_async_fn)
             .map_err(|e| ExecError::JavaScript(e.to_string()))?;
 
         // 4. Native clipboard write & read
@@ -1575,6 +2142,263 @@ pub(super) fn run_outcome(
             .set("__mioclip_native_fetch_all", fetch_all_fn)
             .map_err(|e| ExecError::JavaScript(e.to_string()))?;
 
+        // 7a3. Native concurrent multi-file binary download with configurable worker pool (1..=8)
+        let dl_all_deadline = Arc::clone(&deadline_ms);
+        let dl_all_log_scope = js_log_scope.clone();
+        let download_all_fn = Function::new(
+            ctx.clone(),
+            move |tasks_json: String, opts_json: String, on_result: Function<'_>| -> String {
+                #[derive(serde::Deserialize)]
+                struct BatchDownloadTask {
+                    url: String,
+                    #[serde(alias = "dest", alias = "destPath")]
+                    path: String,
+                    #[serde(default)]
+                    method: Option<String>,
+                    #[serde(default)]
+                    headers: Option<std::collections::HashMap<String, String>>,
+                    #[serde(default)]
+                    body: Option<String>,
+                    #[serde(default)]
+                    timeout: Option<u64>,
+                    #[serde(default, rename = "maxBytes")]
+                    max_bytes: Option<u64>,
+                    #[serde(default)]
+                    overwrite: Option<bool>,
+                }
+
+                let tasks: Vec<BatchDownloadTask> = match serde_json::from_str(&tasks_json) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return serde_json::json!([{
+                            "status": 0,
+                            "statusText": "",
+                            "ok": false,
+                            "path": "",
+                            "bytes": 0,
+                            "contentType": "",
+                            "cached": false,
+                            "error": e.to_string()
+                        }])
+                        .to_string();
+                    }
+                };
+                if tasks.is_empty() {
+                    return "[]".into();
+                }
+
+                let opts_val: serde_json::Value =
+                    serde_json::from_str(&opts_json).unwrap_or(serde_json::Value::Null);
+                let concurrency = opts_val
+                    .get("concurrency")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| (n as usize).clamp(1, MAX_DOWNLOAD_CONCURRENCY))
+                    .unwrap_or(DEFAULT_DOWNLOAD_CONCURRENCY);
+                let default_overwrite = opts_val
+                    .get("overwrite")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let default_timeout_ms = opts_val
+                    .get("timeout")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(DEFAULT_FETCH_TIMEOUT_MS);
+                let default_max_bytes = opts_val
+                    .get("maxBytes")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| (n as usize).clamp(1, MAX_DOWNLOAD_BYTES))
+                    .unwrap_or(MAX_DOWNLOAD_BYTES);
+                let mut default_headers = std::collections::HashMap::<String, String>::new();
+                if let Some(h_obj) = opts_val.get("headers").and_then(|v| v.as_object()) {
+                    for (k, v) in h_obj {
+                        if let Some(vs) = v.as_str() {
+                            default_headers.insert(k.clone(), vs.to_owned());
+                        }
+                    }
+                }
+
+                let capped: Vec<(usize, BatchDownloadTask)> = tasks
+                    .into_iter()
+                    .take(MAX_DOWNLOAD_BATCH_TASKS)
+                    .enumerate()
+                    .collect();
+                let total = capped.len();
+                let has_localhost = capped.iter().any(|(_, t)| {
+                    let u = t.url.trim();
+                    u.starts_with("http://127.0.0.1") || u.starts_with("http://localhost")
+                });
+                if has_localhost {
+                    allow_foreground_process();
+                }
+
+                let elapsed = started.elapsed();
+                let total_remaining = MAX_TOTAL_SCRIPT_TIMEOUT
+                    .saturating_sub(elapsed)
+                    .max(Duration::from_millis(1));
+                let init_deadline_ms = (elapsed
+                    + Duration::from_millis(
+                        default_timeout_ms.clamp(1, MAX_FETCH_TIMEOUT.as_millis() as u64),
+                    )
+                    .min(total_remaining)
+                    + Duration::from_secs(5))
+                .min(MAX_TOTAL_SCRIPT_TIMEOUT)
+                .as_millis() as u64;
+                dl_all_deadline.fetch_max(init_deadline_ms, Ordering::Relaxed);
+
+                let queue = Arc::new(std::sync::Mutex::new(
+                    std::collections::VecDeque::from(capped),
+                ));
+                let batch_cancel = Arc::new(AtomicBool::new(false));
+                let ext_cancel = crate::current_cancel_flag();
+                let data_dir_quota = current_data_dir_quota();
+                let (tx, rx) = std::sync::mpsc::channel::<(usize, serde_json::Value)>();
+                let worker_count = concurrency.min(total);
+                let mut handles = Vec::with_capacity(worker_count);
+
+                for _ in 0..worker_count {
+                    let q_w = Arc::clone(&queue);
+                    let tx_w = tx.clone();
+                    let batch_c_w = Arc::clone(&batch_cancel);
+                    let ext_c_w = ext_cancel.clone();
+                    let def_headers_w = default_headers.clone();
+                    let quota_w = data_dir_quota.clone();
+                    handles.push(std::thread::spawn(move || {
+                        let mut cancel_flags = vec![batch_c_w];
+                        if let Some(ec) = ext_c_w {
+                            cancel_flags.push(ec);
+                        }
+                        loop {
+                            if cancel_flags.iter().any(|f| f.load(Ordering::Acquire)) {
+                                break;
+                            }
+                            let next = q_w.lock().ok().and_then(|mut q| q.pop_front());
+                            let Some((idx, task)) = next else {
+                                break;
+                            };
+                            let mut merged = def_headers_w.clone();
+                            if let Some(th) = task.headers {
+                                for (k, v) in th {
+                                    merged.insert(k, v);
+                                }
+                            }
+                            let fetch_opts = ParsedFetchOpts {
+                                method: task
+                                    .method
+                                    .as_deref()
+                                    .unwrap_or("GET")
+                                    .to_ascii_uppercase(),
+                                body: task.body,
+                                headers: merged.into_iter().collect(),
+                                timeout_ms: task.timeout.unwrap_or(default_timeout_ms),
+                                idle_timeout_ms: None,
+                            };
+                            let eff_timeout = Duration::from_millis(
+                                fetch_opts
+                                    .timeout_ms
+                                    .clamp(1, MAX_FETCH_TIMEOUT.as_millis() as u64),
+                            )
+                            .min(total_remaining);
+                            let overwrite = task.overwrite.unwrap_or(default_overwrite);
+                            let max_bytes = task
+                                .max_bytes
+                                .map(|n| (n as usize).clamp(1, MAX_DOWNLOAD_BYTES))
+                                .unwrap_or(default_max_bytes);
+                            let val = match execute_single_download(
+                                &task.url,
+                                &task.path,
+                                &fetch_opts,
+                                overwrite,
+                                max_bytes,
+                                eff_timeout,
+                                &cancel_flags,
+                                quota_w.as_ref(),
+                            ) {
+                                Ok(r) => serde_json::json!({
+                                    "status": r.status,
+                                    "statusText": r.status_text,
+                                    "ok": r.ok,
+                                    "path": r.path,
+                                    "bytes": r.bytes,
+                                    "contentType": r.content_type,
+                                    "cached": r.cached
+                                }),
+                                Err(e) => serde_json::json!({
+                                    "status": 0,
+                                    "statusText": "",
+                                    "ok": false,
+                                    "path": "",
+                                    "bytes": 0,
+                                    "contentType": "",
+                                    "cached": false,
+                                    "error": e
+                                }),
+                            };
+                            if tx_w.send((idx, val)).is_err() {
+                                break;
+                            }
+                        }
+                    }));
+                }
+                drop(tx);
+
+                let mut ordered = vec![serde_json::Value::Null; total];
+                let mut received = 0usize;
+                while received < total {
+                    if crate::is_cancelled() || started.elapsed() >= MAX_TOTAL_SCRIPT_TIMEOUT {
+                        batch_cancel.store(true, Ordering::Release);
+                        break;
+                    }
+                    match rx.recv_timeout(HTTP_CANCEL_POLL) {
+                        Ok((idx, val)) => {
+                            received += 1;
+                            let step_deadline_ms = (started.elapsed() + SCRIPT_TIMEOUT)
+                                .min(MAX_TOTAL_SCRIPT_TIMEOUT)
+                                .as_millis() as u64;
+                            dl_all_deadline.fetch_max(step_deadline_ms, Ordering::Relaxed);
+                            if let Some(err) = val.get("error").and_then(|v| v.as_str()) {
+                                mioclip_core::diag_log::warn(
+                                    &dl_all_log_scope,
+                                    &format!("downloadAll item {idx} failed: {err}"),
+                                );
+                            }
+                            let val_str = val.to_string();
+                            ordered[idx] = val;
+                            let _ = on_result.call::<_, rquickjs::Value>((idx as i32, val_str));
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+                batch_cancel.store(true, Ordering::Release);
+                for h in handles {
+                    let _ = h.join();
+                }
+                let post_deadline_ms = (started.elapsed() + SCRIPT_TIMEOUT)
+                    .min(MAX_TOTAL_SCRIPT_TIMEOUT)
+                    .as_millis() as u64;
+                dl_all_deadline.store(post_deadline_ms, Ordering::Relaxed);
+
+                for slot in &mut ordered {
+                    if slot.is_null() {
+                        *slot = serde_json::json!({
+                            "status": 0,
+                            "statusText": "",
+                            "ok": false,
+                            "path": "",
+                            "bytes": 0,
+                            "contentType": "",
+                            "cached": false,
+                            "error": "Request cancelled"
+                        });
+                    }
+                }
+                serde_json::Value::Array(ordered).to_string()
+            },
+        )
+        .map_err(|e| ExecError::JavaScript(e.to_string()))?;
+        globals
+            .set("__mioclip_native_download_all", download_all_fn)
+            .map_err(|e| ExecError::JavaScript(e.to_string()))?;
+
         // 7b. Native fs (minimal cross-platform UTF-8 text I/O)
         let fs_exists_fn = Function::new(ctx.clone(), |path: String| -> String {
             match crate::fs_ops::exists(&path) {
@@ -1618,11 +2442,13 @@ pub(super) fn run_outcome(
             .set("__mioclip_native_fs_append_text", fs_append_fn)
             .map_err(|e| ExecError::JavaScript(e.to_string()))?;
 
-        // 7c. Native storage (per-extension local KV cache with optional TTL + syncable JSON store)
+        // 7c. Native storage (per-extension local KV cache with TTL + syncable JSON store + OS-encrypted secret store)
         type MemStorageMap = std::collections::BTreeMap<String, (serde_json::Value, Option<u64>)>;
         let mem_local: Rc<RefCell<MemStorageMap>> =
             Rc::new(RefCell::new(std::collections::BTreeMap::new()));
         let mem_sync: Rc<RefCell<MemStorageMap>> =
+            Rc::new(RefCell::new(std::collections::BTreeMap::new()));
+        let mem_secret: Rc<RefCell<MemStorageMap>> =
             Rc::new(RefCell::new(std::collections::BTreeMap::new()));
         let now_secs = || {
             std::time::SystemTime::now()
@@ -1630,28 +2456,33 @@ pub(super) fn run_outcome(
                 .unwrap_or_default()
                 .as_secs()
         };
-        let storage_target = |scope: &str| {
-            if scope == "sync" {
-                crate::current_sync_storage_target()
-            } else {
-                crate::current_storage_target()
-            }
+        let storage_target = |scope: &str| match scope {
+            "sync" => crate::current_sync_storage_target(),
+            "secret" => crate::current_secret_storage_target(),
+            _ => crate::current_storage_target(),
         };
         let mem_for = |scope: &str,
                        local: &Rc<RefCell<MemStorageMap>>,
-                       sync: &Rc<RefCell<MemStorageMap>>| {
-            if scope == "sync" {
-                Rc::clone(sync)
-            } else {
-                Rc::clone(local)
-            }
+                       sync: &Rc<RefCell<MemStorageMap>>,
+                       secret: &Rc<RefCell<MemStorageMap>>| match scope {
+            "sync" => Rc::clone(sync),
+            "secret" => Rc::clone(secret),
+            _ => Rc::clone(local),
         };
-        let (ml_get, ms_get) = (Rc::clone(&mem_local), Rc::clone(&mem_sync));
+        let (ml_get, ms_get, msec_get) = (
+            Rc::clone(&mem_local),
+            Rc::clone(&mem_sync),
+            Rc::clone(&mem_secret),
+        );
         let st_get_fn = Function::new(ctx.clone(), move |scope: String, key: String| -> String {
             let res = if let Some((dir, ext_id)) = storage_target(&scope) {
-                crate::storage::get(&dir, &ext_id, &key)
+                if scope == "secret" {
+                    crate::storage::secret_get(&dir, &ext_id, &key)
+                } else {
+                    crate::storage::get(&dir, &ext_id, &key)
+                }
             } else {
-                let target_mem = mem_for(&scope, &ml_get, &ms_get);
+                let target_mem = mem_for(&scope, &ml_get, &ms_get, &msec_get);
                 let mut map = target_mem.borrow_mut();
                 let now = now_secs();
                 map.retain(|_, (_, exp)| exp.is_none_or(|e| e > now));
@@ -1666,12 +2497,20 @@ pub(super) fn run_outcome(
             }
         })
         .map_err(|e| ExecError::JavaScript(e.to_string()))?;
-        let (ml_all, ms_all) = (Rc::clone(&mem_local), Rc::clone(&mem_sync));
+        let (ml_all, ms_all, msec_all) = (
+            Rc::clone(&mem_local),
+            Rc::clone(&mem_sync),
+            Rc::clone(&mem_secret),
+        );
         let st_get_all_fn = Function::new(ctx.clone(), move |scope: String| -> String {
             let res = if let Some((dir, ext_id)) = storage_target(&scope) {
-                crate::storage::get_all(&dir, &ext_id).map(serde_json::Value::Object)
+                if scope == "secret" {
+                    crate::storage::secret_get_all(&dir, &ext_id).map(serde_json::Value::Object)
+                } else {
+                    crate::storage::get_all(&dir, &ext_id).map(serde_json::Value::Object)
+                }
             } else {
-                let target_mem = mem_for(&scope, &ml_all, &ms_all);
+                let target_mem = mem_for(&scope, &ml_all, &ms_all, &msec_all);
                 let mut map = target_mem.borrow_mut();
                 let now = now_secs();
                 map.retain(|_, (_, exp)| exp.is_none_or(|e| e > now));
@@ -1687,7 +2526,11 @@ pub(super) fn run_outcome(
             }
         })
         .map_err(|e| ExecError::JavaScript(e.to_string()))?;
-        let (ml_set, ms_set) = (Rc::clone(&mem_local), Rc::clone(&mem_sync));
+        let (ml_set, ms_set, msec_set) = (
+            Rc::clone(&mem_local),
+            Rc::clone(&mem_sync),
+            Rc::clone(&mem_secret),
+        );
         let st_set_fn = Function::new(
             ctx.clone(),
             move |scope: String, key: String, value_json: String, ttl_secs: f64| -> String {
@@ -1698,15 +2541,19 @@ pub(super) fn run_outcome(
                             .to_string();
                     }
                 };
-                let ttl = if scope != "sync" && ttl_secs.is_finite() && ttl_secs >= 0.0 {
+                let ttl = if scope == "local" && ttl_secs.is_finite() && ttl_secs >= 0.0 {
                     Some(ttl_secs.floor() as u64)
                 } else {
                     None
                 };
                 let res = if let Some((dir, ext_id)) = storage_target(&scope) {
-                    crate::storage::set(&dir, &ext_id, &key, val, ttl)
+                    if scope == "secret" {
+                        crate::storage::secret_set(&dir, &ext_id, &key, val)
+                    } else {
+                        crate::storage::set(&dir, &ext_id, &key, val, ttl)
+                    }
                 } else {
-                    let target_mem = mem_for(&scope, &ml_set, &ms_set);
+                    let target_mem = mem_for(&scope, &ml_set, &ms_set, &msec_set);
                     let mut map = target_mem.borrow_mut();
                     if ttl == Some(0) {
                         map.remove(&key);
@@ -1722,7 +2569,11 @@ pub(super) fn run_outcome(
             },
         )
         .map_err(|e| ExecError::JavaScript(e.to_string()))?;
-        let (ml_sm, ms_sm) = (Rc::clone(&mem_local), Rc::clone(&mem_sync));
+        let (ml_sm, ms_sm, msec_sm) = (
+            Rc::clone(&mem_local),
+            Rc::clone(&mem_sync),
+            Rc::clone(&mem_secret),
+        );
         let st_set_many_fn = Function::new(
             ctx.clone(),
             move |scope: String, entries_json: String, ttl_secs: f64| -> String {
@@ -1741,15 +2592,19 @@ pub(super) fn run_outcome(
                                 .to_string();
                         }
                     };
-                let ttl = if scope != "sync" && ttl_secs.is_finite() && ttl_secs >= 0.0 {
+                let ttl = if scope == "local" && ttl_secs.is_finite() && ttl_secs >= 0.0 {
                     Some(ttl_secs.floor() as u64)
                 } else {
                     None
                 };
                 let res = if let Some((dir, ext_id)) = storage_target(&scope) {
-                    crate::storage::set_many(&dir, &ext_id, &entries, ttl)
+                    if scope == "secret" {
+                        crate::storage::secret_set_many(&dir, &ext_id, &entries)
+                    } else {
+                        crate::storage::set_many(&dir, &ext_id, &entries, ttl)
+                    }
                 } else {
-                    let target_mem = mem_for(&scope, &ml_sm, &ms_sm);
+                    let target_mem = mem_for(&scope, &ml_sm, &ms_sm, &msec_sm);
                     let mut map = target_mem.borrow_mut();
                     let exp = ttl.map(|s| now_secs().saturating_add(s));
                     for (k, v) in entries {
@@ -1768,12 +2623,20 @@ pub(super) fn run_outcome(
             },
         )
         .map_err(|e| ExecError::JavaScript(e.to_string()))?;
-        let (ml_rm, ms_rm) = (Rc::clone(&mem_local), Rc::clone(&mem_sync));
+        let (ml_rm, ms_rm, msec_rm) = (
+            Rc::clone(&mem_local),
+            Rc::clone(&mem_sync),
+            Rc::clone(&mem_secret),
+        );
         let st_rm_fn = Function::new(ctx.clone(), move |scope: String, key: String| -> String {
             let res = if let Some((dir, ext_id)) = storage_target(&scope) {
-                crate::storage::remove(&dir, &ext_id, &key)
+                if scope == "secret" {
+                    crate::storage::secret_remove(&dir, &ext_id, &key)
+                } else {
+                    crate::storage::remove(&dir, &ext_id, &key)
+                }
             } else {
-                let target_mem = mem_for(&scope, &ml_rm, &ms_rm);
+                let target_mem = mem_for(&scope, &ml_rm, &ms_rm, &msec_rm);
                 Ok(target_mem.borrow_mut().remove(&key).is_some())
             };
             match res {
@@ -1782,12 +2645,20 @@ pub(super) fn run_outcome(
             }
         })
         .map_err(|e| ExecError::JavaScript(e.to_string()))?;
-        let (ml_clr, ms_clr) = (Rc::clone(&mem_local), Rc::clone(&mem_sync));
+        let (ml_clr, ms_clr, msec_clr) = (
+            Rc::clone(&mem_local),
+            Rc::clone(&mem_sync),
+            Rc::clone(&mem_secret),
+        );
         let st_clr_fn = Function::new(ctx.clone(), move |scope: String| -> String {
             let res = if let Some((dir, ext_id)) = storage_target(&scope) {
-                crate::storage::clear(&dir, &ext_id)
+                if scope == "secret" {
+                    crate::storage::secret_clear(&dir, &ext_id)
+                } else {
+                    crate::storage::clear(&dir, &ext_id)
+                }
             } else {
-                let target_mem = mem_for(&scope, &ml_clr, &ms_clr);
+                let target_mem = mem_for(&scope, &ml_clr, &ms_clr, &msec_clr);
                 target_mem.borrow_mut().clear();
                 Ok(())
             };
@@ -1797,12 +2668,20 @@ pub(super) fn run_outcome(
             }
         })
         .map_err(|e| ExecError::JavaScript(e.to_string()))?;
-        let (ml_keys, ms_keys) = (Rc::clone(&mem_local), Rc::clone(&mem_sync));
+        let (ml_keys, ms_keys, msec_keys) = (
+            Rc::clone(&mem_local),
+            Rc::clone(&mem_sync),
+            Rc::clone(&mem_secret),
+        );
         let st_keys_fn = Function::new(ctx.clone(), move |scope: String| -> String {
             let res = if let Some((dir, ext_id)) = storage_target(&scope) {
-                crate::storage::keys(&dir, &ext_id)
+                if scope == "secret" {
+                    crate::storage::secret_keys(&dir, &ext_id)
+                } else {
+                    crate::storage::keys(&dir, &ext_id)
+                }
             } else {
-                let target_mem = mem_for(&scope, &ml_keys, &ms_keys);
+                let target_mem = mem_for(&scope, &ml_keys, &ms_keys, &msec_keys);
                 let mut map = target_mem.borrow_mut();
                 let now = now_secs();
                 map.retain(|_, (_, exp)| exp.is_none_or(|e| e > now));
@@ -2546,30 +3425,75 @@ globalThis.mioclip = {{
         }}
     }},
     storage: Object.assign(__mioclip_make_storage("local", true), {{
-        sync: __mioclip_make_storage("sync", false)
+        sync: __mioclip_make_storage("sync", false),
+        secret: __mioclip_make_storage("secret", false)
     }}),
     fetch: function(url, opts) {{
-        var rawRes;
         if (opts && typeof opts === "object" && typeof opts.onChunk === "function") {{
             var onChunk = opts.onChunk;
             var copy = Object.assign({{}}, opts);
             delete copy.onChunk;
-            rawRes = __mioclip_native_fetch_stream(String(url), JSON.stringify(copy), onChunk);
-        }} else {{
-            rawRes = __mioclip_native_fetch(String(url), JSON.stringify(opts || {{}}));
+            var rawRes = __mioclip_native_fetch_stream(String(url || ""), JSON.stringify(copy), onChunk);
+            var sres = JSON.parse(rawRes);
+            if (sres.error) {{
+                return Promise.reject(new Error(sres.error));
+            }}
+            return Promise.resolve({{
+                status: sres.status,
+                statusText: sres.statusText,
+                ok: sres.ok,
+                data: sres.body,
+                text: function() {{ return sres.body; }},
+                json: function() {{ return JSON.parse(sres.body); }}
+            }});
         }}
-        var res = JSON.parse(rawRes);
-        if (res.error) {{
-            throw new Error(res.error);
-        }}
-        return {{
-            status: res.status,
-            statusText: res.statusText,
-            ok: res.ok,
-            data: res.body,
-            text: function() {{ return res.body; }},
-            json: function() {{ return JSON.parse(res.body); }}
-        }};
+        return new Promise(function(resolve, reject) {{
+            var id = __mioclip_native_fetch_async(String(url || ""), JSON.stringify(opts || {{}}));
+            __mioclip_pending_tasks[id] = {{ resolve: resolve, reject: reject }};
+        }});
+    }},
+    download: function(url, destPath, opts) {{
+        return new Promise(function(resolve, reject) {{
+            var id = __mioclip_native_download_async(String(url || ""), String(destPath || ""), JSON.stringify(opts || {{}}));
+            __mioclip_pending_tasks[id] = {{ resolve: resolve, reject: reject }};
+        }});
+    }},
+    downloadAll: function(tasks, onEach, opts) {{
+        var cb = typeof onEach === "function" ? onEach : null;
+        var options = (opts && typeof opts === "object")
+            ? opts
+            : ((onEach && typeof onEach === "object" && !cb) ? onEach : {{}});
+        var raw = __mioclip_native_download_all(
+            JSON.stringify(tasks || []),
+            JSON.stringify(options),
+            function(idx, itemRaw) {{
+                if (cb) {{
+                    var r = JSON.parse(itemRaw);
+                    cb(idx, {{
+                        status: r.status,
+                        statusText: r.statusText || "",
+                        ok: !!r.ok,
+                        path: r.path || "",
+                        bytes: r.bytes || 0,
+                        contentType: r.contentType || "",
+                        cached: !!r.cached,
+                        error: r.error || ""
+                    }});
+                }}
+            }}
+        );
+        return JSON.parse(raw).map(function(r) {{
+            return {{
+                status: r.status,
+                statusText: r.statusText || "",
+                ok: !!r.ok,
+                path: r.path || "",
+                bytes: r.bytes || 0,
+                contentType: r.contentType || "",
+                cached: !!r.cached,
+                error: r.error || ""
+            }};
+        }});
     }}
 }};
 
@@ -2743,10 +3667,46 @@ globalThis.XMLHttpRequest = globalThis.XMLHttpRequest || (function() {{
     return XHR;
 }})();
 
+var __mioclip_pending_tasks = Object.create(null);
+globalThis.__mioclip_resolve_task = function(id, kind, rawJson) {{
+    var entry = __mioclip_pending_tasks[id];
+    if (!entry) return;
+    delete __mioclip_pending_tasks[id];
+    if (kind === "sleep") {{
+        entry.resolve();
+        return;
+    }}
+    var res = JSON.parse(rawJson);
+    if (res.error) {{
+        entry.reject(new Error(res.error));
+        return;
+    }}
+    if (kind === "fetch") {{
+        entry.resolve({{
+            status: res.status,
+            statusText: res.statusText,
+            ok: res.ok,
+            data: res.body,
+            text: function() {{ return res.body; }},
+            json: function() {{ return JSON.parse(res.body); }}
+        }});
+    }} else if (kind === "download") {{
+        entry.resolve({{
+            status: res.status,
+            statusText: res.statusText,
+            ok: !!res.ok,
+            path: res.path,
+            bytes: res.bytes,
+            contentType: res.contentType || "",
+            cached: !!res.cached
+        }});
+    }}
+}};
+
 globalThis.sleep = function(ms) {{
     return new Promise(function(resolve) {{
-        __mioclip_native_sleep(Number(ms) || 0);
-        resolve();
+        var id = __mioclip_native_sleep_async(Number(ms) || 0);
+        __mioclip_pending_tasks[id] = {{ resolve: resolve, reject: resolve }};
     }});
 }};
 "#
@@ -2795,9 +3755,56 @@ globalThis.sleep = function(ms) {{
             }
         };
 
-        // If returned a Promise, drive execution until resolved
+        // If returned a Promise, drive QuickJS microtasks + Rust async task channel until resolved.
         let resolved_val = if let Some(promise) = val.as_promise() {
-            match promise.finish::<Value>() {
+            let resolve_fn: Function = ctx
+                .globals()
+                .get("__mioclip_resolve_task")
+                .map_err(|e| ExecError::JavaScript(e.to_string()))?;
+            let pump_res: rquickjs::Result<Value> = loop {
+                while ctx.execute_pending_job() {}
+                if let Some(res) = promise.result::<Value>() {
+                    break res;
+                }
+                if *pending_async.borrow() == 0 {
+                    break Err(rquickjs::Error::WouldBlock);
+                }
+                if crate::is_cancelled() {
+                    async_cancel.store(true, Ordering::Release);
+                    return Err(ExecError::Cancelled);
+                }
+                if started.elapsed() >= MAX_TOTAL_SCRIPT_TIMEOUT {
+                    async_cancel.store(true, Ordering::Release);
+                    return Err(ExecError::JavaScript(
+                        "Execution deadline exceeded while awaiting async operation".into(),
+                    ));
+                }
+                match async_rx.recv_timeout(HTTP_CANCEL_POLL) {
+                    Ok(task_res) => {
+                        let mut p = pending_async.borrow_mut();
+                        *p = p.saturating_sub(1);
+                        drop(p);
+                        let step_deadline_ms = (started.elapsed() + SCRIPT_TIMEOUT)
+                            .min(MAX_TOTAL_SCRIPT_TIMEOUT)
+                            .as_millis() as u64;
+                        deadline_ms.fetch_max(step_deadline_ms, Ordering::Relaxed);
+                        let (id, kind, payload) = match task_res {
+                            AsyncTaskResult::Fetch(id, v) => (id, "fetch", v.to_string()),
+                            AsyncTaskResult::Download(id, v) => (id, "download", v.to_string()),
+                            AsyncTaskResult::Sleep(id) => (id, "sleep", String::new()),
+                        };
+                        if let Err(e) = resolve_fn.call::<_, Value>((id as f64, kind, payload)) {
+                            break Err(e);
+                        }
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        break Err(rquickjs::Error::WouldBlock);
+                    }
+                }
+            };
+            async_cancel.store(true, Ordering::Release);
+            match pump_res {
                 Ok(v) => v,
                 Err(rquickjs::Error::WouldBlock) => {
                     if crate::is_cancelled() {
@@ -2829,6 +3836,7 @@ globalThis.sleep = function(ms) {{
                 }
             }
         } else {
+            async_cancel.store(true, Ordering::Release);
             val
         };
 
@@ -3743,7 +4751,7 @@ return JSON.stringify({ states, readyState: xhr.readyState, hasGlobal: typeof XM
         });
         let code = ScriptSource::Inline(format!(
             r#"let acc = "";
-            const res = mioclip.fetch("http://{addr}/stream", {{
+            const res = await mioclip.fetch("http://{addr}/stream", {{
                 onChunk: (chunk) => {{
                     acc += chunk;
                     mioclip.showText(acc, {{ preview: true }});
@@ -4628,6 +5636,600 @@ return [failAccepted, beAccepted, stOk, toastOk, pushOk, popOk].join(",");
         assert_eq!(evs.len(), 7); // showUI + 2 batches + setState + toast + pushUI + popUI
         assert!(matches!(evs[0], crate::ui::UiUpdate::Replace { .. }));
         assert!(matches!(evs[4], crate::ui::UiUpdate::Batch { .. }));
+    }
+
+    #[test]
+    fn javascript_download_caches_binary_image_and_enforces_limits() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        // Valid 1x1 transparent PNG (67 bytes).
+        const PNG_1X1: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+            0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap();
+        let img_hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&img_hits);
+        let server = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = [0u8; 1024];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                if first_line.starts_with("GET /img.png ") {
+                    hits_srv.fetch_add(1, Ordering::SeqCst);
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        PNG_1X1.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(PNG_1X1);
+                } else if first_line.starts_with("GET /missing ") {
+                    let body = b"not found";
+                    let hdr = format!(
+                        "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(body);
+                } else if first_line.starts_with("GET /big.bin ") {
+                    let body = vec![0u8; 2048];
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(&body);
+                }
+                let _ = stream.flush();
+            }
+        });
+
+        let root = std::env::temp_dir().join(format!("mioclip_js_dl_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let data_root = root.join("local-data");
+        let base_url = format!("http://127.0.0.1:{}", addr.port());
+        let options = HashMap::new();
+        let inv = test_inv("test", "test", &options);
+        let script = format!(
+            r#"const dir = mioclip.context.dataDir;
+            const imgPath = dir + "/a.png";
+            const r1 = await mioclip.download("{base_url}/img.png", imgPath, {{ overwrite: false }});
+            const r2 = await mioclip.download("{base_url}/img.png", imgPath, {{ overwrite: false }});
+            const rMiss = await mioclip.download("{base_url}/missing", dir + "/miss.png");
+            let bigErr = "";
+            try {{
+                await mioclip.download("{base_url}/big.bin", dir + "/big.bin", {{ maxBytes: 512 }});
+            }} catch (e) {{
+                bigErr = String(e.message || e);
+            }}
+            let schemeErr = "";
+            try {{
+                await mioclip.download("file:///etc/passwd", dir + "/bad.txt");
+            }} catch (e) {{
+                schemeErr = String(e.message || e);
+            }}
+            mioclip.showUI({{ blocks: [mioclip.ui.image(r1.path)] }});
+            return JSON.stringify({{ r1, r2, rMiss, bigErr, schemeErr }});"#
+        );
+
+        let outcome = crate::with_extension_scope(
+            None,
+            None,
+            Some(data_root.clone()),
+            "com.example.dl".into(),
+            || run_outcome(&ScriptSource::Inline(script), None, None, &inv).unwrap(),
+        );
+        let _ = server.join();
+
+        let v: serde_json::Value = serde_json::from_str(outcome.text.as_deref().unwrap()).unwrap();
+        assert_eq!(v["r1"]["ok"], true);
+        assert_eq!(v["r1"]["status"], 200);
+        assert_eq!(v["r1"]["cached"], false);
+        assert_eq!(v["r1"]["contentType"], "image/png");
+        assert_eq!(v["r1"]["bytes"], PNG_1X1.len() as u64);
+
+        assert_eq!(v["r2"]["ok"], true);
+        assert_eq!(v["r2"]["status"], 0);
+        assert_eq!(v["r2"]["cached"], true);
+        assert_eq!(v["r2"]["bytes"], PNG_1X1.len() as u64);
+        assert_eq!(
+            img_hits.load(Ordering::SeqCst),
+            1,
+            "second download with overwrite: false must hit local cache"
+        );
+
+        let saved_path = v["r1"]["path"].as_str().unwrap();
+        assert_eq!(std::fs::read(saved_path).unwrap(), PNG_1X1);
+
+        assert_eq!(v["rMiss"]["ok"], false);
+        assert_eq!(v["rMiss"]["status"], 404);
+        assert_eq!(v["rMiss"]["bytes"], 0);
+
+        assert!(v["bigErr"].as_str().unwrap().contains("exceeds"));
+        assert!(v["schemeErr"].as_str().unwrap().contains("http"));
+
+        let ext_dir = crate::storage::extension_data_dir(&data_root, "com.example.dl");
+        assert!(!ext_dir.join("miss.png").exists());
+        assert!(!ext_dir.join("big.bin").exists());
+        let leftovers: Vec<_> = std::fs::read_dir(&ext_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains(".mioclip-dl-"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "no leftover temp download files allowed"
+        );
+
+        let card = outcome.show_card.expect("expected ShowCard");
+        assert!(matches!(
+            &card.blocks[0],
+            crate::ui::CardNode::Image {
+                file_path: Some(_),
+                ..
+            }
+        ));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn javascript_download_all_concurrent_pool_and_cache() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        const PNG_1X1: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+            0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap();
+        let img_hits = Arc::new(AtomicUsize::new(0));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&img_hits);
+        let cur_srv = Arc::clone(&in_flight);
+        let max_srv = Arc::clone(&max_in_flight);
+
+        let server = std::thread::spawn(move || {
+            let mut workers = Vec::new();
+            for _ in 0..5 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let hits_w = Arc::clone(&hits_srv);
+                let cur_w = Arc::clone(&cur_srv);
+                let max_w = Arc::clone(&max_srv);
+                workers.push(std::thread::spawn(move || {
+                    let mut buf = [0u8; 1024];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    if first_line.starts_with("GET /img/") {
+                        hits_w.fetch_add(1, Ordering::SeqCst);
+                        let now = cur_w.fetch_add(1, Ordering::SeqCst) + 1;
+                        max_w.fetch_max(now, Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(60));
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            PNG_1X1.len()
+                        );
+                        let _ = stream.write_all(hdr.as_bytes());
+                        let _ = stream.write_all(PNG_1X1);
+                        let _ = stream.flush();
+                        cur_w.fetch_sub(1, Ordering::SeqCst);
+                    } else {
+                        let body = b"missing";
+                        let hdr = format!(
+                            "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(hdr.as_bytes());
+                        let _ = stream.write_all(body);
+                        let _ = stream.flush();
+                    }
+                }));
+            }
+            for w in workers {
+                let _ = w.join();
+            }
+        });
+
+        let root = std::env::temp_dir().join(format!("mioclip_js_dl_all_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let data_root = root.join("local-data");
+        let base_url = format!("http://127.0.0.1:{}", addr.port());
+        let options = HashMap::new();
+        let inv = test_inv("test", "test", &options);
+        let script = format!(
+            r#"const dir = mioclip.context.dataDir;
+            const tasks = [
+                {{ url: "{base_url}/img/1.png", path: dir + "/1.png" }},
+                {{ url: "{base_url}/img/2.png", path: dir + "/2.png" }},
+                {{ url: "{base_url}/img/3.png", path: dir + "/3.png" }},
+                {{ url: "{base_url}/img/4.png", path: dir + "/4.png" }},
+                {{ url: "{base_url}/missing", path: dir + "/miss.png" }}
+            ];
+            const cbIdx = [];
+            const first = mioclip.downloadAll(tasks, function(idx, res) {{
+                cbIdx.push({{ idx, ok: res.ok, status: res.status }});
+            }}, {{ concurrency: 2, overwrite: false }});
+            const second = mioclip.downloadAll(tasks.slice(0, 4), {{ concurrency: 2, overwrite: false }});
+            return JSON.stringify({{ cbCount: cbIdx.length, first, second }});"#
+        );
+
+        let outcome = crate::with_extension_scope(
+            None,
+            None,
+            Some(data_root.clone()),
+            "com.example.dlall".into(),
+            || run_outcome(&ScriptSource::Inline(script), None, None, &inv).unwrap(),
+        );
+        let _ = server.join();
+
+        let v: serde_json::Value = serde_json::from_str(outcome.text.as_deref().unwrap()).unwrap();
+        assert_eq!(v["cbCount"], 5);
+        assert_eq!(img_hits.load(Ordering::SeqCst), 4);
+        assert!(
+            max_in_flight.load(Ordering::SeqCst) <= 2,
+            "concurrency cap 2 must be respected"
+        );
+        assert_eq!(
+            max_in_flight.load(Ordering::SeqCst),
+            2,
+            "expected real parallel downloads (max_in_flight=2)"
+        );
+
+        let ext_dir = crate::storage::extension_data_dir(&data_root, "com.example.dlall");
+        for i in 0..4 {
+            assert_eq!(v["first"][i]["ok"], true);
+            assert_eq!(v["first"][i]["cached"], false);
+            assert_eq!(v["first"][i]["status"], 200);
+            assert_eq!(
+                std::fs::read(ext_dir.join(format!("{}.png", i + 1))).unwrap(),
+                PNG_1X1
+            );
+
+            assert_eq!(v["second"][i]["ok"], true);
+            assert_eq!(v["second"][i]["cached"], true);
+            assert_eq!(v["second"][i]["status"], 0);
+        }
+        assert_eq!(v["first"][4]["ok"], false);
+        assert_eq!(v["first"][4]["status"], 404);
+        assert!(!ext_dir.join("miss.png").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn javascript_promise_all_and_race_run_fetch_download_sleep_concurrently() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        const PNG_1X1: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+            0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap();
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let cur_srv = Arc::clone(&in_flight);
+        let max_srv = Arc::clone(&max_in_flight);
+
+        let _server = std::thread::spawn(move || {
+            for _ in 0..4 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let cur_w = Arc::clone(&cur_srv);
+                let max_w = Arc::clone(&max_srv);
+                std::thread::spawn(move || {
+                    let mut buf = [0u8; 1024];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    if first_line.starts_with("GET /slow ") {
+                        std::thread::sleep(Duration::from_millis(1200));
+                        let body = b"slow";
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(hdr.as_bytes());
+                        let _ = stream.write_all(body);
+                    } else if first_line.starts_with("GET /img.png ") {
+                        let now = cur_w.fetch_add(1, Ordering::SeqCst) + 1;
+                        max_w.fetch_max(now, Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(80));
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            PNG_1X1.len()
+                        );
+                        let _ = stream.write_all(hdr.as_bytes());
+                        let _ = stream.write_all(PNG_1X1);
+                        cur_w.fetch_sub(1, Ordering::SeqCst);
+                    } else {
+                        let now = cur_w.fetch_add(1, Ordering::SeqCst) + 1;
+                        max_w.fetch_max(now, Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(80));
+                        let body = if first_line.starts_with("GET /f1 ") {
+                            b"one"
+                        } else {
+                            b"two"
+                        };
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(hdr.as_bytes());
+                        let _ = stream.write_all(body);
+                        cur_w.fetch_sub(1, Ordering::SeqCst);
+                    }
+                    let _ = stream.flush();
+                });
+            }
+        });
+
+        let root = std::env::temp_dir().join(format!("mioclip_js_promise_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let data_root = root.join("local-data");
+        let base_url = format!("http://127.0.0.1:{}", addr.port());
+        let options = HashMap::new();
+        let inv = test_inv("test", "test", &options);
+        let script = format!(
+            r#"const imgPath = mioclip.context.dataDir + "/p.png";
+            const [r1, r2, dl] = await Promise.all([
+                mioclip.fetch("{base_url}/f1"),
+                mioclip.fetch("{base_url}/f2"),
+                mioclip.download("{base_url}/img.png", imgPath, {{ overwrite: false }})
+            ]);
+            const raceStart = Date.now();
+            const winner = await Promise.race([
+                mioclip.fetch("{base_url}/slow").then(function() {{ return "slow"; }}),
+                sleep(60).then(function() {{ return "timeout"; }})
+            ]);
+            const raceMs = Date.now() - raceStart;
+            return JSON.stringify({{
+                t1: r1.text(),
+                t2: r2.text(),
+                dlOk: dl.ok,
+                dlBytes: dl.bytes,
+                winner,
+                raceMs
+            }});"#
+        );
+
+        let outcome = crate::with_extension_scope(
+            None,
+            None,
+            Some(data_root.clone()),
+            "com.example.promise".into(),
+            || run_outcome(&ScriptSource::Inline(script), None, None, &inv).unwrap(),
+        );
+        let v: serde_json::Value = serde_json::from_str(outcome.text.as_deref().unwrap()).unwrap();
+        assert_eq!(v["t1"], "one");
+        assert_eq!(v["t2"], "two");
+        assert_eq!(v["dlOk"], true);
+        assert_eq!(v["dlBytes"], PNG_1X1.len() as u64);
+        assert_eq!(v["winner"], "timeout");
+        assert!(
+            v["raceMs"].as_u64().unwrap_or(9999) < 700,
+            "Promise.race should finish quickly without waiting for slow fetch, got {}ms",
+            v["raceMs"]
+        );
+        assert!(
+            max_in_flight.load(Ordering::SeqCst) >= 2,
+            "expected Promise.all to execute fetch/download in parallel (max_in_flight={})",
+            max_in_flight.load(Ordering::SeqCst)
+        );
+        let ext_dir = crate::storage::extension_data_dir(&data_root, "com.example.promise");
+        assert_eq!(std::fs::read(ext_dir.join("p.png")).unwrap(), PNG_1X1);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn download_enforces_extension_data_dir_quota_and_cleans_temp_file() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut req_buf = [0u8; 1024];
+                let _ = stream.read(&mut req_buf);
+                let body = vec![0xABu8; 48];
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                stream.write_all(header.as_bytes()).unwrap();
+                stream.write_all(&body).unwrap();
+            }
+        });
+
+        let root = std::env::temp_dir().join(format!("mioclip_dl_quota_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let data_root = root.join("data");
+        let options = HashMap::new();
+        let inv = test_inv("hi", "hi", &options);
+        let script = format!(
+            r#"
+var dir = mioclip.context.dataDir;
+var r1 = await mioclip.download("http://{addr}/1.bin", dir + "/1.bin");
+var r2 = null;
+try {{
+    r2 = await mioclip.download("http://{addr}/2.bin", dir + "/2.bin");
+}} catch (e) {{
+    r2 = {{ ok: false, error: String(e && e.message ? e.message : e) }};
+}}
+return JSON.stringify({{ r1, r2 }});
+"#
+        );
+
+        TEST_DATA_DIR_QUOTA_OVERRIDE.with(|c| c.set(Some(64)));
+        let outcome = crate::with_extension_scope(
+            None,
+            None,
+            Some(data_root.clone()),
+            "com.example.quota".into(),
+            || run_outcome(&ScriptSource::Inline(script), None, None, &inv).unwrap(),
+        );
+        TEST_DATA_DIR_QUOTA_OVERRIDE.with(|c| c.set(None));
+        let _ = server.join();
+
+        let v: serde_json::Value = serde_json::from_str(outcome.text.as_deref().unwrap()).unwrap();
+        assert_eq!(v["r1"]["ok"], true);
+        assert_eq!(v["r1"]["bytes"], 48);
+        assert_eq!(v["r2"]["ok"], false);
+        assert!(
+            v["r2"]["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("dataDir quota exceeded"),
+            "expected quota exceeded error, got {}",
+            v["r2"]
+        );
+
+        let ext_dir = crate::storage::extension_data_dir(&data_root, "com.example.quota");
+        let names: Vec<String> = std::fs::read_dir(&ext_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["1.bin".to_string()]);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn javascript_secret_storage_isolated_and_encrypted_and_fs_blocked() {
+        let root = std::env::temp_dir().join(format!("mioclip_js_secret_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let local_root = root.join("local");
+        let storage_dir = local_root.join("storage");
+        let secret_dir = local_root.join("secret_storage");
+        let secrets_json = local_root.join("secrets.json");
+        std::fs::create_dir_all(&local_root).unwrap();
+        std::fs::write(&secrets_json, r#"{"host":{"apiKey":"host-secret"}}"#).unwrap();
+
+        let options = HashMap::new();
+        let inv = test_inv("hi", "hi", &options);
+        let target_a = secret_dir
+            .join("com.example.a.json")
+            .to_string_lossy()
+            .replace('\\', "\\\\");
+        let host_secrets = secrets_json.to_string_lossy().replace('\\', "\\\\");
+
+        let write_a = format!(
+            r#"
+mioclip.storage.secret.set("creds", {{ token: "tok-alpha-999" }});
+const got = mioclip.storage.secret.get("creds");
+const keys = mioclip.storage.secret.keys();
+let errReadSecret = "", errExistsSecret = "", errWriteHost = "";
+try {{ mioclip.fs.readText("{target_a}"); }} catch (e) {{ errReadSecret = String(e.message || e); }}
+try {{ mioclip.fs.exists("{target_a}"); }} catch (e) {{ errExistsSecret = String(e.message || e); }}
+try {{ mioclip.fs.writeText("{host_secrets}", "x"); }} catch (e) {{ errWriteHost = String(e.message || e); }}
+return JSON.stringify({{ got, keys, errReadSecret, errExistsSecret, errWriteHost }});
+"#
+        );
+        let out_a = crate::with_extension_scope_full(
+            Some(storage_dir.clone()),
+            None,
+            Some(secret_dir.clone()),
+            Some(local_root.join("data")),
+            "com.example.a".into(),
+            || run_outcome(&ScriptSource::Inline(write_a), None, None, &inv).unwrap(),
+        );
+        let va: serde_json::Value = serde_json::from_str(out_a.text.as_deref().unwrap()).unwrap();
+        assert_eq!(va["got"]["token"], "tok-alpha-999");
+        assert_eq!(va["keys"], serde_json::json!(["creds"]));
+        assert!(
+            va["errReadSecret"]
+                .as_str()
+                .unwrap_or("")
+                .contains("protected secret storage is denied")
+        );
+        assert!(
+            va["errExistsSecret"]
+                .as_str()
+                .unwrap_or("")
+                .contains("protected secret storage is denied")
+        );
+        assert!(
+            va["errWriteHost"]
+                .as_str()
+                .unwrap_or("")
+                .contains("protected secret storage is denied")
+        );
+
+        #[cfg(target_os = "windows")]
+        {
+            let raw = std::fs::read_to_string(secret_dir.join("com.example.a.json")).unwrap();
+            assert!(!raw.contains("tok-alpha-999"));
+            assert!(raw.contains(mioclip_core::secret::DPAPI_SCOPED_PREFIX));
+        }
+
+        // Extension B cannot read Extension A's secret via API or fs.
+        let read_b = format!(
+            r#"
+const got = mioclip.storage.secret.get("creds");
+let errReadA = "";
+try {{ mioclip.fs.readText("{target_a}"); }} catch (e) {{ errReadA = String(e.message || e); }}
+return JSON.stringify({{ got, errReadA }});
+"#
+        );
+        let out_b = crate::with_extension_scope_full(
+            Some(storage_dir),
+            None,
+            Some(secret_dir),
+            Some(local_root.join("data")),
+            "com.example.b".into(),
+            || run_outcome(&ScriptSource::Inline(read_b), None, None, &inv).unwrap(),
+        );
+        let vb: serde_json::Value = serde_json::from_str(out_b.text.as_deref().unwrap()).unwrap();
+        assert!(vb["got"].is_null());
+        assert!(
+            vb["errReadA"]
+                .as_str()
+                .unwrap_or("")
+                .contains("protected secret storage is denied")
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 

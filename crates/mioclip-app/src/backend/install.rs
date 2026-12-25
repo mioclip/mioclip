@@ -683,6 +683,13 @@ pub fn uninstall(id: &str) -> Result<()> {
         model.prefs = before;
         return Err(err);
     }
+    mioclip_exec::storage::purge_extension_storage(
+        settings::extension_data_dir().as_deref(),
+        settings::storage_dir().as_deref(),
+        settings::secret_storage_dir().as_deref(),
+        settings::sync_storage_dir().as_deref(),
+        id,
+    );
     Ok(())
 }
 

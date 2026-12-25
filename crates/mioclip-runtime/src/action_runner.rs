@@ -238,9 +238,10 @@ where
     let started = std::time::Instant::now();
     let diag_scope = format!("ext:{}", offer.extension_id);
     let is_builtin = offer.extension_id.starts_with("builtin.");
-    let run_result = mioclip_exec::with_extension_scope(
+    let run_result = mioclip_exec::with_extension_scope_full(
         crate::settings::storage_dir(),
         crate::settings::sync_storage_dir(),
+        crate::settings::secret_storage_dir(),
         crate::settings::extension_data_dir(),
         offer.extension_id.clone(),
         || mioclip_exec::run(action, &invocation),
@@ -432,9 +433,10 @@ pub fn run_module_action_with_callbacks<E>(
     };
     let started = std::time::Instant::now();
     let diag_scope = format!("ext:{}", target.extension_id);
-    let run_result = mioclip_exec::with_extension_scope(
+    let run_result = mioclip_exec::with_extension_scope_full(
         crate::settings::storage_dir(),
         crate::settings::sync_storage_dir(),
+        crate::settings::secret_storage_dir(),
         crate::settings::extension_data_dir(),
         target.extension_id.clone(),
         || {
@@ -614,9 +616,10 @@ pub fn run_settings_ui_with_callbacks<E>(
         paste_shortcut: ctx.policy.paste_shortcut,
         paste_settle_ms: ctx.policy.paste_settle_ms,
     };
-    let res = mioclip_exec::with_extension_scope(
+    let res = mioclip_exec::with_extension_scope_full(
         crate::settings::storage_dir(),
         crate::settings::sync_storage_dir(),
+        crate::settings::secret_storage_dir(),
         crate::settings::extension_data_dir(),
         ctx.extension_id.clone(),
         || {
@@ -671,9 +674,10 @@ pub fn run_card_event_with_callbacks<E>(
         paste_shortcut: ctx.policy.paste_shortcut,
         paste_settle_ms: ctx.policy.paste_settle_ms,
     };
-    let res = mioclip_exec::with_extension_scope(
+    let res = mioclip_exec::with_extension_scope_full(
         crate::settings::storage_dir(),
         crate::settings::sync_storage_dir(),
+        crate::settings::secret_storage_dir(),
         crate::settings::extension_data_dir(),
         ctx.extension_id.clone(),
         || {

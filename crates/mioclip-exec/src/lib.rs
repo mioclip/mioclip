@@ -329,6 +329,7 @@ pub type LiveCardCallback = std::sync::Arc<dyn Fn(ui::UiUpdate, bool) + Send + S
 struct ExtensionScope {
     storage_dir: Option<std::path::PathBuf>,
     sync_storage_dir: Option<std::path::PathBuf>,
+    secret_storage_dir: Option<std::path::PathBuf>,
     data_dir: Option<std::path::PathBuf>,
     extension_id: String,
 }
@@ -400,10 +401,11 @@ pub(crate) fn emit_live_card(update: ui::UiUpdate, single_entry_ignore_missing: 
     });
 }
 
-/// Runs `f` with a per-extension local/sync storage and data directory scope active on the current worker thread.
-pub fn with_extension_scope<R>(
+/// Runs `f` with a per-extension local/sync/secret storage and data directory scope active on the current worker thread.
+pub fn with_extension_scope_full<R>(
     storage_dir: Option<std::path::PathBuf>,
     sync_storage_dir: Option<std::path::PathBuf>,
+    secret_storage_dir: Option<std::path::PathBuf>,
     data_dir: Option<std::path::PathBuf>,
     extension_id: String,
     f: impl FnOnce() -> R,
@@ -419,12 +421,35 @@ pub fn with_extension_scope<R>(
     let next = Some(ExtensionScope {
         storage_dir,
         sync_storage_dir,
+        secret_storage_dir,
         data_dir,
         extension_id,
     });
     let prev = ACTIVE_EXTENSION_SCOPE.with(|slot| slot.replace(next));
     let _guard = Guard(prev);
     f()
+}
+
+/// Runs `f` with a per-extension local/sync storage and data directory scope active on the current worker thread.
+/// Derives `secret_storage_dir` as a sibling `secret_storage` directory next to `storage_dir` when set.
+pub fn with_extension_scope<R>(
+    storage_dir: Option<std::path::PathBuf>,
+    sync_storage_dir: Option<std::path::PathBuf>,
+    data_dir: Option<std::path::PathBuf>,
+    extension_id: String,
+    f: impl FnOnce() -> R,
+) -> R {
+    let secret_storage_dir = storage_dir
+        .as_ref()
+        .and_then(|d| d.parent().map(|p| p.join("secret_storage")));
+    with_extension_scope_full(
+        storage_dir,
+        sync_storage_dir,
+        secret_storage_dir,
+        data_dir,
+        extension_id,
+        f,
+    )
 }
 
 /// Runs `f` with a per-extension local storage target active on the current worker thread.
@@ -449,6 +474,16 @@ pub(crate) fn current_sync_storage_target() -> Option<(std::path::PathBuf, Strin
     ACTIVE_EXTENSION_SCOPE.with(|slot| {
         slot.borrow().as_ref().and_then(|s| {
             s.sync_storage_dir
+                .clone()
+                .map(|d| (d, s.extension_id.clone()))
+        })
+    })
+}
+
+pub(crate) fn current_secret_storage_target() -> Option<(std::path::PathBuf, String)> {
+    ACTIVE_EXTENSION_SCOPE.with(|slot| {
+        slot.borrow().as_ref().and_then(|s| {
+            s.secret_storage_dir
                 .clone()
                 .map(|d| (d, s.extension_id.clone()))
         })
@@ -492,6 +527,11 @@ pub(crate) fn is_cancelled() -> bool {
             .as_ref()
             .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
     })
+}
+
+/// Returns a cloned handle to the current thread's cooperative cancellation flag, if any.
+pub(crate) fn current_cancel_flag() -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+    ACTIVE_CANCEL.with(|slot| slot.borrow().clone())
 }
 
 /// Run an action: `before` step, the action itself, `after` step.

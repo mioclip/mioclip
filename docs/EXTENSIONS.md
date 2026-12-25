@@ -147,9 +147,10 @@ MioClip 内置极速轻量 QuickJS 引擎，亚毫秒级冷启动，支持现代
 | `mioclip.context` | `object` | `{ appName, appIdentifier, process, platform, language, appVersion, extensionDir, dataDir, canPaste, canCut, hasFormatting }`（首次读取 `dataDir` 时按需创建 `local/data/<ext_id>/`） |
 | `mioclip.options.<id>` | `string \| boolean \| number` | 获取用户在设置界面配置的对应选项值（`list` 为 JSON 数组字符串） |
 | `mioclip.item` | `object \| null` | 通过 `from option` 展开的动态列表动作点击时注入当前条目对象（字段已按 schema 归一化为原生类型） |
-| `mioclip.fs` | `object` | 跨平台 UTF-8 文本文件 API（上限 `2 MiB`，支持 `~` 与环境变量展开、原子写入）：`exists(path)`、`readText(path)`、`writeText(path, content)`、`appendText(path, content)` |
+| `mioclip.fs` | `object` | 跨平台 UTF-8 文本文件 API（上限 `4 MiB`，支持 `~` 与环境变量展开、原子写入）：`exists(path)`、`readText(path)`、`writeText(path, content)`、`appendText(path, content)` |
 | `mioclip.storage` | `object` | 按扩展隔离的本机 KV 缓存（存于 `local/storage/`，上限 256 键 / `256 KiB`，支持嵌套 JSON 对象/数组与可选 TTL）：`get(key?)`（不传返回全部对象）、`set(key, val, { ttl? })` / `set(obj, { ttl? })`、`remove(key)`、`clear()`、`keys()` |
-| `mioclip.storage.sync` | `object` | 按扩展隔离的**可同步 JSON 存储**（存于 `sync_storage/`，上限 256 键 / `256 KiB`，不支持 TTL，随本地备份与 WebDAV/S3 云同步自动同步；敏感密钥请继续使用 `Config.yaml` `type: secret`）：`get(key?)`、`set(key, val)` / `set(obj)`、`remove(key)`、`clear()`、`keys()` |
+| `mioclip.storage.sync` | `object` | 按扩展隔离的**可同步 JSON 存储**（存于 `sync_storage/`，上限 256 键 / `256 KiB`，不支持 TTL，随本地备份与 WebDAV/S3 云同步自动同步；敏感密钥请使用 `Config.yaml` `type: secret` 或 `mioclip.storage.secret`）：`get(key?)`、`set(key, val)` / `set(obj)`、`remove(key)`、`clear()`、`keys()` |
+| `mioclip.storage.secret` | `object` | 按扩展严格隔离的**系统加密密钥存储**（存于 `local/secret_storage/`，Windows 使用绑定扩展 ID entropy 的 DPAPI `dpapi-scoped:`、macOS/Linux 使用带扩展命名空间的 Keychain/Secret Service；上限 256 键 / `256 KiB`，不支持 TTL、**不进云同步**、**不会被「清除缓存数据」删除**，`populate` 与 `mioclip.fs.*` / `mioclip.download` 禁止访问）：`get(key?)`、`set(key, val)` / `set(obj)`、`remove(key)`、`clear()`、`keys()` |
 | `mioclip.readClipboard()` | `function(): string` | 读取系统剪贴板当前纯文本内容 |
 | `mioclip.copy(text)` | `function(text: string)` | 将文本写入系统剪贴板 |
 | `mioclip.paste(text?)` | `function(text?: string)` | 写入剪贴板并模拟粘贴快捷键输出到焦点光标处 |
@@ -163,6 +164,8 @@ MioClip 内置极速轻量 QuickJS 引擎，亚毫秒级冷启动，支持现代
 | `mioclip.toast(msg, tone?, durationMs?)` | `function(msg, tone?, ms?)` | 弹出原生非阻塞轻提示（`info`/`success`/`warning`/`error`，`800..=10000ms`） |
 | `mioclip.pushUI(doc)` / `mioclip.popUI()` | `function(doc) / function()` | 压入/弹出 `ViewStack` 子页面（上限 4 层，顶栏自动显示 `←` 返回且 `Esc` 优先退栈） |
 | `mioclip.fetchAll(reqs, onEach?)` | `function(reqs[], onEach?)` | 并发发起最多 8 路 HTTP 请求，先到先回调（适合多引擎翻译） |
+| `mioclip.download(url, destPath, opts?)` | `function(url, path, opts?)` | 流式下载二进制文件到指定路径（仅 `http://`/`https://`，上限 `20 MiB`，原子落盘，支持 `overwrite: false` 命中本地缓存） |
+| `mioclip.downloadAll(tasks, onEach?, opts?)` | `function(tasks[], onEach?, opts?)` | 并发批量下载多个文件（最多 32 个任务，`concurrency` 默认 `4`、范围 `1..=8`，完成即回调） |
 | `mioclip.ui` | `object` | 声明式 UI 节点快捷构造器（`row`、`col`、`canvas`、`scroll`、`group`、`tabs`、`listItem`、`text`、`markdown`、`icon`、`image`、`divider`、`spacer`、`button`、`select`、`toggle`、`input`） |
 | `mioclip.showSuccess(text?)` | `function(text?: string)` | 标记成功并展示可选提示文本 |
 | `mioclip.showFailure(text?)` | `function(text?: string)` | 中止动作并将失败原因返回/记录到日志 |
@@ -194,7 +197,7 @@ if (!res.ok) {
 ```
 
 #### `mioclip.fetch(url, options)`
-异步发起 HTTP/HTTPS 网络请求（底层基于 Rust `ureq` 封装，支持普通请求与 `onChunk` 流式响应，并内置保底超时与取消保护）：
+异步发起 HTTP/HTTPS 网络请求（返回真正的非阻塞 `Promise`，支持 `await Promise.all([...])` / `await Promise.race([...])` 真并发，底层并发上限 8 路；同时支持 `onChunk` 流式响应与取消保护）：
 ```javascript
 const response = await mioclip.fetch("https://api.example.com/v1/translate", {
   method: "POST",
@@ -231,6 +234,38 @@ await mioclip.fetch("https://api.example.com/v1/chat/completions", {
 });
 ```
 使用 `XMLHttpRequest` 时可通过 `xhr.timeout = 20000` 设置请求超时（同样受上限钳制）。
+
+#### `mioclip.download(url, destPath, options?)`
+异步流式下载远程二进制文件到本地路径（返回真正的 `Promise`，可与 `mioclip.fetch` / `sleep` 一起放进 `await Promise.all([...])` 真并发；仅允许 `http://` / `https://`，单文件默认上限 `20 MiB`，每个扩展 `dataDir` 目录总配额上限 `200 MiB`，先写临时文件再原子替换，支持取消与 `overwrite: false` 缓存复用；用户可在扩展设置右上角 `...` 菜单中点击 **清除缓存数据** 一键清理）：
+```javascript
+const imgPath = mioclip.context.dataDir + "/cover.png";
+const res = await mioclip.download("https://example.com/cover.png", imgPath, {
+  overwrite: false,     // 可选：默认 true；设为 false 且文件已存在且非空时直接复用本地缓存
+  maxBytes: 5 * 1024 * 1024, // 可选：单次大小上限（硬上限 20 MiB）
+  timeout: 15000,       // 可选：请求超时（默认 15s，上限 60s）
+  headers: {}           // 可选：自定义请求头
+});
+// res: { ok, status, statusText, path, bytes, contentType, cached }
+if (res.ok) {
+  mioclip.showUI({ blocks: [mioclip.ui.image(res.path, { width: 200 })] });
+}
+```
+
+#### `mioclip.downloadAll(tasks, onEach?, options?)`
+并发批量下载多个二进制文件（最多 32 个任务，默认 `concurrency: 4`，可配 `1..=8`；支持每项独立覆盖 `overwrite` / `maxBytes` / `timeout` / `headers`，下完一个立即回调 `onEach(index, res)`）：
+```javascript
+const dir = mioclip.context.dataDir;
+const results = mioclip.downloadAll(
+  [
+    { url: "https://example.com/1.png", path: dir + "/1.png" },
+    { url: "https://example.com/2.png", path: dir + "/2.png" }
+  ],
+  (idx, res) => {
+    if (res.ok) mioclip.patchUI("img_" + idx, { src: res.path });
+  },
+  { concurrency: 4, overwrite: false }
+);
+```
 
 ### 4.3 标准内置全局函数（直接调用）
 

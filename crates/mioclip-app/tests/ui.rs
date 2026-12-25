@@ -75,6 +75,7 @@ struct MockState {
     ax_settings_opened: usize,
     settings_ui_doc: Option<mioclip_exec::ui::ResultCardDoc>,
     settings_ui_events: Vec<String>,
+    ext_data_bytes: HashMap<String, u64>,
 }
 
 struct MockBackend {
@@ -1488,6 +1489,23 @@ impl AppBackend for MockBackend {
             .cloud_ops
             .push("open_data_dir".to_owned());
         Ok(())
+    }
+
+    fn extension_data_bytes(&self, id: &str) -> u64 {
+        self.state
+            .lock()
+            .unwrap()
+            .ext_data_bytes
+            .get(id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn clear_extension_data(&self, id: &str) -> Result<u64, String> {
+        let mut st = self.state.lock().unwrap();
+        let freed = st.ext_data_bytes.remove(id).unwrap_or(0);
+        st.cloud_ops.push(format!("clear_extension_data:{id}"));
+        Ok(freed)
     }
 
     fn extension_source(&self, id: &str) -> Result<ExtensionSourceView, String> {
@@ -9520,6 +9538,65 @@ fn extension_settings_modal_renders_custom_settings_ui() -> Result<(), String> {
     assert_eq!(
         state.lock().unwrap().settings_ui_events,
         vec!["toggle_ms".to_owned()]
+    );
+    Ok(())
+}
+
+#[test]
+fn settings_modal_more_menu_clears_extension_cache_data() -> Result<(), String> {
+    let state = MockBackend::with_sample_data();
+    {
+        let mut st = state.lock().unwrap();
+        st.snapshot.extensions.push(ExtensionItem {
+            version: Some("1.0.0".into()),
+            online: false,
+            id: "com.test.cached-ext".into(),
+            name: "图片缓存扩展".into(),
+            separator: false,
+            folder: false,
+            folder_items: Vec::new(),
+            parent_folder: None,
+            enabled: true,
+            builtin: false,
+            error: None,
+            icon: Some("image".into()),
+            custom_icon: None,
+            default_icon: Some("image".into()),
+            description: Some("缓存清理测试扩展".into()),
+            fields: Vec::new(),
+            has_settings_ui: false,
+            app_filter: None,
+        });
+        st.ext_data_bytes
+            .insert("com.test.cached-ext".into(), 1_536_000);
+    }
+    let driver = Arc::new(MockUpdateDriver {
+        available: Mutex::new(None),
+        installed: AtomicBool::new(false),
+    });
+
+    let mut app = start_app_with(state.clone(), driver, 1);
+    app.wait_for("id:expand-com.test.cached-ext")?;
+    app.press("id:expand-com.test.cached-ext")?;
+    app.wait_for("id:modal-more-btn")?;
+    app.press("id:modal-more-btn")?;
+    app.wait_for("id:modal-clear-data")?;
+    app.wait_for("1.5 MB")?;
+    app.press("id:modal-clear-data")?;
+    app.wait_for("text:/已清除缓存数据/")?;
+    assert!(
+        state
+            .lock()
+            .unwrap()
+            .cloud_ops
+            .contains(&"clear_extension_data:com.test.cached-ext".to_owned())
+    );
+
+    app.press("id:modal-more-btn")?;
+    app.wait_for("id:modal-clear-data")?;
+    assert!(
+        app.screen().layout("1.5 MB")?.is_none(),
+        "size badge should disappear after clearing cache"
     );
     Ok(())
 }

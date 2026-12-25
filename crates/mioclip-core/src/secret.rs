@@ -11,6 +11,7 @@
 use base64::Engine as _;
 
 pub const DPAPI_PREFIX: &str = "dpapi:";
+pub const DPAPI_SCOPED_PREFIX: &str = "dpapi-scoped:";
 pub const KEYCHAIN_PREFIX: &str = "keychain:";
 pub const SECRET_SERVICE_PREFIX: &str = "secret-service:";
 
@@ -21,8 +22,29 @@ const KEYRING_SERVICE: &str = "com.unifan.mioclip";
 pub fn is_protected(stored: &str) -> bool {
     stored.is_empty()
         || stored.starts_with(DPAPI_PREFIX)
+        || stored.starts_with(DPAPI_SCOPED_PREFIX)
         || stored.starts_with(KEYCHAIN_PREFIX)
         || stored.starts_with(SECRET_SERVICE_PREFIX)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn sanitize_scope(scope: &str) -> String {
+    let sanitized: String = scope
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if sanitized.is_empty() {
+        "default".to_string()
+    } else {
+        sanitized
+    }
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -62,7 +84,7 @@ pub fn protect_named_secret(account: &str, plain: &str) -> String {
     #[cfg(target_os = "windows")]
     {
         let _ = account;
-        match win_dpapi::protect(plain.as_bytes()) {
+        match win_dpapi::protect(plain.as_bytes(), None) {
             Ok(cipher) => {
                 let encoded = base64::engine::general_purpose::STANDARD.encode(cipher);
                 format!("{DPAPI_PREFIX}{encoded}")
@@ -118,7 +140,7 @@ pub fn unprotect_secret(stored: &str) -> String {
                     return String::new();
                 }
             };
-            match win_dpapi::unprotect(&cipher) {
+            match win_dpapi::unprotect(&cipher, None) {
                 Ok(plain) => match String::from_utf8(plain) {
                     Ok(s) => s,
                     Err(e) => {
@@ -171,6 +193,126 @@ pub fn unprotect_secret(stored: &str) -> String {
     }
 }
 
+/// Protects a secret value bound to an isolation `scope` (e.g. extension ID).
+///
+/// - **Windows**: DPAPI with `p_optional_entropy = scope`, stored as `dpapi-scoped:<base64>`.
+///   Ciphertext encrypted under scope A cannot be decrypted under scope B.
+/// - **macOS / Linux**: Keychain / Secret Service account namespaced with `scope`.
+///
+/// Unlike [`protect_named_secret`], this does not short-circuit on `is_protected(plain)`
+/// so arbitrary JSON payloads are always encrypted under `scope`.
+pub fn protect_scoped_secret(scope: &str, account: &str, plain: &str) -> String {
+    if plain.is_empty() {
+        return String::new();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = account;
+        match win_dpapi::protect(plain.as_bytes(), Some(scope.as_bytes())) {
+            Ok(cipher) => {
+                let encoded = base64::engine::general_purpose::STANDARD.encode(cipher);
+                format!("{DPAPI_SCOPED_PREFIX}{encoded}")
+            }
+            Err(e) => {
+                tracing::warn!("scoped DPAPI protection failed, keeping plaintext: {e}");
+                plain.to_string()
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let key_id = format!("{}:{}", sanitize_scope(scope), key_id_for(account, plain));
+        match mac_keychain::store(&key_id, plain) {
+            Ok(()) => format!("{KEYCHAIN_PREFIX}{key_id}"),
+            Err(e) => {
+                tracing::warn!("scoped Keychain protection failed, keeping plaintext: {e}");
+                plain.to_string()
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let key_id = format!("{}:{}", sanitize_scope(scope), key_id_for(account, plain));
+        match linux_secret_service::store(&key_id, plain) {
+            Ok(()) => format!("{SECRET_SERVICE_PREFIX}{key_id}"),
+            Err(e) => {
+                tracing::warn!("scoped Secret Service protection failed, keeping plaintext: {e}");
+                plain.to_string()
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (scope, account);
+        plain.to_string()
+    }
+}
+
+/// Decrypts a secret produced by [`protect_scoped_secret`], enforcing that it belongs
+/// to `scope`. Returns `None` on scope mismatch or decryption failure.
+pub fn unprotect_scoped_secret(scope: &str, stored: &str) -> Option<String> {
+    if stored.is_empty() {
+        return Some(String::new());
+    }
+    if let Some(_encoded) = stored.strip_prefix(DPAPI_SCOPED_PREFIX) {
+        #[cfg(target_os = "windows")]
+        {
+            let cipher = base64::engine::general_purpose::STANDARD
+                .decode(_encoded.trim())
+                .ok()?;
+            let plain = win_dpapi::unprotect(&cipher, Some(scope.as_bytes())).ok()?;
+            String::from_utf8(plain).ok()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = scope;
+            None
+        }
+    } else if let Some(_key_id) = stored.strip_prefix(KEYCHAIN_PREFIX) {
+        #[cfg(target_os = "macos")]
+        {
+            let expected_prefix = format!("{}:", sanitize_scope(scope));
+            let trimmed = _key_id.trim();
+            if !trimmed.starts_with(&expected_prefix) {
+                return None;
+            }
+            mac_keychain::load(trimmed).ok()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = scope;
+            None
+        }
+    } else if let Some(_key_id) = stored.strip_prefix(SECRET_SERVICE_PREFIX) {
+        #[cfg(target_os = "linux")]
+        {
+            let expected_prefix = format!("{}:", sanitize_scope(scope));
+            let trimmed = _key_id.trim();
+            if !trimmed.starts_with(&expected_prefix) {
+                return None;
+            }
+            linux_secret_service::load(trimmed).ok()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = scope;
+            None
+        }
+    } else {
+        #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+        {
+            let _ = scope;
+            // Allow unprefixed plaintext only if platform fallback stored plaintext.
+            Some(stored.to_string())
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+        {
+            let _ = scope;
+            Some(stored.to_string())
+        }
+    }
+}
+
 #[cfg(target_os = "windows")]
 mod win_dpapi {
     use std::ptr;
@@ -209,21 +351,28 @@ mod win_dpapi {
 
     const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
 
-    pub fn protect(data: &[u8]) -> Result<Vec<u8>, String> {
+    pub fn protect(data: &[u8], entropy: Option<&[u8]>) -> Result<Vec<u8>, String> {
         let in_blob = DataBlob {
             cb_data: data.len() as u32,
             pb_data: data.as_ptr() as *mut u8,
         };
+        let entropy_blob = entropy.filter(|e| !e.is_empty()).map(|e| DataBlob {
+            cb_data: e.len() as u32,
+            pb_data: e.as_ptr() as *mut u8,
+        });
+        let entropy_ptr = entropy_blob
+            .as_ref()
+            .map_or(ptr::null(), |b| b as *const DataBlob);
         let mut out_blob = DataBlob {
             cb_data: 0,
             pb_data: ptr::null_mut(),
         };
-        // SAFETY: Both DataBlob pointers are valid for the synchronous call; output buffer is freed via LocalFree.
+        // SAFETY: DataBlob pointers are valid for the synchronous call; output buffer is freed via LocalFree.
         let ok = unsafe {
             CryptProtectData(
                 &in_blob,
                 ptr::null(),
-                ptr::null(),
+                entropy_ptr,
                 ptr::null_mut(),
                 ptr::null_mut(),
                 CRYPTPROTECT_UI_FORBIDDEN,
@@ -243,21 +392,28 @@ mod win_dpapi {
         Ok(result)
     }
 
-    pub fn unprotect(data: &[u8]) -> Result<Vec<u8>, String> {
+    pub fn unprotect(data: &[u8], entropy: Option<&[u8]>) -> Result<Vec<u8>, String> {
         let in_blob = DataBlob {
             cb_data: data.len() as u32,
             pb_data: data.as_ptr() as *mut u8,
         };
+        let entropy_blob = entropy.filter(|e| !e.is_empty()).map(|e| DataBlob {
+            cb_data: e.len() as u32,
+            pb_data: e.as_ptr() as *mut u8,
+        });
+        let entropy_ptr = entropy_blob
+            .as_ref()
+            .map_or(ptr::null(), |b| b as *const DataBlob);
         let mut out_blob = DataBlob {
             cb_data: 0,
             pb_data: ptr::null_mut(),
         };
-        // SAFETY: Both DataBlob pointers are valid for the synchronous call; output buffer is freed via LocalFree.
+        // SAFETY: DataBlob pointers are valid for the synchronous call; output buffer is freed via LocalFree.
         let ok = unsafe {
             CryptUnprotectData(
                 &in_blob,
                 ptr::null_mut(),
-                ptr::null(),
+                entropy_ptr,
                 ptr::null_mut(),
                 ptr::null_mut(),
                 CRYPTPROTECT_UI_FORBIDDEN,
@@ -398,5 +554,19 @@ mod tests {
         assert!(enc.starts_with(DPAPI_PREFIX));
         assert_eq!(protect_secret(&enc), enc);
         assert_eq!(unprotect_secret(&enc), "s3cr3t-应用密码");
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn scoped_secret_round_trip_and_cross_scope_isolation() {
+        let enc = protect_scoped_secret("ext.a", "k", "top-secret");
+        assert!(enc.starts_with(DPAPI_SCOPED_PREFIX));
+        assert!(!enc.contains("top-secret"));
+        assert!(is_protected(&enc));
+        assert_eq!(
+            unprotect_scoped_secret("ext.a", &enc),
+            Some("top-secret".to_string())
+        );
+        assert_eq!(unprotect_scoped_secret("ext.b", &enc), None);
     }
 }

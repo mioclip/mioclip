@@ -72,6 +72,7 @@ pub fn ensure_app_initialized() {
 /// Live application entrypoint component.
 #[component]
 pub fn App() -> impl IntoElement {
+    #[cfg(debug_assertions)]
     match nsh_core::storage::Storage::get_item("__mioclip_test_scene").as_deref() {
         Some("ui_engine") => {
             return crate::ui::test_scenes::ui_engine_test_window().into_element();

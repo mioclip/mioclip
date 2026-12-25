@@ -3,10 +3,10 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-/// Safety limit on read/write/append text file size (2 MiB).
-pub const MAX_TEXT_FILE_BYTES: usize = 2 * 1024 * 1024;
+/// Safety limit on read/write/append text file size (4 MiB).
+pub const MAX_TEXT_FILE_BYTES: usize = 4 * 1024 * 1024;
 
-fn resolve_path(raw: &str) -> Result<PathBuf, String> {
+pub(crate) fn resolve_path(raw: &str) -> Result<PathBuf, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("path must not be empty".into());
@@ -21,7 +21,7 @@ fn resolve_path(raw: &str) -> Result<PathBuf, String> {
     Ok(PathBuf::from(expanded))
 }
 
-fn ensure_parent_dir(path: &Path) -> Result<(), String> {
+pub(crate) fn ensure_parent_dir(path: &Path) -> Result<(), String> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -31,15 +31,33 @@ fn ensure_parent_dir(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+pub(crate) fn guard_not_protected_secret_path(path: &Path) -> Result<(), String> {
+    let Some((secret_dir, _)) = crate::current_secret_storage_target() else {
+        return Ok(());
+    };
+    if crate::storage::path_is_inside_dir(path, &secret_dir) {
+        return Err("access to protected secret storage is denied".into());
+    }
+    if let Some(local_root) = secret_dir.parent() {
+        let secrets_json = local_root.join("secrets.json");
+        if crate::storage::path_is_inside_dir(path, &secrets_json) {
+            return Err("access to protected secret storage is denied".into());
+        }
+    }
+    Ok(())
+}
+
 /// Returns whether a file or directory exists at `raw_path` after `~`/env expansion.
 pub fn exists(raw_path: &str) -> Result<bool, String> {
     let path = resolve_path(raw_path)?;
+    guard_not_protected_secret_path(&path)?;
     Ok(path.exists())
 }
 
 /// Reads a UTF-8 text file up to [`MAX_TEXT_FILE_BYTES`].
 pub fn read_text(raw_path: &str) -> Result<String, String> {
     let path = resolve_path(raw_path)?;
+    guard_not_protected_secret_path(&path)?;
     let meta = std::fs::metadata(&path).map_err(|e| format!("failed to stat file: {e}"))?;
     if !meta.is_file() {
         return Err("target path is not a regular file".into());
@@ -53,6 +71,31 @@ pub fn read_text(raw_path: &str) -> Result<String, String> {
     std::fs::read_to_string(&path).map_err(|e| format!("failed to read text file: {e}"))
 }
 
+fn enforce_data_dir_quota(path: &Path, new_file_bytes: u64) -> Result<(), String> {
+    let Some((root, ext_id)) = crate::current_data_dir_target() else {
+        return Ok(());
+    };
+    let data_dir = crate::storage::extension_data_dir(&root, &ext_id);
+    if !crate::storage::path_is_inside_dir(path, &data_dir) {
+        return Ok(());
+    }
+    let existing_dir_bytes = crate::storage::dir_size_bytes(&data_dir);
+    let existing_file_bytes = std::fs::metadata(path)
+        .ok()
+        .filter(|m| m.is_file())
+        .map_or(0, |m| m.len());
+    let projected = existing_dir_bytes
+        .saturating_sub(existing_file_bytes)
+        .saturating_add(new_file_bytes);
+    if projected > crate::storage::MAX_DATA_DIR_BYTES {
+        return Err(format!(
+            "extension dataDir quota exceeded ({} bytes limit)",
+            crate::storage::MAX_DATA_DIR_BYTES
+        ));
+    }
+    Ok(())
+}
+
 /// Atomically writes UTF-8 text up to [`MAX_TEXT_FILE_BYTES`], creating parent directories.
 pub fn write_text(raw_path: &str, content: &str) -> Result<(), String> {
     if content.len() > MAX_TEXT_FILE_BYTES {
@@ -62,6 +105,8 @@ pub fn write_text(raw_path: &str, content: &str) -> Result<(), String> {
         ));
     }
     let path = resolve_path(raw_path)?;
+    guard_not_protected_secret_path(&path)?;
+    enforce_data_dir_quota(&path, content.len() as u64)?;
     ensure_parent_dir(&path)?;
     tracing::info!(bytes = content.len(), "mioclip.fs.writeText");
 
@@ -90,6 +135,7 @@ pub fn append_text(raw_path: &str, content: &str) -> Result<(), String> {
         ));
     }
     let path = resolve_path(raw_path)?;
+    guard_not_protected_secret_path(&path)?;
     let current_len = match std::fs::metadata(&path) {
         Ok(m) => {
             if !m.is_file() {
@@ -105,6 +151,7 @@ pub fn append_text(raw_path: &str, content: &str) -> Result<(), String> {
             "resulting file would exceed {MAX_TEXT_FILE_BYTES} bytes limit"
         ));
     }
+    enforce_data_dir_quota(&path, current_len.saturating_add(content.len() as u64))?;
     ensure_parent_dir(&path)?;
     tracing::info!(bytes = content.len(), "mioclip.fs.appendText");
 

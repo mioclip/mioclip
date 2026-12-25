@@ -403,6 +403,14 @@ pub trait AppBackend: Send + Sync + 'static {
     fn open_data_dir(&self) -> Result<(), String> {
         Ok(())
     }
+    fn extension_data_bytes(&self, id: &str) -> u64 {
+        let _ = id;
+        0
+    }
+    fn clear_extension_data(&self, id: &str) -> Result<u64, String> {
+        let _ = id;
+        Ok(0)
+    }
 }
 
 pub(crate) type PopupAnchor = (f64, f64, &'static str, isize, Option<[f32; 4]>);
@@ -4171,6 +4179,24 @@ impl AppBackend for LiveBackend {
 
     fn open_data_dir(&self) -> Result<(), String> {
         backup::open_data_dir()
+    }
+
+    fn extension_data_bytes(&self, id: &str) -> u64 {
+        let (Some(data_base), Some(storage_base)) =
+            (settings::extension_data_dir(), settings::storage_dir())
+        else {
+            return 0;
+        };
+        mioclip_exec::storage::extension_local_bytes(&data_base, &storage_base, id)
+    }
+
+    fn clear_extension_data(&self, id: &str) -> Result<u64, String> {
+        let (Some(data_base), Some(storage_base)) =
+            (settings::extension_data_dir(), settings::storage_dir())
+        else {
+            return Err("找不到本地数据目录".into());
+        };
+        mioclip_exec::storage::clear_extension_local_data(&data_base, &storage_base, id)
     }
 
     fn extension_source(&self, id: &str) -> Result<ExtensionSourceView, String> {

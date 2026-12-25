@@ -222,6 +222,9 @@ fn translate_en(key: &str) -> Option<&'static str> {
         }
         "创建副本" => "Duplicate",
         "已创建扩展副本" => "Extension duplicated",
+        "清除缓存数据" => "Clear cache",
+        "已清除缓存数据" => "Cache cleared",
+        "暂无缓存数据" => "No cached data",
         "复制源码" => "Copy source",
         "复制为 Snippet" => "Copy as Snippet",
         "撤销排序" => "Undo layout",

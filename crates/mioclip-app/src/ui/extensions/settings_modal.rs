@@ -361,6 +361,16 @@ fn render_extension_modal_card(
         .child(footer)
 }
 
+fn format_cache_bytes(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_more_menu_popover(
     ext_id: String,
@@ -376,12 +386,26 @@ fn render_more_menu_popover(
     let id_badge = ext_id.clone();
     let id_summary = ext_id.clone();
     let id_src = ext_id.clone();
-    let id_dup = ext_id;
+    let id_dup = ext_id.clone();
+    let id_data = ext_id.clone();
+    let id_clear = ext_id;
     let backend_src = backend.clone();
     let inst_src = installer.clone();
-    let backend_dup = backend;
-    let inst_dup = installer;
+    let backend_dup = backend.clone();
+    let inst_dup = installer.clone();
+    let backend_data = backend.clone();
+    let backend_clear = backend;
+    let inst_clear = installer;
     let refresh_dup = on_refresh;
+    let refresh_data_on_open = if builtin {
+        None
+    } else {
+        Some((
+            signal(backend_data.extension_data_bytes(&id_data)),
+            backend_data,
+            id_data,
+        ))
+    };
 
     let has_app_filter = computed(move || {
         ext_by_id.with(|m| {
@@ -564,12 +588,80 @@ fn render_more_menu_popover(
                             .number_of_lines(1),
                     ),
             );
+        if let Some((data_bytes, _, _)) = refresh_data_on_open.as_ref() {
+            let data_bytes = *data_bytes;
+            menu = menu.child(
+                button()
+                    .test_id("modal-clear-data")
+                    .w_full()
+                    .h(px(30.0))
+                    .px(px(8.0))
+                    .rounded(px(6.0))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .hover(|s| s.bg(move || theme().muted))
+                    .active(|s| s.opacity(0.8))
+                    .on_press(move || {
+                        more_open.set(false);
+                        match backend_clear.clear_extension_data(&id_clear) {
+                            Ok(0) => inst_clear.set_info(t_owned("暂无缓存数据").to_string()),
+                            Ok(freed) => {
+                                data_bytes.set(0);
+                                inst_clear.set_info(format!(
+                                    "{} ({})",
+                                    t_owned("已清除缓存数据"),
+                                    format_cache_bytes(freed)
+                                ));
+                            }
+                            Err(err) => inst_clear.set_error(err),
+                        }
+                    })
+                    .child(icon(IconName::Database, 14.0, 1.8, move || {
+                        theme().muted_foreground
+                    }))
+                    .child(
+                        text(|| t_owned("清除缓存数据"))
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .text_size(px(12.5))
+                            .text_color(text_primary)
+                            .number_of_lines(1),
+                    )
+                    .child(when(
+                        move || data_bytes.get() > 0,
+                        move || {
+                            view()
+                                .px(px(6.0))
+                                .h(px(18.0))
+                                .rounded_full()
+                                .items_center()
+                                .justify_center()
+                                .bg(AdaptiveColor::new(
+                                    rgb(0x000000).opacity(0.06),
+                                    rgb(0xFFFFFF).opacity(0.10),
+                                ))
+                                .child(
+                                    text(move || {
+                                        SharedString::from(format_cache_bytes(data_bytes.get()))
+                                    })
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(text_muted),
+                                )
+                        },
+                    )),
+            );
+        }
     }
 
     popover()
         .open(move || Some(more_open.get()))
         .on_open_change(move |ev: &PopoverEvent| {
             if let PopoverEvent::OpenChange(next, _) = ev {
+                if *next && let Some((sig, b, id)) = refresh_data_on_open.as_ref() {
+                    sig.set(b.extension_data_bytes(id));
+                }
                 more_open.set(*next);
             }
         })

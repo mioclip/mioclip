@@ -25,6 +25,7 @@ pub mod sidebar;
 pub mod startup_hud;
 pub mod statistics;
 pub mod surface;
+#[cfg(debug_assertions)]
 pub mod test_scenes;
 pub mod theme;
 pub mod update_card;

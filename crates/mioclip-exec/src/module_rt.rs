@@ -223,7 +223,30 @@ globalThis.mioclip = {{
     clipboard: {{ read: function() {{ return ""; }}, write: noop, get text() {{ return ""; }}, set text(v) {{}} }},
     run: function() {{ return {{ stdout: "", stderr: "", code: -1 }}; }},
     spawn: function() {{ return {{ ok: false, pid: 0, error: "disabled during populate" }}; }},
-    fetch: function() {{ throw new Error("network disabled during populate"); }}
+    fetch: function() {{ throw new Error("network disabled during populate"); }},
+    download: function() {{ throw new Error("network disabled during populate"); }},
+    downloadAll: function() {{ throw new Error("network disabled during populate"); }},
+    storage: {{
+        get: function() {{ return null; }},
+        set: noop,
+        remove: noop,
+        clear: noop,
+        keys: function() {{ return []; }},
+        sync: {{
+            get: function() {{ return null; }},
+            set: noop,
+            remove: noop,
+            clear: noop,
+            keys: function() {{ return []; }}
+        }},
+        secret: {{
+            get: function() {{ throw new Error("secret storage disabled during populate"); }},
+            set: function() {{ throw new Error("secret storage disabled during populate"); }},
+            remove: function() {{ throw new Error("secret storage disabled during populate"); }},
+            clear: function() {{ throw new Error("secret storage disabled during populate"); }},
+            keys: function() {{ throw new Error("secret storage disabled during populate"); }}
+        }}
+    }}
 }};
 globalThis.mioclip.pasteboard = globalThis.mioclip.clipboard;
 globalThis.popclip = globalThis.mioclip;
@@ -1093,16 +1116,80 @@ exports.onSettingsAction = function(ev) {
             prefs["deeplUrl"],
             serde_json::json!("https://api-free.deepl.com/v2/translate")
         );
-        // Secret MUST stay strictly in local storage, never inside sync prefs!
+        // Secret MUST stay strictly in OS-encrypted secret_storage, never inside sync or local cache!
         assert!(prefs.get("deeplKey").is_none());
-        let secrets = crate::storage::get(&local_dir, &ext_id, "mt_secrets").unwrap();
-        assert!(!secrets.is_null(), "mt_secrets saved in local storage");
+        let secret_dir = local_dir.parent().unwrap().join("secret_storage");
+        let secrets = crate::storage::secret_get(&secret_dir, &ext_id, "mt_secrets").unwrap();
+        assert!(!secrets.is_null(), "mt_secrets saved in secret_storage");
         assert_eq!(secrets["deeplKey"], serde_json::json!("secret-key-123:fx"));
+        #[cfg(target_os = "windows")]
+        {
+            let raw_secret_file = std::fs::read_to_string(
+                secret_dir.join(format!("{}.json", crate::storage::sanitize_id(&ext_id))),
+            )
+            .unwrap();
+            assert!(!raw_secret_file.contains("secret-key-123:fx"));
+            assert!(raw_secret_file.contains(mioclip_core::secret::DPAPI_SCOPED_PREFIX));
+        }
+        assert!(
+            crate::storage::get(&local_dir, &ext_id, "mt_secrets")
+                .unwrap()
+                .is_null(),
+            "mt_secrets must not remain in plaintext local storage"
+        );
         assert!(
             crate::storage::get(&sync_dir, &ext_id, "mt_secrets")
                 .unwrap()
                 .is_null()
         );
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn populate_module_blocks_download_and_download_all() {
+        let opts = HashMap::new();
+        let inv = test_inv("hi", &opts);
+        for call in [
+            r#"mioclip.download("https://example.com/a.png", "a.png")"#,
+            r#"mioclip.downloadAll([{ url: "https://example.com/a.png", path: "a.png" }])"#,
+        ] {
+            let src = ScriptSource::Inline(format!(
+                "exports.actions = () => {{ {call}; return [{{ title: 'x', code: () => {{}} }}]; }};"
+            ));
+            assert!(
+                populate_module(&src, None, &inv, 200).is_err(),
+                "expected populate_module to reject {call}"
+            );
+            let caught_src = ScriptSource::Inline(format!(
+                "exports.actions = () => {{ try {{ {call}; return [{{ title: 'no-err', code: () => {{}} }}]; }} catch (e) {{ return [{{ title: String(e && e.message ? e.message : e), code: () => {{}} }}]; }} }};"
+            ));
+            let items = populate_module(&caught_src, None, &inv, 200).unwrap();
+            assert_eq!(items.len(), 1);
+            assert!(
+                items[0].title.contains("network disabled during populate"),
+                "expected network disabled error for {call}, got: {}",
+                items[0].title
+            );
+        }
+    }
+
+    #[test]
+    fn populate_module_blocks_secret_storage() {
+        let opts = HashMap::new();
+        let inv = test_inv("hi", &opts);
+        let src = ScriptSource::Inline(
+            r#"exports.actions = () => { mioclip.storage.secret.get("k"); return [{ title: 'x', code: () => {} }]; };"#.into(),
+        );
+        assert!(populate_module(&src, None, &inv, 200).is_err());
+
+        let caught_src = ScriptSource::Inline(
+            r#"exports.actions = () => { try { mioclip.storage.secret.get("k"); return [{ title: 'no-err', code: () => {} }]; } catch (e) { return [{ title: String(e && e.message ? e.message : e), code: () => {} }]; } };"#.into(),
+        );
+        let items = populate_module(&caught_src, None, &inv, 200).unwrap();
+        assert!(
+            items[0]
+                .title
+                .contains("secret storage disabled during populate")
+        );
     }
 }
