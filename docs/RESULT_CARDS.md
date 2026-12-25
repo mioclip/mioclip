@@ -474,11 +474,11 @@ mioclip.showUI({
 - **无状态与并发取消**：回调每次都会重新创建轻量 QuickJS 上下文并在完成后立刻释放；如果用户在同一个气泡里连续切换语言，前一次尚未完成的回调会被自动取消。
 - **默认值与局部刷新**：`select` 的 `value` 和 `toggle` 的 `checked` 只在控件 `id` 尚未写入 `values` 时作为初始值填入，因此后续 `patchUI` 更新其他卡片时不会把用户已经选好的语言/开关重置。
 - **源码参考**：
-  - 协议、纯 Rust 状态模型与事务引擎：`crates/mioclip-exec/src/ui/`（`mod.rs`、`schema.rs`、`ops.rs`、`sanitize.rs`、`normalize.rs`、`model.rs`、`runtime.rs`、`tests.rs`；保留 `pub use ui as card;` 兼容重导出）
+  - 协议、纯 Rust 状态模型与事务引擎：`crates/mioclip-exec/src/ui/`（`mod.rs`、`schema.rs`、`ops.rs`、`sanitize.rs`、`normalize.rs`、`model/`（`mod.rs`、`patch.rs`、`v1_compat.rs`）、`runtime.rs`、`tests.rs`；保留 `pub use ui as card;` 兼容重导出）
   - 跨平台朗读：`crates/mioclip-exec/src/speak.rs`
-  - JS API / `fetchAll` / `onUIAction`：`crates/mioclip-exec/src/javascript.rs`、`crates/mioclip-exec/src/module_rt.rs`
+  - JS API / `fetchAll` / `onUIAction`：`crates/mioclip-exec/src/javascript/`、`crates/mioclip-exec/src/module_rt.rs`
   - 原生 NSH keyed `each()` 渲染器：`crates/mioclip-app/src/ui/card_view/`（`mod.rs`、`store.rs`、`style.rs`、`containers.rs`、`display.rs`、`controls.rs`、`interaction.rs`）
-  - 气泡壳与 Pin 窗口：`crates/mioclip-app/src/ui/action_bar.rs`、`crates/mioclip-app/src/ui/shell.rs`
+  - 气泡壳与 Pin 窗口：`crates/mioclip-app/src/ui/action_bar/`、`crates/mioclip-app/src/ui/shell/`
 
 ---
 

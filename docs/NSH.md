@@ -13,7 +13,7 @@ MioClip 默认开启自动划词。安装版和便携版共用 `%LOCALAPPDATA%\c
 - `local/locals.json` 保存本机专属与显示配置，包括主题颜色、窗口材质、启动选项、静默启动、快捷键、更新来源和 `path` 类型的扩展参数。备份与恢复完全不触碰该文件。
 - `local/secrets.json` 单独保存 `secret` 类型的扩展参数。导出/上传时勾选“包含扩展密钥”才打包为 `secrets.json`，恢复时包内包含该标志才覆盖或清空本机 `local/secrets.json`。
 - `local/` 目录下同时存放 `cloud_sync.json`、`stats.json`、`mioclip.log` 和 `rules_cache/`。
-- 新字段默认只保存在 `local/locals.json`。需要跨设备共享时，在 `mioclip-runtime/src/settings.rs` 的 `Settings::shared` 中明确登记并补充测试。同步导出调用 `Settings::sync_value()`，不要直接序列化完整运行状态或上传整个配置目录。
+- 新字段默认只保存在 `local/locals.json`。需要跨设备共享时，在 `mioclip-runtime/src/settings/mod.rs` 的 `Settings::shared` 中明确登记并补充测试。同步导出调用 `Settings::sync_value()`，不要直接序列化完整运行状态或上传整个配置目录。
 - 读取时按照相同的字段归属过滤两个文件。只修改本机偏好时，不重写内容未变的 `settings.json`。
 
 ## 扩展操作

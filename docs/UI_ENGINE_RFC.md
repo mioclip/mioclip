@@ -56,16 +56,16 @@
 
 ## 3. 现状瓶颈诊断（基于 `cb3d232`）
 
-对照现有源码（[card.rs](../crates/mioclip-exec/src/card.rs)、[javascript.rs](../crates/mioclip-exec/src/javascript.rs)、[card_view.rs](../crates/mioclip-app/src/ui/card_view.rs)、[shell.rs](../crates/mioclip-app/src/ui/shell.rs)、[backend/mod.rs](../crates/mioclip-app/src/backend/mod.rs)），存在 5 个根问题：
+对照现有源码（[card.rs](../crates/mioclip-exec/src/card.rs)、[javascript/mod.rs](../crates/mioclip-exec/src/javascript/mod.rs)、[card_view.rs](../crates/mioclip-app/src/ui/card_view.rs)、[shell/mod.rs](../crates/mioclip-app/src/ui/shell/mod.rs)、[backend/mod.rs](../crates/mioclip-app/src/backend/mod.rs)），存在 5 个根问题：
 
 1. **顶层 block 粗粒度重绘**：[card_view.rs](../crates/mioclip-app/src/ui/card_view.rs) 使用 `Signal<ResultCardDoc>` 与顶层 `block_memo`。若 `scroll` 中第 100 条消息变化，整个顶层 `scroll` 均会失效并重建子树，破坏滚动态与焦点。
-2. **双重提交风险**：[javascript.rs](../crates/mioclip-exec/src/javascript.rs) 在 `showUI`/`patchUI` 中既实时 `emit_live_card(...)`，又在本地维护 `show_card` 并在脚本结束通过 `Effect::ShowCard` 返回最终快照。新增 `appendChildren`/`appendText`/`pushUI`/`toast` 等非幂等操作后会造成重复提交或覆盖用户编辑态。
+2. **双重提交风险**：[javascript/mod.rs](../crates/mioclip-exec/src/javascript/mod.rs) 在 `showUI`/`patchUI` 中既实时 `emit_live_card(...)`，又在本地维护 `show_card` 并在脚本结束通过 `Effect::ShowCard` 返回最终快照。新增 `appendChildren`/`appendText`/`pushUI`/`toast` 等非幂等操作后会造成重复提交或覆盖用户编辑态。
 3. **割裂的双传输通道**：首次执行走 `pending_card_patches` JSON 字符串队列，`onUIAction` 走 `CardStreamEvent` channel，增加新宿主指令需双份维护。
 4. **缺少动态 CRUD、事务原子性、根 `state` 更新与异步归属信封**：没有 `UiEnvelope`（`window_id`/`view_id`/`generation`/`execution_id`/`sequence`），在引入 `ViewStack` 后无法防止过期请求污染新页面。
 5. **单文件膨胀与桌面交互缺口**：`card.rs`（2,477 行）与 `card_view.rs`（2,363 行）重复声明节点通用字段；缺少 `progress`、`toast`、`confirm`、`shortcuts`、`pushUI`/`popUI`、`window.resizable` 与零 JS `filterBy`。
 
 > **已核实的现有能力**：
-> - 网络流式分片 **已在 [javascript.rs](../crates/mioclip-exec/src/javascript.rs) 实现** `mioclip.fetch(url, { onChunk })`（`__mioclip_native_fetch_stream`），AI 流式场景可直接复用，无需新增网络流 API。
+> - 网络流式分片 **已在 [javascript/mod.rs](../crates/mioclip-exec/src/javascript/mod.rs) 实现** `mioclip.fetch(url, { onChunk })`（`__mioclip_native_fetch_stream`），AI 流式场景可直接复用，无需新增网络流 API。
 > - `nsh-core-0.11.0` 原生已提供 keyed `each(items, key, row)`（在 `src/element/flow.rs` 中保留未变更项的节点与绑定）以及 `ElementRef::{focus, blur, scroll_to, scroll_to_end}`。
 
 ---

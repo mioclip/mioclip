@@ -1,8 +1,8 @@
 # MioClip AGENTS.md
 
 ## 模块结构
-- `crates/mioclip-app`：Rust + NSH 桌面端（主界面、动作条、托盘、规则、统计、i18n、更新）— [`lib.rs`](crates/mioclip-app/src/lib.rs), [`shell.rs`](crates/mioclip-app/src/ui/shell.rs), [`backend/mod.rs`](crates/mioclip-app/src/backend/mod.rs)
-- `crates/mioclip-runtime`：选区抓词、配置持久化、规则订阅、动作调度 — [`capture.rs`](crates/mioclip-runtime/src/capture.rs), [`settings.rs`](crates/mioclip-runtime/src/settings.rs)
+- `crates/mioclip-app`：Rust + NSH 桌面端（主界面、动作条、托盘、规则、统计、i18n、更新）— [`lib.rs`](crates/mioclip-app/src/lib.rs), [`shell/mod.rs`](crates/mioclip-app/src/ui/shell/mod.rs), [`backend/mod.rs`](crates/mioclip-app/src/backend/mod.rs)
+- `crates/mioclip-runtime`：选区抓词、配置持久化、规则订阅、动作调度 — [`capture.rs`](crates/mioclip-runtime/src/capture.rs), [`settings/mod.rs`](crates/mioclip-runtime/src/settings/mod.rs)
 - `crates/mioclip-ext`：PopClip 扩展清单解析、Matcher、动作编译 — [`matching.rs`](crates/mioclip-ext/src/matching.rs), [`runtime.rs`](crates/mioclip-ext/src/runtime.rs)
 - `crates/mioclip-exec`：扩展执行引擎（QuickJS / PowerShell / Shell / URL / 按键）— [`lib.rs`](crates/mioclip-exec/src/lib.rs)
 - `crates/mioclip-core`：基础模型、选区捕获、规则引擎与清单校验 — [`rules.rs`](crates/mioclip-core/src/rules.rs), [`manifest/mod.rs`](crates/mioclip-core/src/manifest/mod.rs)
