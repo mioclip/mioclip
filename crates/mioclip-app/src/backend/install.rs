@@ -79,7 +79,11 @@ fn download_with_mirrors(canonical_url: &str, update_priority: &str) -> Result<V
         crate::backend::store::is_allowed_store_url(&u),
         "请使用 HTTPS 扩展包直链 / HTTPS package URL required"
     );
-    let agent = mioclip_exec::http::agent(Duration::from_secs(30), true);
+    let agent = if u.scheme().eq_ignore_ascii_case("https") {
+        mioclip_exec::http::https_agent(Duration::from_secs(30), true)
+    } else {
+        mioclip_exec::http::loopback_http_agent(Duration::from_secs(30), true)
+    };
     let mut last_err = None;
     for candidate in crate::backend::store::package_candidate_urls(u.as_str(), update_priority) {
         match agent.get(&candidate).call() {
@@ -287,7 +291,7 @@ pub fn finish(key: &str, confirm: bool) -> Result<()> {
     let result = (|| -> Result<()> {
         fs::rename(&new, &target)?;
         if let Some(url) = source {
-            model.prefs.extension_sources.insert(id, url);
+            model.prefs.extension_sources.insert(id.clone(), url);
         } else {
             model.prefs.extension_sources.remove(&id);
         }
@@ -310,6 +314,9 @@ pub fn finish(key: &str, confirm: bool) -> Result<()> {
             anyhow::bail!("Recovery files: {}", temp.keep().display());
         }
         return Err(error);
+    }
+    if old.is_some() {
+        crate::backend::revoke_extension_cards(&mut model, &id);
     }
     Ok(())
 }
@@ -394,6 +401,9 @@ pub fn install_from_store(
             anyhow::bail!("Recovery files: {}", temp.keep().display());
         }
         return Err(error);
+    }
+    if updated {
+        crate::backend::revoke_extension_cards(&mut model, &id);
     }
 
     Ok(crate::backend::types::StoreInstallResult {
@@ -624,7 +634,10 @@ pub fn finish_update_all(ticket: &str, confirm: bool, selected_ids: &[String]) -
         })();
 
         match step {
-            Ok(()) => updated += 1,
+            Ok(()) => {
+                crate::backend::revoke_extension_cards(&mut model, &id);
+                updated += 1;
+            }
             Err(e) => failed.push(json!({
                 "id": id,
                 "name": name,

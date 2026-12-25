@@ -97,8 +97,13 @@ pub fn protect_named_secret(account: &str, plain: &str) -> String {
     }
     #[cfg(target_os = "macos")]
     {
+        use base64::Engine as _;
         let key_id = key_id_for(account, plain);
-        match mac_keychain::store(&key_id, plain) {
+        let encoded = format!(
+            "b64:{}",
+            base64::engine::general_purpose::STANDARD.encode(plain.as_bytes())
+        );
+        match mac_keychain::store(&key_id, &encoded) {
             Ok(()) => format!("{KEYCHAIN_PREFIX}{key_id}"),
             Err(e) => {
                 tracing::warn!("Keychain protection failed, keeping plaintext: {e}");
@@ -161,8 +166,21 @@ pub fn unprotect_secret(stored: &str) -> String {
     } else if let Some(_key_id) = stored.strip_prefix(KEYCHAIN_PREFIX) {
         #[cfg(target_os = "macos")]
         {
+            use base64::Engine as _;
             match mac_keychain::load(_key_id.trim()) {
-                Ok(val) => val,
+                Ok(raw) => {
+                    if let Some(b64) = raw.strip_prefix("b64:") {
+                        match base64::engine::general_purpose::STANDARD.decode(b64.trim()) {
+                            Ok(bytes) => String::from_utf8(bytes).unwrap_or_default(),
+                            Err(e) => {
+                                tracing::warn!("invalid base64 in Keychain secret {_key_id}: {e}");
+                                String::new()
+                            }
+                        }
+                    } else {
+                        raw
+                    }
+                }
                 Err(e) => {
                     tracing::warn!("Keychain lookup failed for {_key_id}: {e}");
                     String::new()
@@ -219,8 +237,13 @@ pub fn protect_scoped_secret(scope: &str, account: &str, plain: &str) -> Result<
     }
     #[cfg(target_os = "macos")]
     {
+        use base64::Engine as _;
         let key_id = format!("{}:{}", sanitize_scope(scope), key_id_for(account, plain));
-        match mac_keychain::store(&key_id, plain) {
+        let encoded = format!(
+            "b64:{}",
+            base64::engine::general_purpose::STANDARD.encode(plain.as_bytes())
+        );
+        match mac_keychain::store(&key_id, &encoded) {
             Ok(()) => Ok(format!("{KEYCHAIN_PREFIX}{key_id}")),
             Err(e) => Err(format!("scoped Keychain protection failed: {e}")),
         }
@@ -263,12 +286,21 @@ pub fn unprotect_scoped_secret(scope: &str, stored: &str) -> Option<String> {
     } else if let Some(_key_id) = stored.strip_prefix(KEYCHAIN_PREFIX) {
         #[cfg(target_os = "macos")]
         {
+            use base64::Engine as _;
             let expected_prefix = format!("{}:", sanitize_scope(scope));
             let trimmed = _key_id.trim();
             if !trimmed.starts_with(&expected_prefix) {
                 return None;
             }
-            mac_keychain::load(trimmed).ok()
+            let raw = mac_keychain::load(trimmed).ok()?;
+            if let Some(b64) = raw.strip_prefix("b64:") {
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(b64.trim())
+                    .ok()?;
+                String::from_utf8(bytes).ok()
+            } else {
+                Some(raw)
+            }
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -296,6 +328,50 @@ pub fn unprotect_scoped_secret(scope: &str, stored: &str) -> Option<String> {
         let _ = scope;
         None
     }
+}
+
+/// Deletes an OS keyring entry created by [`protect_scoped_secret`] when present.
+///
+/// On Windows, scoped DPAPI ciphertext lives inside the caller's JSON file so this
+/// is a no-op returning `Ok(())`.
+pub fn delete_scoped_secret(scope: &str, stored: &str) -> Result<(), String> {
+    if stored.is_empty() {
+        return Ok(());
+    }
+    if let Some(_key_id) = stored.strip_prefix(KEYCHAIN_PREFIX) {
+        #[cfg(target_os = "macos")]
+        {
+            let expected_prefix = format!("{}:", sanitize_scope(scope));
+            let trimmed = _key_id.trim();
+            if !trimmed.starts_with(&expected_prefix) {
+                return Ok(());
+            }
+            return mac_keychain::delete(trimmed);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = scope;
+            return Ok(());
+        }
+    }
+    if let Some(_key_id) = stored.strip_prefix(SECRET_SERVICE_PREFIX) {
+        #[cfg(target_os = "linux")]
+        {
+            let expected_prefix = format!("{}:", sanitize_scope(scope));
+            let trimmed = _key_id.trim();
+            if !trimmed.starts_with(&expected_prefix) {
+                return Ok(());
+            }
+            return linux_secret_service::delete(trimmed);
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = scope;
+            return Ok(());
+        }
+    }
+    let _ = scope;
+    Ok(())
 }
 
 #[cfg(target_os = "windows")]
@@ -465,6 +541,30 @@ mod mac_keychain {
             Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
         }
     }
+
+    pub fn delete(account: &str) -> Result<(), String> {
+        let output = Command::new("/usr/bin/security")
+            .args([
+                "delete-generic-password",
+                "-s",
+                KEYRING_SERVICE,
+                "-a",
+                account,
+            ])
+            .output()
+            .map_err(|e| e.to_string())?;
+        // Exit code 44 is errSecItemNotFound on macOS.
+        if output.status.success() || output.status.code() == Some(44) {
+            Ok(())
+        } else {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            if stderr.to_ascii_lowercase().contains("could not be found") {
+                Ok(())
+            } else {
+                Err(stderr)
+            }
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -510,6 +610,18 @@ mod linux_secret_service {
             Ok(String::from_utf8_lossy(&output.stdout)
                 .trim_end_matches(['\r', '\n'])
                 .to_string())
+        } else {
+            Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
+        }
+    }
+
+    pub fn delete(account: &str) -> Result<(), String> {
+        let output = Command::new("secret-tool")
+            .args(["clear", "service", KEYRING_SERVICE, "account", account])
+            .output()
+            .map_err(|e| e.to_string())?;
+        if output.status.success() {
+            Ok(())
         } else {
             Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
         }

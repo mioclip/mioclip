@@ -18,7 +18,18 @@ pub(crate) fn resolve_path(raw: &str) -> Result<PathBuf, String> {
     if expanded.trim().is_empty() {
         return Err("expanded path is empty".into());
     }
-    Ok(PathBuf::from(expanded))
+    let out = PathBuf::from(expanded);
+    #[cfg(windows)]
+    {
+        use std::path::Component;
+        if out
+            .components()
+            .any(|c| matches!(c, Component::Normal(seg) if seg.to_string_lossy().contains(':')))
+        {
+            return Err("NTFS alternate data streams are not allowed".into());
+        }
+    }
+    Ok(out)
 }
 
 pub(crate) fn ensure_parent_dir(path: &Path) -> Result<(), String> {
@@ -147,7 +158,9 @@ pub fn write_text(raw_path: &str, content: &str) -> Result<(), String> {
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("mioclip");
-    let tmp_name = format!(".{file_name}.mioclip-tmp-{}", std::process::id());
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_name = format!(".{file_name}.mioclip-tmp-{}-{seq}", std::process::id());
     let tmp_path = path.with_file_name(tmp_name);
     if std::fs::write(&tmp_path, content.as_bytes()).is_ok() {
         if std::fs::rename(&tmp_path, &path).is_ok() {

@@ -399,10 +399,10 @@ pub(crate) fn render_container_node(
                     let st_val = node_sig_s
                         .and_then(|s| s.try_get())
                         .and_then(|n| match n {
-                            CardNode::Group { status, .. } => status,
+                            CardNode::Group { status, .. } => Some(status),
                             _ => None,
                         })
-                        .or_else(|| status_fallback.clone());
+                        .unwrap_or_else(|| status_fallback.clone());
                     match st_val.as_deref() {
                         Some("loading") => text(SharedString::from("…"))
                             .text_size(px(12.0))
@@ -918,7 +918,16 @@ fn render_vertical_children(
         let ds_m = drag_state.clone();
         let ds_r = drag_state.clone();
         let ds_t = drag_state.clone();
+        let ds_cl = drag_state.clone();
         let ds_vis = drag_state.clone();
+        cleanup(move || {
+            if ds_cl.dragging_key.get_untracked() == Some(child_key) {
+                let _ = ds_cl.dragging_key.try_set(None);
+                let _ = ds_cl.drag_from_idx.try_set(None);
+                let _ = ds_cl.target_idx.try_set(None);
+                let _ = ds_cl.drag_dy.try_set(0.0);
+            }
+        });
         let ds_z = drag_state.clone();
         let ds_dur = drag_state.clone();
         let ds_ty = drag_state.clone();

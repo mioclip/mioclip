@@ -644,10 +644,10 @@ pub(crate) fn render_display_node(
                 let lbl = ns_lbl
                     .and_then(|s| s.try_get())
                     .and_then(|n| match n {
-                        CardNode::Progress { label, .. } => label,
+                        CardNode::Progress { label, .. } => Some(label),
                         _ => None,
                     })
-                    .or_else(|| init_l.clone());
+                    .unwrap_or_else(|| init_l.clone());
                 let Some(lbl_txt) = lbl.filter(|s| !s.is_empty()) else {
                     return view().into_element();
                 };
@@ -669,10 +669,10 @@ pub(crate) fn render_display_node(
                 let tone = ns_tone
                     .and_then(|s| s.try_get())
                     .and_then(|n| match n {
-                        CardNode::Progress { tone, .. } => tone,
+                        CardNode::Progress { tone, .. } => Some(tone),
                         _ => None,
                     })
-                    .or_else(|| init_t.clone());
+                    .unwrap_or_else(|| init_t.clone());
                 let fill_color = tone_color(tone.as_deref().or(Some("primary")));
                 let track = view()
                     .w_full()

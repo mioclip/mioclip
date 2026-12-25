@@ -574,6 +574,7 @@ pub(super) fn deliver(event: Message) {
     let rev = m.revision.wrapping_add(1);
     let anchor_x = to_logical_x(anchor.x) + m.prefs.bar_offset_x as f64;
     let place_str = if placed_above { "above" } else { "below" };
+    crate::backend::model::clear_and_cancel(&mut m.active_cancel);
     m.last_anchor = Some((anchor_x, y, place_str, s.hwnd, work_area));
     m.last_scale = scale;
     m.current_labels = labels.clone();

@@ -436,9 +436,19 @@ fn fetch_and_parse_index(
     timeout_secs: u64,
     now: u64,
 ) -> Result<(StoreCatalog, Option<String>), String> {
-    let agent = mioclip_exec::http::agent(Duration::from_secs(timeout_secs), false);
+    let https_agent = mioclip_exec::http::https_agent(Duration::from_secs(timeout_secs), false);
+    let loopback_agent =
+        mioclip_exec::http::loopback_http_agent(Duration::from_secs(timeout_secs), false);
     let mut last_err = None;
     for candidate in candidates {
+        let is_https = candidate
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("https://"));
+        let agent = if is_https {
+            &https_agent
+        } else {
+            &loopback_agent
+        };
         let resp = match agent.get(candidate).call() {
             Ok(r) => r,
             Err(e) => {

@@ -195,7 +195,12 @@ pub(super) fn register_sync_net_bindings<'js>(
                                     full_body.push_str(&tail);
                                 }
                                 if let Err(e) = on_chunk.call::<_, Value<'_>>((tail,)) {
-                                    callback_error = Some(e.to_string());
+                                    let exc = on_chunk.ctx().catch();
+                                    let msg = exc
+                                        .as_exception()
+                                        .and_then(|ex| ex.message())
+                                        .unwrap_or_else(|| e.to_string());
+                                    callback_error = Some(msg);
                                 }
                             }
                             break;
@@ -219,7 +224,12 @@ pub(super) fn register_sync_net_bindings<'js>(
                                     }
                                 }
                                 Err(e) => {
-                                    callback_error = Some(e.to_string());
+                                    let exc = on_chunk.ctx().catch();
+                                    let msg = exc
+                                        .as_exception()
+                                        .and_then(|ex| ex.message())
+                                        .unwrap_or_else(|| e.to_string());
+                                    callback_error = Some(msg);
                                     break;
                                 }
                             }
@@ -322,12 +332,12 @@ pub(super) fn register_sync_net_bindings<'js>(
                 let mut handles = Vec::with_capacity(total);
                 for (idx, req) in capped.into_iter().enumerate() {
                     let tx_i = tx.clone();
+                    let worker_timeout = Duration::from_millis(
+                        req.timeout.unwrap_or(15_000).clamp(500, 60_000),
+                    )
+                    .min(total_remaining);
                     handles.push(std::thread::spawn(move || {
-                        let timeout_ms = req.timeout.unwrap_or(15_000).clamp(500, 60_000);
-                        let agent = crate::http::agent(
-                            std::time::Duration::from_millis(timeout_ms),
-                            false,
-                        );
+                        let agent = crate::http::agent(worker_timeout, false);
                         let method = req
                             .method
                             .as_deref()
@@ -405,7 +415,7 @@ pub(super) fn register_sync_net_bindings<'js>(
                 let mut ordered = vec![serde_json::Value::Null; total];
                 let mut received = 0usize;
                 while received < total {
-                    if crate::is_cancelled() {
+                    if crate::is_cancelled() || started.elapsed() >= MAX_TOTAL_SCRIPT_TIMEOUT {
                         break;
                     }
                     match rx.recv_timeout(std::time::Duration::from_millis(50)) {
@@ -413,17 +423,26 @@ pub(super) fn register_sync_net_bindings<'js>(
                             received += 1;
                             let val_str = val.to_string();
                             ordered[idx] = val;
-                            let _ = on_result.call::<_, rquickjs::Value>((idx as i32, val_str));
+                            if let Err(err) =
+                                on_result.call::<_, rquickjs::Value>((idx as i32, val_str))
+                            {
+                                let _ = on_result.ctx().catch();
+                                tracing::warn!(idx, error = %err, "fetchAll on_result callback failed");
+                            }
                         }
                         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
                         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                     }
                 }
-                if !crate::is_cancelled() {
+                if !crate::is_cancelled() && started.elapsed() < MAX_TOTAL_SCRIPT_TIMEOUT {
                     for h in handles {
                         let _ = h.join();
                     }
                 }
+                let post_deadline_ms = (started.elapsed() + SCRIPT_TIMEOUT)
+                    .min(MAX_TOTAL_SCRIPT_TIMEOUT)
+                    .as_millis() as u64;
+                fetch_all_deadline.store(post_deadline_ms, Ordering::Relaxed);
                 serde_json::Value::Array(ordered).to_string()
             },
         )
@@ -654,15 +673,22 @@ pub(super) fn register_sync_net_bindings<'js>(
                         }
                         let val_str = val.to_string();
                         ordered[idx] = val;
-                        let _ = on_result.call::<_, rquickjs::Value>((idx as i32, val_str));
+                        if let Err(err) =
+                            on_result.call::<_, rquickjs::Value>((idx as i32, val_str))
+                        {
+                            let _ = on_result.ctx().catch();
+                            tracing::warn!(idx, error = %err, "downloadAll on_result callback failed");
+                        }
                     }
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                 }
             }
             batch_cancel.store(true, Ordering::Release);
-            for h in handles {
-                let _ = h.join();
+            if !crate::is_cancelled() && started.elapsed() < MAX_TOTAL_SCRIPT_TIMEOUT {
+                for h in handles {
+                    let _ = h.join();
+                }
             }
             let post_deadline_ms = (started.elapsed() + SCRIPT_TIMEOUT)
                 .min(MAX_TOTAL_SCRIPT_TIMEOUT)

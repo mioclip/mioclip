@@ -95,23 +95,27 @@ pub(super) fn run(
         detail: e.to_string(),
     })?;
 
-    // Concurrently drain stdout and stderr so large outputs never fill the OS pipe buffer
-    let stdout_handle = child.stdout.take().map(|mut out| {
+    // Concurrently drain stdout and stderr (bounded at 4 MiB each) over channels so
+    // large outputs or grandchildren inheriting pipe handles never hang the worker.
+    const MAX_SHELL_OUTPUT_BYTES: u64 = 4 * 1024 * 1024;
+    let (out_tx, out_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    let has_stdout = child.stdout.take().map(|out| {
         std::thread::spawn(move || {
             use std::io::Read;
             let mut b = Vec::new();
-            let _ = out.read_to_end(&mut b);
-            b
-        })
+            let _ = out.take(MAX_SHELL_OUTPUT_BYTES).read_to_end(&mut b);
+            let _ = out_tx.send(b);
+        });
     });
 
-    let stderr_handle = child.stderr.take().map(|mut err| {
+    let (err_tx, err_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    let has_stderr = child.stderr.take().map(|err| {
         std::thread::spawn(move || {
             use std::io::Read;
             let mut b = Vec::new();
-            let _ = err.read_to_end(&mut b);
-            b
-        })
+            let _ = err.take(MAX_SHELL_OUTPUT_BYTES).read_to_end(&mut b);
+            let _ = err_tx.send(b);
+        });
     });
 
     // Write to stdin asynchronously in a separate thread so writing large inputs
@@ -139,13 +143,28 @@ pub(super) fn run(
 
     let status = wait(&mut child)?;
 
-    let stdout = stdout_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-    let stderr = stderr_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-    let _ = stdin_handle.and_then(|h| h.join().ok());
+    let drain = |rx: std::sync::mpsc::Receiver<Vec<u8>>, active: bool| -> Vec<u8> {
+        if !active {
+            return Vec::new();
+        }
+        let grace_end = Instant::now() + Duration::from_millis(200);
+        loop {
+            if let Ok(bytes) = rx.try_recv() {
+                return bytes;
+            }
+            if crate::is_cancelled() || Instant::now() >= grace_end {
+                return Vec::new();
+            }
+            match rx.recv_timeout(Duration::from_millis(15)) {
+                Ok(bytes) => return bytes,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Vec::new(),
+            }
+        }
+    };
+    let stdout = drain(out_rx, has_stdout.is_some());
+    let stderr = drain(err_rx, has_stderr.is_some());
+    drop(stdin_handle);
 
     let stderr_text = String::from_utf8_lossy(&stderr).trim().to_string();
     if !status.success() {
@@ -309,14 +328,7 @@ fn plan(
             (path.clone(), Some(path))
         }
         ScriptSource::File(name) => {
-            let path = base
-                .map(|base| base.join(name))
-                .ok_or(crate::ExecError::MissingBase)?;
-            if !path.is_file() {
-                return Err(crate::ExecError::MissingScript {
-                    name: name.to_string(),
-                });
-            }
+            let path = crate::resolve_script_file(base, name)?;
             (path, None)
         }
     };
@@ -335,11 +347,17 @@ fn plan(
 fn wait(child: &mut std::process::Child) -> Result<std::process::ExitStatus, crate::ExecError> {
     let started = Instant::now();
     loop {
+        if crate::is_cancelled() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(crate::ExecError::Cancelled);
+        }
         match child.try_wait() {
             Ok(Some(status)) => return Ok(status),
             Ok(None) => {
                 if started.elapsed() > TIMEOUT {
                     let _ = child.kill();
+                    let _ = child.wait();
                     return Err(crate::ExecError::ScriptTimeout);
                 }
                 std::thread::sleep(Duration::from_millis(25));

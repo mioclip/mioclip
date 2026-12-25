@@ -12,7 +12,7 @@ mod model;
 mod preview_deliver;
 pub mod protocol;
 #[cfg(any(windows, test))]
-mod screens;
+pub(crate) mod screens;
 pub mod stats;
 pub mod store;
 pub mod sub_bridge;

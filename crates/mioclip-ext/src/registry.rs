@@ -303,10 +303,18 @@ pub fn inspect_package(path: &Path) -> Result<(String, Option<String>), String> 
         } else {
             config::Format::Yaml
         };
-        if let Ok(mut entry) = zip.by_name(&cfg_name) {
+        if let Ok(entry) = zip.by_name(&cfg_name) {
             use std::io::Read;
+            const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
             let mut content = Vec::new();
-            if entry.read_to_end(&mut content).is_ok() {
+            if entry
+                .take(MAX_CONFIG_BYTES + 1)
+                .read_to_end(&mut content)
+                .is_ok()
+            {
+                if content.len() as u64 > MAX_CONFIG_BYTES {
+                    return Err("Extension config file exceeds 1 MiB limit".into());
+                }
                 let text = String::from_utf8_lossy(&content);
                 let source = format!("{}/{}", path.display(), cfg_name);
                 if let Ok(loaded) = config::parse_str(&text, format, &source)

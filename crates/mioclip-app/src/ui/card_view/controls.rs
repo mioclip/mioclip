@@ -163,9 +163,9 @@ pub(crate) fn render_control_node(
                     )),
                 })
                 .active(|s| s.opacity(0.80));
-            if let Some(icn) = ic_name.as_deref() {
+            if let Some(icn) = ic_name.clone() {
                 let ic_col = icon_color.clone();
-                btn = btn.child(render_icon_or_svg(icn, 14.0, ic_col()));
+                btn = btn.child(dynamic(move || render_icon_or_svg(&icn, 14.0, ic_col())));
             }
             if label.is_some() {
                 btn = btn.child(
@@ -173,10 +173,12 @@ pub(crate) fn render_control_node(
                         ns_btn
                             .and_then(|s| s.try_get())
                             .and_then(|n| match n {
-                                CardNode::Button { label, .. } => label.map(SharedString::from),
+                                CardNode::Button { label, .. } => {
+                                    Some(label.map(SharedString::from))
+                                }
                                 _ => None,
                             })
-                            .or_else(|| lbl_init.clone().map(SharedString::from))
+                            .unwrap_or_else(|| lbl_init.clone().map(SharedString::from))
                             .unwrap_or_else(|| SharedString::from(""))
                     })
                     .text_size(px(st.as_ref().and_then(|s| s.font_size).unwrap_or(12.0)))
@@ -237,17 +239,50 @@ pub(crate) fn render_control_node(
             let open = signal(false);
             let pop_placement = signal(init_placement);
             let max_list_h = signal(280.0_f32);
-            let icon_color = match var_kind.as_str() {
-                "primary" | "danger" => AdaptiveColor::from(rgb(0xFFFFFF)),
-                _ => st
-                    .as_ref()
-                    .and_then(|s| s.color.as_ref())
-                    .and_then(resolve_card_color)
-                    .unwrap_or_else(|| AdaptiveColor::rgb(0x1D1D1F, 0xF5F5F7)),
-            };
-            let el_ref = ctx.session.elem_ref(ctx.view_id, key);
             let ns_menu = node_sig_opt;
             let dis_init = *disabled;
+            let var_init = var_kind.clone();
+            let def_var_str = default_var;
+            if let Some(ns_watch) = ns_menu {
+                effect(move || {
+                    if let Some(CardNode::Menu {
+                        disabled, common, ..
+                    }) = ns_watch.try_get()
+                        && (disabled || !common.hidden.is_visible())
+                        && open.get_untracked()
+                    {
+                        let _ = open.try_set(false);
+                    }
+                });
+            }
+            let custom_menu_color = st
+                .as_ref()
+                .and_then(|s| s.color.as_ref())
+                .and_then(resolve_card_color);
+            let read_variant: Rc<dyn Fn() -> String> = Rc::new(move || {
+                ns_menu
+                    .and_then(|sig| sig.try_get())
+                    .and_then(|n| match n {
+                        CardNode::Menu { variant, .. } => variant.map(|v| v.to_ascii_lowercase()),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| {
+                        if ns_menu.is_some() {
+                            def_var_str.to_owned()
+                        } else {
+                            var_init.clone()
+                        }
+                    })
+            });
+            let rv_fg = read_variant.clone();
+            let icon_color: Rc<dyn Fn() -> AdaptiveColor> =
+                Rc::new(move || match rv_fg().as_str() {
+                    "primary" | "danger" | "destructive" => AdaptiveColor::from(rgb(0xFFFFFF)),
+                    _ => {
+                        custom_menu_color.unwrap_or_else(|| AdaptiveColor::rgb(0x1D1D1F, 0xF5F5F7))
+                    }
+                });
+            let el_ref = ctx.session.elem_ref(ctx.view_id, key);
             let lbl_init = label.clone();
             let items_init = items.clone();
             let menu_id = common.id.clone().unwrap_or_default();
@@ -277,21 +312,13 @@ pub(crate) fn render_control_node(
             if let Some(nid) = &common.id {
                 trigger_btn = trigger_btn.test_id(&format!("card-menu-{nid}"));
             }
-            match var_kind.as_str() {
-                "primary" => {
-                    trigger_btn = trigger_btn
-                        .bg(move || theme().primary)
-                        .hover(|s| s.opacity(0.90))
-                        .active(|s| s.opacity(0.80));
-                }
-                "danger" => {
-                    trigger_btn = trigger_btn
-                        .bg(move || theme().destructive)
-                        .hover(|s| s.opacity(0.90))
-                        .active(|s| s.opacity(0.80));
-                }
-                "secondary" => {
-                    trigger_btn = trigger_btn
+            let rv_bg = read_variant.clone();
+            let rv_hov = read_variant;
+            trigger_btn = trigger_btn
+                .style_with(move |s| match rv_bg().as_str() {
+                    "primary" => s.bg(move || theme().primary),
+                    "danger" | "destructive" => s.bg(move || theme().destructive),
+                    "secondary" => s
                         .border_1()
                         .border_color(AdaptiveColor::new(
                             rgb(0x000000).opacity(0.10),
@@ -300,31 +327,30 @@ pub(crate) fn render_control_node(
                         .bg(AdaptiveColor::new(
                             rgb(0xFFFFFF).opacity(0.82),
                             rgb(0xFFFFFF).opacity(0.08),
-                        ))
-                        .hover(|s| {
-                            s.bg(AdaptiveColor::new(
-                                rgb(0x000000).opacity(0.06),
-                                rgb(0xFFFFFF).opacity(0.14),
-                            ))
-                        })
-                        .active(|s| s.opacity(0.80));
-                }
-                _ => {
-                    trigger_btn = trigger_btn
-                        .hover(|s| {
-                            s.bg(AdaptiveColor::new(
-                                rgb(0x000000).opacity(0.07),
-                                rgb(0xFFFFFF).opacity(0.12),
-                            ))
-                        })
-                        .active(|s| s.opacity(0.80));
-                }
-            }
-            if let Some(icn) = ic_name.as_deref() {
-                trigger_btn = trigger_btn.child(render_icon_or_svg(icn, 14.0, icon_color));
-            } else if label.is_none() {
+                        )),
+                    _ => s,
+                })
+                .hover(move |s| match rv_hov().as_str() {
+                    "primary" | "danger" | "destructive" => s.opacity(0.90),
+                    "secondary" => s.bg(AdaptiveColor::new(
+                        rgb(0x000000).opacity(0.06),
+                        rgb(0xFFFFFF).opacity(0.14),
+                    )),
+                    _ => s.bg(AdaptiveColor::new(
+                        rgb(0x000000).opacity(0.07),
+                        rgb(0xFFFFFF).opacity(0.12),
+                    )),
+                })
+                .active(|a| a.opacity(0.80));
+            if let Some(icn) = ic_name.clone() {
+                let ic_col = icon_color.clone();
                 trigger_btn =
-                    trigger_btn.child(icon(IconName::MoreHorizontal, 15.0, 1.85, icon_color));
+                    trigger_btn.child(dynamic(move || render_icon_or_svg(&icn, 14.0, ic_col())));
+            } else if label.is_none() {
+                let ic_col = icon_color.clone();
+                trigger_btn = trigger_btn.child(dynamic(move || {
+                    icon(IconName::MoreHorizontal, 15.0, 1.85, ic_col())
+                }));
             }
             if label.is_some() {
                 let chev = if placement_mode == "top" {
@@ -332,24 +358,28 @@ pub(crate) fn render_control_node(
                 } else {
                     IconName::ChevronDown
                 };
+                let txt_col = icon_color.clone();
+                let ch_col = icon_color.clone();
                 trigger_btn = trigger_btn
                     .child(
                         text(move || {
                             ns_menu
                                 .and_then(|s| s.try_get())
                                 .and_then(|n| match n {
-                                    CardNode::Menu { label, .. } => label.map(SharedString::from),
+                                    CardNode::Menu { label, .. } => {
+                                        Some(label.map(SharedString::from))
+                                    }
                                     _ => None,
                                 })
-                                .or_else(|| lbl_init.clone().map(SharedString::from))
+                                .unwrap_or_else(|| lbl_init.clone().map(SharedString::from))
                                 .unwrap_or_else(|| SharedString::from(""))
                         })
                         .text_size(px(st.as_ref().and_then(|s| s.font_size).unwrap_or(12.0)))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(icon_color)
+                        .text_color(move || txt_col())
                         .number_of_lines(1),
                     )
-                    .child(icon(chev, 11.0, 2.0, icon_color));
+                    .child(dynamic(move || icon(chev, 11.0, 2.0, ch_col())));
             }
 
             let ctx_items = ctx.clone();

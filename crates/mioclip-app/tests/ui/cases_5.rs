@@ -1063,7 +1063,7 @@ fn ui_engine_progress_toast_confirm_and_view_stack() -> Result<(), String> {
                                     window_id: WindowId(20),
                                     view_id: ViewId(1),
                                     generation: 1,
-                                    execution_id: ExecutionId(1),
+                                    execution_id: ExecutionId(2),
                                     sequence: 1,
                                     update: UiUpdate::single_op(UiOp::Toast {
                                         message: "Saved OK".into(),
@@ -1089,7 +1089,7 @@ fn ui_engine_progress_toast_confirm_and_view_stack() -> Result<(), String> {
                                     window_id: WindowId(20),
                                     view_id: ViewId(1),
                                     generation: 1,
-                                    execution_id: ExecutionId(2),
+                                    execution_id: ExecutionId(3),
                                     sequence: 1,
                                     update: UiUpdate::single_op(UiOp::PushView {
                                         doc: Box::new(sub),
@@ -1107,7 +1107,7 @@ fn ui_engine_progress_toast_confirm_and_view_stack() -> Result<(), String> {
                                     window_id: WindowId(20),
                                     view_id: ViewId(1),
                                     generation: 1,
-                                    execution_id: ExecutionId(3),
+                                    execution_id: ExecutionId(1),
                                     sequence: 1,
                                     update: UiUpdate::single_op(UiOp::PatchNode {
                                         id: "prog".into(),

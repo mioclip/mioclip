@@ -398,6 +398,10 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
                 wr.close();
             }
             b_clear.set_overlay_visual_rect(None);
+            let old_bid = active_card_bubble_id.try_with(std::mem::take).unwrap_or(0);
+            if old_bid != 0 {
+                b_clear.cancel_card_stream(old_bid);
+            }
             let _ = result_state.try_set(None);
             let _ = bar_open.try_set(false);
             if had_open {
@@ -773,6 +777,7 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
                             if let Some((cx, cy)) = b_recall.cursor_pos_dip() {
                                 res.x = cx as f64;
                                 res.y = cy as f64;
+                                res.work_area = b_recall.cursor_work_area_dip().or(res.work_area);
                             }
                             res.place = BarPlace::Below;
                             if let Some(cb) = recall_slot_tray.borrow().as_ref() {
@@ -821,6 +826,8 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
                             if let Some((cx, cy)) = b_dock_recall.cursor_pos_dip() {
                                 res.x = cx as f64;
                                 res.y = cy as f64;
+                                res.work_area =
+                                    b_dock_recall.cursor_work_area_dip().or(res.work_area);
                             }
                             res.place = BarPlace::Below;
                             if let Some(cb) = recall_slot_dock.borrow().as_ref() {
@@ -926,6 +933,7 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
             open_ext_settings,
             pinned_seq,
             pinned_windows,
+            active_card_bubble_id,
             owner,
             schedule_idle_trim: schedule_idle_trim.clone(),
             show_main: Rc::clone(&show_main),

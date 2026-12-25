@@ -258,8 +258,13 @@ pub(super) fn deliver_feedback_with_bubble(
     let Some((x, y, place, source_hwnd, work_area)) = anchor else {
         return false;
     };
+    let is_detached_stream = bubble_id != 0 && {
+        let m = MODEL.lock().unwrap();
+        m.pinned_card_ids.contains(&bubble_id) || m.detached_bubble_ids.contains(&bubble_id)
+    };
     #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
-    if win::foreground_window() != Some(win::to_hwnd(source_hwnd))
+    if !is_detached_stream
+        && win::foreground_window() != Some(win::to_hwnd(source_hwnd))
         && !(bubble_id != 0 && win::foreground_window().is_some_and(win::is_current_process_window))
     {
         return false;
@@ -276,19 +281,24 @@ pub(super) fn deliver_feedback_with_bubble(
             if cancel.load(Ordering::Acquire) {
                 return false;
             }
-            let rev = m.revision.wrapping_add(1);
-            m.revision = rev;
-            m.buttons.clear();
-            m.button_roots.clear();
-            m.current_labels.clear();
-            let is_detached_stream = bubble_id != 0 && m.card_cancels.contains_key(&bubble_id);
-            if !is_detached_stream {
+            let is_detached_stream = bubble_id != 0
+                && (m.pinned_card_ids.contains(&bubble_id)
+                    || m.detached_bubble_ids.contains(&bubble_id));
+            let rev = if is_detached_stream {
+                m.revision
+            } else {
+                let next_rev = m.revision.wrapping_add(1);
+                m.revision = next_rev;
+                m.buttons.clear();
+                m.button_roots.clear();
+                m.current_labels.clear();
                 if m.source != source_hwnd {
                     m.shared.set_bar_hwnd(0);
                 }
                 m.source = source_hwnd;
                 mioclip_core::hook::MouseHook::set_bar_active(true);
-            }
+                next_rev
+            };
             m.event = json!({
                 "kind": "result",
                 "x": x,
@@ -313,19 +323,24 @@ pub(super) fn deliver_feedback_with_bubble(
             if cancel.load(Ordering::Acquire) {
                 return false;
             }
-            let rev = m.revision.wrapping_add(1);
-            m.revision = rev;
-            m.buttons.clear();
-            m.button_roots.clear();
-            m.current_labels.clear();
-            let is_detached_stream = bubble_id != 0 && m.card_cancels.contains_key(&bubble_id);
-            if !is_detached_stream {
+            let is_detached_stream = bubble_id != 0
+                && (m.pinned_card_ids.contains(&bubble_id)
+                    || m.detached_bubble_ids.contains(&bubble_id));
+            let rev = if is_detached_stream {
+                m.revision
+            } else {
+                let next_rev = m.revision.wrapping_add(1);
+                m.revision = next_rev;
+                m.buttons.clear();
+                m.button_roots.clear();
+                m.current_labels.clear();
                 if m.source != source_hwnd {
                     m.shared.set_bar_hwnd(0);
                 }
                 m.source = source_hwnd;
                 mioclip_core::hook::MouseHook::set_bar_active(true);
-            }
+                next_rev
+            };
             let fallback_txt = doc
                 .copy_text
                 .clone()
@@ -364,19 +379,24 @@ pub(super) fn deliver_feedback_with_bubble(
             if cancel.load(Ordering::Acquire) {
                 return false;
             }
-            let rev = m.revision.wrapping_add(1);
-            m.revision = rev;
-            m.buttons.clear();
-            m.button_roots.clear();
-            m.current_labels.clear();
-            let is_detached_stream = bubble_id != 0 && m.card_cancels.contains_key(&bubble_id);
-            if !is_detached_stream {
+            let is_detached_stream = bubble_id != 0
+                && (m.pinned_card_ids.contains(&bubble_id)
+                    || m.detached_bubble_ids.contains(&bubble_id));
+            let rev = if is_detached_stream {
+                m.revision
+            } else {
+                let next_rev = m.revision.wrapping_add(1);
+                m.revision = next_rev;
+                m.buttons.clear();
+                m.button_roots.clear();
+                m.current_labels.clear();
                 if m.source != source_hwnd {
                     m.shared.set_bar_hwnd(0);
                 }
                 m.source = source_hwnd;
                 mioclip_core::hook::MouseHook::set_bar_active(true);
-            }
+                next_rev
+            };
             m.event = json!({
                 "kind": "result",
                 "x": x,
@@ -472,11 +492,18 @@ pub(crate) fn revoke_extension_cards(m: &mut Model, ext_id: &str) {
             true
         }
     });
-    for id in dropped_ids {
-        m.pinned_card_ids.remove(&id);
-        if let Some(cancel) = m.card_cancels.remove(&id) {
+    for id in &dropped_ids {
+        m.pinned_card_ids.remove(id);
+        m.detached_bubble_ids.remove(id);
+        if let Some(cancel) = m.card_cancels.remove(id) {
             cancel.store(true, Ordering::Release);
         }
+    }
+    if !dropped_ids.is_empty() {
+        m.pending_ui_envelopes
+            .retain(|(bid, _, _)| !dropped_ids.contains(bid));
+        m.pending_ui_bytes = m.pending_ui_envelopes.iter().map(|(_, b, _)| *b).sum();
+        UI_QUEUE_CV.notify_all();
     }
     let mut dropped_settings = Vec::new();
     m.settings_sessions.retain(|sid, owner| {

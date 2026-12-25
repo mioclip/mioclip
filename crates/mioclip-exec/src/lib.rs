@@ -542,6 +542,45 @@ pub(crate) fn is_cancelled() -> bool {
     })
 }
 
+/// Resolves a relative script path strictly inside `base`, rejecting absolute paths,
+/// Windows root-relative (`\foo`) or drive-relative (`D:foo`) paths, `..` traversal,
+/// and symlinks pointing outside `base`.
+pub(crate) fn resolve_script_file(
+    base: Option<&std::path::Path>,
+    file_name: &str,
+) -> Result<std::path::PathBuf, ExecError> {
+    use std::path::{Component, Path};
+
+    let Some(base_dir) = base else {
+        return Err(ExecError::MissingBase);
+    };
+    let file_bytes = file_name.as_bytes();
+    let looks_windows_escape = file_name.starts_with('\\')
+        || (file_bytes.len() >= 2 && file_bytes[0].is_ascii_alphabetic() && file_bytes[1] == b':');
+    let file_path = Path::new(file_name);
+    if looks_windows_escape
+        || file_path.is_absolute()
+        || file_path.components().any(|c| {
+            matches!(
+                c,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
+    {
+        return Err(ExecError::InvalidScriptPath(file_name.to_owned()));
+    }
+    let path = base_dir.join(file_path);
+    if !path.is_file() {
+        return Err(ExecError::MissingScript {
+            name: file_name.to_owned(),
+        });
+    }
+    if !storage::path_is_inside_dir(&path, base_dir) {
+        return Err(ExecError::InvalidScriptPath(file_name.to_owned()));
+    }
+    Ok(path)
+}
+
 /// Returns a cloned handle to the current thread's cooperative cancellation flag, if any.
 pub(crate) fn current_cancel_flag() -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
     ACTIVE_CANCEL.with(|slot| slot.borrow().clone())
@@ -555,6 +594,17 @@ pub(crate) fn current_cancel_flag() -> Option<std::sync::Arc<std::sync::atomic::
 pub fn run(action: &CompiledAction, inv: &Invocation<'_>) -> Result<Effect, ExecError> {
     if let Some(step) = action.before {
         steps::before(step, inv)?;
+    }
+    if let CompiledKind::Module { source } = &action.kind {
+        return module_rt::execute_module_action(
+            source,
+            action.base.as_deref(),
+            &[0],
+            action.after,
+            action.restore_pasteboard,
+            None,
+            inv,
+        );
     }
     let outcome = perform(action, inv)?;
     if outcome.show_settings {
@@ -833,6 +883,92 @@ mod tests {
                 preview: false,
                 window: Default::default(),
             }
+        );
+    }
+
+    #[test]
+    fn resolve_script_file_blocks_windows_and_parent_escapes() {
+        let dir = std::env::temp_dir().join(format!("mioclip_script_guard_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ok_file = dir.join("main.js");
+        std::fs::write(&ok_file, "1;").unwrap();
+
+        assert_eq!(resolve_script_file(Some(&dir), "main.js").unwrap(), ok_file);
+        for bad in [
+            "../evil.js",
+            "sub/../../evil.js",
+            r"\Windows\Temp\evil.js",
+            "/etc/passwd",
+            "D:evil.js",
+        ] {
+            let err = resolve_script_file(Some(&dir), bad);
+            assert!(
+                matches!(err, Err(ExecError::InvalidScriptPath(_))),
+                "expected InvalidScriptPath for {bad:?}, got {err:?}"
+            );
+        }
+        assert!(matches!(
+            resolve_script_file(Some(&dir), "missing.js"),
+            Err(ExecError::MissingScript { .. })
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn module_action_with_copy_result_runs_after_step_once() {
+        let options = HashMap::new();
+        let action = CompiledAction {
+            title: "Mod".into(),
+            identifier: None,
+            icon: None,
+            matcher: mioclip_ext::Matcher::default(),
+            kind: CompiledKind::Module {
+                source: mioclip_ext::ScriptSource::Inline(
+                    "module.exports = { actions: [{ title: 'Go', code: () => 'hello' }] };".into(),
+                ),
+            },
+            before: None,
+            after: Some(Step::CopyResult),
+            stay_visible: false,
+            capture_html: false,
+            restore_pasteboard: false,
+            from_option: None,
+            icon_field: None,
+            title_field: None,
+            submenu_option: None,
+            auto_unwrap: true,
+            submenu: Vec::new(),
+            base: None,
+        };
+        let inv = Invocation {
+            full_text: "hi",
+            matched: "hi",
+            html: None,
+            markdown: None,
+            options: &options,
+            boolean_options: None,
+            number_options: None,
+            item: None,
+            modifiers: Modifiers::default(),
+            can_paste: false,
+            can_cut: false,
+            app_name: "notepad",
+            process: "notepad.exe",
+            copy_shortcut: Default::default(),
+            paste_shortcut: Default::default(),
+            paste_settle_ms: None,
+        };
+        let res = run(&action, &inv);
+        #[cfg(any(windows, target_os = "macos"))]
+        assert_eq!(
+            res.expect("module action should not fail with NoResult"),
+            Effect::None
+        );
+        #[cfg(target_os = "linux")]
+        assert!(
+            matches!(res, Ok(Effect::None) | Err(ExecError::ClipboardWrite)),
+            "module action must not fail with NoResult, got {res:?}"
         );
     }
 }

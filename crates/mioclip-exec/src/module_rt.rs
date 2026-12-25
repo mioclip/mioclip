@@ -52,23 +52,7 @@ pub fn prepare_module_source(
     let raw = match source {
         ScriptSource::Inline(code) => code.clone(),
         ScriptSource::File(file_name) => {
-            let Some(base_dir) = base else {
-                return Err(ExecError::MissingBase);
-            };
-            let file_path = Path::new(file_name);
-            if file_path.is_absolute()
-                || file_path
-                    .components()
-                    .any(|c| matches!(c, std::path::Component::ParentDir))
-            {
-                return Err(ExecError::InvalidScriptPath(file_name.clone()));
-            }
-            let path = base_dir.join(file_name);
-            if !path.is_file() {
-                return Err(ExecError::MissingScript {
-                    name: file_name.clone(),
-                });
-            }
+            let path = crate::resolve_script_file(base, file_name)?;
             std::fs::read_to_string(&path).map_err(|e| ExecError::Io(e.to_string()))?
         }
     };
@@ -330,7 +314,11 @@ return JSON.stringify(collect(list, [], 0));
 
     context.with(|ctx| -> Result<Vec<DynamicModuleAction>, ExecError> {
         let val: rquickjs::Value = ctx.eval(runner).map_err(|e| {
-            let msg = e.to_string();
+            let exc = ctx.catch();
+            let msg = exc
+                .as_exception()
+                .and_then(|ex| ex.message())
+                .unwrap_or_else(|| e.to_string());
             if msg.contains("interrupted") {
                 ExecError::ScriptTimeout
             } else {

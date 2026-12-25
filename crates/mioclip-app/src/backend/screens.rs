@@ -207,6 +207,36 @@ impl ScreenLayout {
     }
 
     #[cfg(windows)]
+    pub(crate) fn work_area_for_logical_point(&self, pt: (f32, f32)) -> Option<[f32; 4]> {
+        let hit = self.0.iter().find(|s| {
+            pt.0 >= s.origin_x
+                && pt.0 < s.origin_x + s.width
+                && pt.1 >= s.origin_y
+                && pt.1 < s.origin_y + s.height
+        });
+        if let Some(s) = hit {
+            return Some(s.work_logical);
+        }
+        self.0
+            .iter()
+            .min_by(|a, b| {
+                let da = {
+                    let cx = pt.0.clamp(a.origin_x, a.origin_x + a.width);
+                    let cy = pt.1.clamp(a.origin_y, a.origin_y + a.height);
+                    (pt.0 - cx) * (pt.0 - cx) + (pt.1 - cy) * (pt.1 - cy)
+                };
+                let db = {
+                    let cx = pt.0.clamp(b.origin_x, b.origin_x + b.width);
+                    let cy = pt.1.clamp(b.origin_y, b.origin_y + b.height);
+                    (pt.0 - cx) * (pt.0 - cx) + (pt.1 - cy) * (pt.1 - cy)
+                };
+                da.total_cmp(&db)
+                    .then_with(|| (!a.primary).cmp(&(!b.primary)))
+            })
+            .map(|s| s.work_logical)
+    }
+
+    #[cfg(windows)]
     pub(crate) fn current() -> Self {
         use windows::{
             Win32::{

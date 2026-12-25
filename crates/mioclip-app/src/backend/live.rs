@@ -145,6 +145,19 @@ impl AppBackend for LiveBackend {
         }
     }
 
+    fn cursor_work_area_dip(&self) -> Option<[f32; 4]> {
+        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+        {
+            let pt = win::cursor_pos();
+            let scale = MODEL.lock().unwrap().last_scale.max(1.0);
+            monitor_work_area((pt.x, pt.y), scale)
+        }
+        #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+        {
+            None
+        }
+    }
+
     fn position_overlay(&self, x: f32, y: f32, w: f32, h: f32) {
         #[cfg(target_os = "linux")]
         {
@@ -542,7 +555,12 @@ impl AppBackend for LiveBackend {
                             break;
                         };
                         let (evicted, _) = m.card_contexts.remove(evict_idx);
-                        m.card_cancels.remove(&evicted);
+                        if let Some(flag) = m.card_cancels.remove(&evicted) {
+                            flag.store(true, Ordering::Release);
+                        }
+                        m.pending_ui_envelopes.retain(|(bid, _, _)| *bid != evicted);
+                        m.pending_ui_bytes =
+                            m.pending_ui_envelopes.iter().map(|(_, b, _)| *b).sum();
                     }
                 }
                 (prep, flag, bubble_id)
@@ -1572,11 +1590,11 @@ impl AppBackend for LiveBackend {
         let (tx, rx) = async_channel::bounded(64);
         let entry = {
             let mut m = MODEL.lock().unwrap();
-            let ctx = m
-                .card_contexts
-                .iter()
-                .find(|(id, _)| *id == bubble_id)
-                .map(|(_, c)| c.clone());
+            let Some(pos) = m.card_contexts.iter().position(|(id, _)| *id == bubble_id) else {
+                return rx;
+            };
+            let (_, ctx) = m.card_contexts.remove(pos);
+            m.card_contexts.push((bubble_id, ctx.clone()));
             if let Some(prev) = m.card_cancels.remove(&bubble_id) {
                 prev.store(true, Ordering::Release);
             }
@@ -1584,7 +1602,7 @@ impl AppBackend for LiveBackend {
             m.card_cancels.insert(bubble_id, Arc::clone(&cancel));
             let exec_id = mioclip_exec::ui::ExecutionId(m.next_exec_id);
             m.next_exec_id = m.next_exec_id.saturating_add(1);
-            ctx.map(|c| (c, cancel, exec_id))
+            Some((ctx, cancel, exec_id))
         };
         let Some((ctx, cancel, exec_id)) = entry else {
             return rx;
@@ -1650,6 +1668,13 @@ impl AppBackend for LiveBackend {
                 });
             });
             let _ = tx.try_send(CardStreamEvent::Done);
+            let mut m = MODEL.lock().unwrap();
+            if m.card_cancels
+                .get(&bubble_id)
+                .is_some_and(|cur| Arc::ptr_eq(cur, &cancel))
+            {
+                m.card_cancels.remove(&bubble_id);
+            }
         });
         rx
     }
@@ -1711,8 +1736,13 @@ impl AppBackend for LiveBackend {
             m.pinned_card_ids.insert(bubble_id);
         } else {
             m.pinned_card_ids.remove(&bubble_id);
+            m.detached_bubble_ids.remove(&bubble_id);
             if let Some(cancel) = m.card_cancels.remove(&bubble_id) {
                 cancel.store(true, Ordering::Release);
+            }
+            if let Some(pos) = m.card_contexts.iter().position(|(id, _)| *id == bubble_id) {
+                let item = m.card_contexts.remove(pos);
+                m.card_contexts.push(item);
             }
             // Keep closed window context in the bounded LRU so tray recall stays interactive.
             while m.card_contexts.len() > 16 {
@@ -1729,7 +1759,11 @@ impl AppBackend for LiveBackend {
                     break;
                 };
                 let (evicted, _) = m.card_contexts.remove(evict_idx);
-                m.card_cancels.remove(&evicted);
+                if let Some(flag) = m.card_cancels.remove(&evicted) {
+                    flag.store(true, Ordering::Release);
+                }
+                m.pending_ui_envelopes.retain(|(bid, _, _)| *bid != evicted);
+                m.pending_ui_bytes = m.pending_ui_envelopes.iter().map(|(_, b, _)| *b).sum();
             }
         }
     }

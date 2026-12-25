@@ -12,7 +12,8 @@ use crate::ui::ops::{BatchMode, CardNodePatch, NodePropsPatch, PatchField, UiOp,
 use crate::ui::sanitize::{
     MAX_BATCH_OPS, MAX_DEPTH, MAX_NODES, MAX_STATE_BYTES, MAX_TEXT_CHARS, MAX_VIEW_TEXT_BYTES,
     clamp_text, json_byte_size, resolve_image_into_fields, sanitize_action_map,
-    sanitize_input_value_with_multiline, sanitize_menu_items, sanitize_node, sanitize_style_ref,
+    sanitize_input_value_with_multiline, sanitize_menu_items, sanitize_node,
+    sanitize_select_options, sanitize_style_ref,
 };
 use crate::ui::schema::{
     BubbleWindowOpts, CardActionRef, CardActionSpec, CardNode, CardTabItem, NodeStyle,

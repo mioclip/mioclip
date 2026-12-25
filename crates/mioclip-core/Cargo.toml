@@ -9,6 +9,7 @@ repository.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+base64 = "0.22"
 tracing.workspace = true
 regex.workspace = true
 serde.workspace = true
@@ -24,7 +25,6 @@ name = "core_benchmarks"
 harness = false
 
 [target.'cfg(windows)'.dependencies]
-base64 = "0.22"
 uiautomation = "0.25"
 windows = { version = "0.62.2", features = [
     "Win32_Foundation",

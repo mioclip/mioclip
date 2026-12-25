@@ -51,6 +51,7 @@ struct ExecutionEntry {
 pub struct ExecutionRegistry {
     next_id: u64,
     entries: HashMap<ExecutionId, ExecutionEntry>,
+    latest_registered_by_view: HashMap<ViewId, u64>,
 }
 
 impl ExecutionRegistry {
@@ -58,6 +59,7 @@ impl ExecutionRegistry {
         Self {
             next_id: 1,
             entries: HashMap::new(),
+            latest_registered_by_view: HashMap::new(),
         }
     }
 
@@ -86,6 +88,10 @@ impl ExecutionRegistry {
         }
         let id = ExecutionId(self.next_id);
         self.next_id += 1;
+        self.latest_registered_by_view
+            .entry(view_id)
+            .and_modify(|v| *v = (*v).max(id.0))
+            .or_insert(id.0);
         let cancel = Arc::new(AtomicBool::new(false));
         self.entries.insert(
             id,
@@ -102,17 +108,34 @@ impl ExecutionRegistry {
 
     /// Explicitly registers a pre-allocated execution ID (used when the host spawns
     /// a worker thread before the UI thread receives the first envelope).
+    ///
+    /// Enforces `latest-wins`: if a strictly newer execution ID has already been
+    /// registered for `view_id`, older IDs are ignored and never resurrected.
     pub fn ensure_registered(&mut self, exec_id: ExecutionId, view_id: ViewId, generation: u64) {
+        if self.entries.contains_key(&exec_id) {
+            return;
+        }
+        let latest = self
+            .latest_registered_by_view
+            .get(&view_id)
+            .copied()
+            .unwrap_or(0);
+        if exec_id.0 <= latest {
+            return;
+        }
+        self.latest_registered_by_view.insert(view_id, exec_id.0);
+        self.cancel_view(view_id, Some(exec_id));
         self.next_id = self.next_id.max(exec_id.0.saturating_add(1));
-        self.entries
-            .entry(exec_id)
-            .or_insert_with(|| ExecutionEntry {
+        self.entries.insert(
+            exec_id,
+            ExecutionEntry {
                 view_id,
                 bound_generation: generation,
                 source_key: None,
                 last_sequence: 0,
                 cancel: Arc::new(AtomicBool::new(false)),
-            });
+            },
+        );
     }
 
     /// Cancels all executions bound to `view_id`, optionally sparing `except`.
@@ -276,6 +299,22 @@ impl UiSession {
         self.stack.iter_mut().find(|v| v.id == id)
     }
 
+    /// Registers a pre-allocated host execution only after validating window/view/generation
+    /// ownership, so stale-generation or wrong-window envelopes can never cancel an active stream.
+    pub fn ensure_execution_for_envelope(&mut self, env: &UiEnvelope) {
+        if self.closed || env.window_id != self.window_id {
+            return;
+        }
+        let Some(view) = self.stack.iter().find(|v| v.id == env.view_id) else {
+            return;
+        };
+        if env.generation != view.generation {
+            return;
+        }
+        self.executions
+            .ensure_registered(env.execution_id, env.view_id, env.generation);
+    }
+
     pub fn stack_depth(&self) -> usize {
         self.stack.len()
     }
@@ -339,9 +378,19 @@ impl UiSession {
                     }
                 }
                 UiModelEffect::PopView => {
+                    if pos + 1 != self.stack.len() {
+                        return EnvelopeOutcome::Rejected(UiTxError::InvalidPatch(
+                            "only the top view may emit popView".to_owned(),
+                        ));
+                    }
                     staged_pop = true;
                 }
                 UiModelEffect::PopAndReplace(doc) => {
+                    if pos + 1 != self.stack.len() {
+                        return EnvelopeOutcome::Rejected(UiTxError::InvalidPatch(
+                            "only the top view may emit popAndReplace".to_owned(),
+                        ));
+                    }
                     let parent_idx = if self.stack.len() > 1 {
                         self.stack.len() - 2
                     } else {
@@ -428,6 +477,27 @@ impl UiSession {
             replaced_parent_result,
             closed,
         }
+    }
+
+    /// Replaces the top view document directly on behalf of the host without allocating
+    /// an `ExecutionId` from `self.executions` (preventing collisions with `MODEL.next_exec_id`).
+    pub fn replace_top_local(
+        &mut self,
+        doc: ResultCardDoc,
+    ) -> Result<(ViewId, ApplyResult), UiTxError> {
+        if self.closed {
+            return Err(UiTxError::InvalidPatch("window closed".to_owned()));
+        }
+        let Some(top) = self.stack.last_mut() else {
+            return Err(UiTxError::InvalidPatch("empty view stack".to_owned()));
+        };
+        let mut staged = top.model.clone();
+        let res = staged.apply_update_in_place(UiUpdate::replace(doc), false)?;
+        let vid = top.id;
+        top.model = staged;
+        top.generation = top.generation.saturating_add(1);
+        self.executions.cancel_view(vid, None);
+        Ok((vid, res))
     }
 
     /// Pops the top view in response to a user back-button or `Esc` press.

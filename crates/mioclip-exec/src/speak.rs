@@ -108,7 +108,8 @@ $s.Speak($env:MIOCLIP_SPEAK_TEXT)
     #[cfg(target_os = "macos")]
     let child = {
         let mut cmd = Command::new("say");
-        cmd.arg(&trimmed)
+        cmd.arg("--")
+            .arg(&trimmed)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -120,7 +121,8 @@ $s.Speak($env:MIOCLIP_SPEAK_TEXT)
         let mut spawned = None;
         for bin in ["espeak-ng", "espeak", "spd-say"] {
             let mut cmd = Command::new(bin);
-            cmd.arg(&trimmed)
+            cmd.arg("--")
+                .arg(&trimmed)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
@@ -173,10 +175,7 @@ pub fn play_audio_url(url: &str) -> Result<(), String> {
         return Ok(());
     }
 
-    let agent = ureq::Agent::config_builder()
-        .timeout_global(Some(AUDIO_TIMEOUT))
-        .build()
-        .new_agent();
+    let agent = crate::http::agent(AUDIO_TIMEOUT, true);
     let mut resp = agent
         .get(trimmed)
         .call()

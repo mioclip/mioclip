@@ -21,24 +21,60 @@ const REMOTE_IMG_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
 const REMOTE_IMG_TIMEOUT_SECS: u64 = 8;
 
 /// Returns `true` when `raw` is a permitted remote image URL (`https://`, or loopback `http://`).
+/// Rejects userinfo (`@`), backslashes, whitespace/control chars, and non-loopback `http://`.
 pub fn is_remote_image_url(raw: &str) -> bool {
     let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
+    {
+        return false;
+    }
     let low = trimmed.to_ascii_lowercase();
-    if low.starts_with("https://") {
-        return true;
+    let (is_https, rest) = if let Some(r) = low.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = low.strip_prefix("http://") {
+        (false, r)
+    } else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
     }
-    if let Some(rest) = low.strip_prefix("http://") {
-        let host = rest.split(['/', '?', '#', ':']).next().unwrap_or("");
-        if host == "127.0.0.1" || host == "localhost" {
-            return true;
-        }
-        return rest.starts_with("[::1]")
-            && rest
-                .as_bytes()
-                .get(5)
-                .is_none_or(|b| matches!(b, b'/' | b'?' | b'#' | b':'));
+    let (host, port_opt) = if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((ipv6, tail)) = after_open.split_once(']') else {
+            return false;
+        };
+        let port = if tail.is_empty() {
+            None
+        } else if let Some(p) = tail.strip_prefix(':') {
+            Some(p)
+        } else {
+            return false;
+        };
+        (format!("[{ipv6}]"), port)
+    } else if let Some((h, p)) = authority.split_once(':') {
+        (h.to_owned(), Some(p))
+    } else {
+        (authority.to_owned(), None)
+    };
+    if host.is_empty() {
+        return false;
     }
-    false
+    if let Some(port) = port_opt
+        && (port.is_empty()
+            || !port.bytes().all(|b| b.is_ascii_digit())
+            || port.parse::<u16>().is_err())
+    {
+        return false;
+    }
+    if is_https {
+        true
+    } else {
+        matches!(host.as_str(), "127.0.0.1" | "localhost" | "[::1]")
+    }
 }
 
 #[derive(Default)]
@@ -117,7 +153,14 @@ pub fn fetch_and_cache_remote_image(url: &str) -> Result<ResolvedImage, String> 
     if let Some(hit) = peek_cached_remote_image(trimmed) {
         return Ok(hit);
     }
-    let agent = crate::http::agent(Duration::from_secs(REMOTE_IMG_TIMEOUT_SECS), false);
+    let is_https = trimmed
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("https://"));
+    let agent = if is_https {
+        crate::http::https_agent(Duration::from_secs(REMOTE_IMG_TIMEOUT_SECS), false)
+    } else {
+        crate::http::loopback_http_agent(Duration::from_secs(REMOTE_IMG_TIMEOUT_SECS), false)
+    };
     let resp = agent
         .get(trimmed)
         .call()
@@ -752,8 +795,17 @@ mod tests {
 
         assert!(is_remote_image_url("https://example.com/a.png"));
         assert!(is_remote_image_url("http://127.0.0.1:8080/a.png"));
+        assert!(is_remote_image_url("http://localhost/a.png"));
+        assert!(is_remote_image_url("http://[::1]:8080/a.png"));
         assert!(!is_remote_image_url("http://example.com/a.png"));
         assert!(!is_remote_image_url("file:///tmp/a.png"));
+        assert!(!is_remote_image_url(
+            "http://localhost:80@169.254.169.254/a.png"
+        ));
+        assert!(!is_remote_image_url("http://127.0.0.1:x@evil.com/a.png"));
+        assert!(!is_remote_image_url("http://[::1]:x@evil.com/a.png"));
+        assert!(!is_remote_image_url("https://user:pass@example.com/a.png"));
+        assert!(!is_remote_image_url("http://127.0.0.1.evil.com/a.png"));
 
         let png = make_png_header(16, 16);
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");

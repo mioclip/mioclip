@@ -5,8 +5,8 @@ use std::collections::HashMap;
 use serde_json::Value;
 
 use crate::ui::schema::{
-    CardActionRef, CardActionSpec, CardMenuItem, CardNode, CardRect, NodeCommon, ResultCardDoc,
-    StyleRef,
+    CardActionRef, CardActionSpec, CardMenuItem, CardNode, CardRect, CardSelectOption, NodeCommon,
+    ResultCardDoc, StyleRef,
 };
 
 pub const MAX_NODES: usize = 512;
@@ -57,6 +57,17 @@ pub(crate) fn sanitize_action_map(on: &mut HashMap<String, CardActionRef>) {
         if let CardActionRef::Inline(spec) = r {
             spec.clamp();
         }
+    }
+}
+
+pub(crate) fn sanitize_select_options(options: &mut Vec<CardSelectOption>) {
+    const MAX_SELECT_OPTIONS: usize = 256;
+    if options.len() > MAX_SELECT_OPTIONS {
+        options.truncate(MAX_SELECT_OPTIONS);
+    }
+    for opt in options.iter_mut() {
+        clamp_text(&mut opt.label);
+        clamp_text(&mut opt.value);
     }
 }
 
@@ -406,6 +417,8 @@ pub(crate) fn sanitize_node(
             *size = size.filter(|x| x.is_finite()).map(|x| x.clamp(0.0, 240.0));
         }
         CardNode::Button {
+            label,
+            tooltip,
             copy,
             paste,
             speak,
@@ -421,6 +434,12 @@ pub(crate) fn sanitize_node(
             on,
             ..
         } => {
+            if let Some(lbl) = label {
+                clamp_text(lbl);
+            }
+            if let Some(tip) = tooltip {
+                clamp_text(tip);
+            }
             let shorthand = CardActionSpec {
                 copy: copy.take(),
                 paste: paste.take(),
@@ -478,7 +497,14 @@ pub(crate) fn sanitize_node(
                 .map(|x| x.clamp(120.0, 360.0));
             sanitize_menu_items(items);
         }
-        CardNode::Select { on, .. } | CardNode::Toggle { on, .. } => {
+        CardNode::Select { options, on, .. } => {
+            sanitize_select_options(options);
+            sanitize_action_map(on);
+        }
+        CardNode::Toggle { label, on, .. } => {
+            if let Some(lbl) = label {
+                clamp_text(lbl);
+            }
             sanitize_action_map(on);
         }
         CardNode::Input {
@@ -595,6 +621,9 @@ impl ResultCardDoc {
             .max_height
             .filter(|x| x.is_finite())
             .map(|x| x.clamp(160.0, 640.0));
+        if let Some(title) = &mut self.title {
+            clamp_text(title);
+        }
         if let Some(src) = &mut self.source {
             clamp_text(src);
         }

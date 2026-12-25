@@ -154,6 +154,10 @@ pub(super) fn build_apply_toolbar_event(ctx: OverlayEventCtx) -> Rc<dyn Fn(Toolb
                         let pl = next_st.place;
 
                         ctrl_bar.cancel_exit();
+                        let old_bid = active_card_bubble_id.try_with(std::mem::take).unwrap_or(0);
+                        if old_bid != 0 {
+                            b_act.cancel_card_stream(old_bid);
+                        }
                         let _ = result_state.try_set(None);
                         bar_state.set(next_st);
                         let _ = open_path.try_set(Vec::new());
@@ -215,13 +219,24 @@ pub(super) fn build_apply_toolbar_event(ctx: OverlayEventCtx) -> Rc<dyn Fn(Toolb
                             );
                             return;
                         }
+                        let prev_bid = active_card_bubble_id.try_with(|v| *v).unwrap_or(0);
                         if let Some(card_doc) = &res.card {
-                            let _ = active_card_bubble_id.try_with(|v| *v = res.bubble_id);
-                            active_card_session.reset_for_window(
-                                mioclip_exec::ui::WindowId(res.bubble_id),
-                                card_doc.clone(),
-                            );
+                            if prev_bid == res.bubble_id && prev_bid != 0 {
+                                active_card_session.replace_top_doc(card_doc.clone());
+                            } else {
+                                if prev_bid != 0 {
+                                    b_act.cancel_card_stream(prev_bid);
+                                }
+                                let _ = active_card_bubble_id.try_with(|v| *v = res.bubble_id);
+                                active_card_session.reset_for_window(
+                                    mioclip_exec::ui::WindowId(res.bubble_id),
+                                    card_doc.clone(),
+                                );
+                            }
                         } else {
+                            if prev_bid != 0 {
+                                b_act.cancel_card_stream(prev_bid);
+                            }
                             let _ = active_card_bubble_id.try_with(|v| *v = 0);
                         }
                         let already_showing_result =
@@ -416,6 +431,7 @@ pub(super) fn build_apply_toolbar_event(ctx: OverlayEventCtx) -> Rc<dyn Fn(Toolb
                                             if bid != 0
                                                 && let Some(ext_id) = b_ov_st.card_extension_id(bid)
                                             {
+                                                b_ov_st.dismiss();
                                                 close_ov_st();
                                                 dismiss_ov_st();
                                                 tab.set(1);

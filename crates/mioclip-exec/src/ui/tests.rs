@@ -1001,3 +1001,291 @@ fn atomic_batch_rejects_push_over_stack_limit_without_mutating_model() {
         CardNode::Text { text, .. } if text == "v4"
     ));
 }
+
+#[test]
+fn ensure_registered_enforces_latest_wins_and_prevents_stale_resurrection() {
+    use crate::ui::ExecutionId;
+
+    let make_doc = |t: &str| {
+        serde_json::from_value::<ResultCardDoc>(json!({
+            "title": t,
+            "blocks": [{ "type": "text", "id": "lbl", "text": t }]
+        }))
+        .unwrap()
+    };
+    let mut session = UiSession::new(WindowId(1), make_doc("init")).unwrap();
+    session
+        .executions
+        .ensure_registered(ExecutionId(10), ViewId(1), 1);
+    session
+        .executions
+        .ensure_registered(ExecutionId(20), ViewId(1), 1);
+    // Stale execution ID lower than latest MUST be ignored even if never registered before.
+    session
+        .executions
+        .ensure_registered(ExecutionId(15), ViewId(1), 1);
+
+    let stale_out = session.apply_envelope(UiEnvelope {
+        window_id: WindowId(1),
+        view_id: ViewId(1),
+        generation: 1,
+        execution_id: ExecutionId(15),
+        sequence: 1,
+        update: UiUpdate::single_op(UiOp::PatchNode {
+            id: "lbl".into(),
+            patch: Box::new(serde_json::from_str(r#"{"text":"STALE"}"#).unwrap()),
+        }),
+        single_entry_ignore_missing: false,
+    });
+    assert!(matches!(stale_out, EnvelopeOutcome::Dropped(_)));
+
+    let old_out = session.apply_envelope(UiEnvelope {
+        window_id: WindowId(1),
+        view_id: ViewId(1),
+        generation: 1,
+        execution_id: ExecutionId(10),
+        sequence: 1,
+        update: UiUpdate::single_op(UiOp::PatchNode {
+            id: "lbl".into(),
+            patch: Box::new(serde_json::from_str(r#"{"text":"OLD"}"#).unwrap()),
+        }),
+        single_entry_ignore_missing: false,
+    });
+    assert!(matches!(old_out, EnvelopeOutcome::Dropped(_)));
+
+    let fresh_out = session.apply_envelope(UiEnvelope {
+        window_id: WindowId(1),
+        view_id: ViewId(1),
+        generation: 1,
+        execution_id: ExecutionId(20),
+        sequence: 1,
+        update: UiUpdate::single_op(UiOp::PatchNode {
+            id: "lbl".into(),
+            patch: Box::new(serde_json::from_str(r#"{"text":"FRESH"}"#).unwrap()),
+        }),
+        single_entry_ignore_missing: false,
+    });
+    assert!(matches!(fresh_out, EnvelopeOutcome::Applied { .. }));
+}
+
+#[test]
+fn non_top_view_cannot_pop_top_subview() {
+    let make_doc = |t: &str| {
+        serde_json::from_value::<ResultCardDoc>(json!({
+            "title": t,
+            "blocks": [{ "type": "text", "id": "lbl", "text": t }]
+        }))
+        .unwrap()
+    };
+    let mut session = UiSession::new(WindowId(1), make_doc("root")).unwrap();
+    let (e1, _) = session.executions.begin_execution(ViewId(1), 1, None);
+    let pushed = session.apply_envelope(UiEnvelope {
+        window_id: WindowId(1),
+        view_id: ViewId(1),
+        generation: 1,
+        execution_id: e1,
+        sequence: 1,
+        update: UiUpdate::single_op(UiOp::PushView {
+            doc: Box::new(make_doc("child")),
+        }),
+        single_entry_ignore_missing: false,
+    });
+    assert!(matches!(
+        pushed,
+        EnvelopeOutcome::Applied {
+            pushed_view: Some(_),
+            ..
+        }
+    ));
+    assert_eq!(session.stack_depth(), 2);
+
+    let (e2, _) = session.executions.begin_execution(ViewId(1), 1, None);
+    let rejected = session.apply_envelope(UiEnvelope {
+        window_id: WindowId(1),
+        view_id: ViewId(1),
+        generation: 1,
+        execution_id: e2,
+        sequence: 1,
+        update: UiUpdate::single_op(UiOp::PopView),
+        single_entry_ignore_missing: false,
+    });
+    assert!(matches!(rejected, EnvelopeOutcome::Rejected(_)));
+    assert_eq!(session.stack_depth(), 2);
+}
+
+#[test]
+fn active_list_key_clears_on_replace_and_disable() {
+    let doc: ResultCardDoc = serde_json::from_value(serde_json::json!({
+        "blocks": [{
+            "type": "col",
+            "id": "list",
+            "keyboardNav": true,
+            "children": [
+                { "type": "listItem", "id": "item1", "title": "One" },
+                { "type": "listItem", "id": "item2", "title": "Two" }
+            ]
+        }]
+    }))
+    .unwrap();
+    let mut model = UiModel::from_doc(doc).unwrap();
+    let list_key = model.id_to_key["list"];
+    let item1_key = model.id_to_key["item1"];
+    let item2_key = model.id_to_key["item2"];
+    model.active_list_key.insert(list_key, Some(item1_key));
+
+    // Disabling active item advances to item2 and marks list dirty.
+    let res = model
+        .apply_update(
+            UiUpdate::single_op(UiOp::PatchNode {
+                id: "item1".into(),
+                patch: Box::new(serde_json::from_str(r#"{"disabled":true}"#).unwrap()),
+            }),
+            false,
+        )
+        .unwrap();
+    assert!(res.dirty_containers.contains(&list_key));
+    assert_eq!(model.active_list_key.get(&list_key), Some(&Some(item2_key)));
+
+    // replaceChildren clears active_list_key to None while keeping keyboardNav registration.
+    let res2 = model
+        .apply_update(
+            UiUpdate::single_op(UiOp::ReplaceChildren {
+                id: "list".into(),
+                children: vec![
+                    serde_json::from_value(
+                        serde_json::json!({ "type": "listItem", "id": "item3", "title": "Three" }),
+                    )
+                    .unwrap(),
+                ],
+            }),
+            false,
+        )
+        .unwrap();
+    assert!(res2.dirty_containers.contains(&list_key));
+    assert_eq!(model.active_list_key.get(&list_key), Some(&None));
+}
+
+#[test]
+fn stale_generation_envelope_with_higher_exec_id_does_not_kill_active_stream() {
+    use crate::ui::ExecutionId;
+
+    let make_doc = |t: &str| {
+        serde_json::from_value::<ResultCardDoc>(json!({
+            "title": t,
+            "blocks": [{ "type": "text", "id": "lbl", "text": t }]
+        }))
+        .unwrap()
+    };
+    let mut session = UiSession::new(WindowId(1), make_doc("init")).unwrap();
+    let e5 = ExecutionId(5);
+    let e6 = ExecutionId(6);
+
+    // Execution 5 replaces root -> generation advances from 1 to 2 with handoff.
+    let env_rep = UiEnvelope {
+        window_id: WindowId(1),
+        view_id: ViewId(1),
+        generation: 1,
+        execution_id: e5,
+        sequence: 1,
+        update: UiUpdate::replace(make_doc("gen2")),
+        single_entry_ignore_missing: false,
+    };
+    session.ensure_execution_for_envelope(&env_rep);
+    assert!(matches!(
+        session.apply_envelope(env_rep),
+        EnvelopeOutcome::Applied { generation: 2, .. }
+    ));
+
+    // A late envelope from execution 6 (higher ID, stale generation 1) arrives.
+    let env_stale = UiEnvelope {
+        window_id: WindowId(1),
+        view_id: ViewId(1),
+        generation: 1,
+        execution_id: e6,
+        sequence: 1,
+        update: UiUpdate::single_op(UiOp::PatchNode {
+            id: "lbl".into(),
+            patch: Box::new(serde_json::from_str(r#"{"text":"STALE"}"#).unwrap()),
+        }),
+        single_entry_ignore_missing: false,
+    };
+    session.ensure_execution_for_envelope(&env_stale);
+    assert!(matches!(
+        session.apply_envelope(env_stale),
+        EnvelopeOutcome::Dropped(_)
+    ));
+
+    // Execution 5 MUST still be alive and able to patch gen 2.
+    let env_live = UiEnvelope {
+        window_id: WindowId(1),
+        view_id: ViewId(1),
+        generation: 2,
+        execution_id: e5,
+        sequence: 2,
+        update: UiUpdate::single_op(UiOp::PatchNode {
+            id: "lbl".into(),
+            patch: Box::new(serde_json::from_str(r#"{"text":"LIVE"}"#).unwrap()),
+        }),
+        single_entry_ignore_missing: false,
+    };
+    session.ensure_execution_for_envelope(&env_live);
+    assert!(matches!(
+        session.apply_envelope(env_live),
+        EnvelopeOutcome::Applied { .. }
+    ));
+}
+
+#[test]
+fn replace_top_local_does_not_collide_with_host_execution_ids() {
+    use crate::ui::ExecutionId;
+
+    let make_doc = |t: &str| {
+        serde_json::from_value::<ResultCardDoc>(json!({
+            "title": t,
+            "blocks": [{ "type": "text", "id": "lbl", "text": t }]
+        }))
+        .unwrap()
+    };
+    let mut session = UiSession::new(WindowId(1), make_doc("init")).unwrap();
+    let e1 = UiEnvelope {
+        window_id: WindowId(1),
+        view_id: ViewId(1),
+        generation: 1,
+        execution_id: ExecutionId(1),
+        sequence: 1,
+        update: UiUpdate::single_op(UiOp::PatchNode {
+            id: "lbl".into(),
+            patch: Box::new(serde_json::from_str(r#"{"text":"e1"}"#).unwrap()),
+        }),
+        single_entry_ignore_missing: false,
+    };
+    session.ensure_execution_for_envelope(&e1);
+    assert!(matches!(
+        session.apply_envelope(e1),
+        EnvelopeOutcome::Applied { .. }
+    ));
+
+    // Host replaces top doc twice locally (must NOT consume ExecutionId(2) or (3)).
+    session.replace_top_local(make_doc("local1")).unwrap();
+    session.replace_top_local(make_doc("local2")).unwrap();
+    assert_eq!(session.top().unwrap().generation, 3);
+
+    // Subsequent host dispatch allocates ExecutionId(2) at sequence 1 on gen 3.
+    let e2 = UiEnvelope {
+        window_id: WindowId(1),
+        view_id: ViewId(1),
+        generation: 3,
+        execution_id: ExecutionId(2),
+        sequence: 1,
+        update: UiUpdate::single_op(UiOp::PatchNode {
+            id: "lbl".into(),
+            patch: Box::new(serde_json::from_str(r#"{"text":"e2"}"#).unwrap()),
+        }),
+        single_entry_ignore_missing: false,
+    };
+    session.ensure_execution_for_envelope(&e2);
+    assert!(matches!(
+        session.apply_envelope(e2),
+        EnvelopeOutcome::Applied { .. }
+    ));
+}

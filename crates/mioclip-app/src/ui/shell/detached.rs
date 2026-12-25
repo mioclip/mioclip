@@ -21,6 +21,7 @@ pub(super) struct DetachedBubbleCtx {
     pub open_ext_settings: Signal<Option<String>>,
     pub pinned_seq: Stored<u64>,
     pub pinned_windows: Stored<Vec<DetachedBubbleEntry>>,
+    pub active_card_bubble_id: Stored<u64>,
     pub owner: Owner,
     pub schedule_idle_trim: Rc<dyn Fn()>,
     pub show_main: Rc<dyn Fn()>,
@@ -37,6 +38,7 @@ pub(super) fn build_open_detached_bubble(
         open_ext_settings,
         pinned_seq,
         pinned_windows,
+        active_card_bubble_id,
         owner,
         schedule_idle_trim,
         show_main,
@@ -132,8 +134,11 @@ pub(super) fn build_open_detached_bubble(
                         b_pin.remembered_window_bounds(bubble_id_for_entry, pos_key)
                 {
                     if is_resizable {
-                        let min_w = res.window.min_width.unwrap_or(300) as f32 + BAR_PAD_X * 2.0;
-                        let min_h = res.window.min_height.unwrap_or(200) as f32
+                        let min_w = (res.window.min_width.unwrap_or(300) as f32 * cur_ui_scale)
+                            .round()
+                            + BAR_PAD_X * 2.0;
+                        let min_h = (res.window.min_height.unwrap_or(200) as f32 * cur_ui_scale)
+                            .round()
                             + BAR_PAD_TOP
                             + BAR_PAD_BOTTOM;
                         if let Some(sw) = saved.w {
@@ -143,17 +148,31 @@ pub(super) fn build_open_detached_bubble(
                             th = sh.max(min_h).clamp(min_h, 1080.0);
                         }
                     }
+                    #[cfg(windows)]
+                    let target_work_area = crate::backend::screens::ScreenLayout::current()
+                        .work_area_for_logical_point((saved.x, saved.y))
+                        .or(res.work_area);
+                    #[cfg(not(windows))]
+                    let target_work_area = res.work_area;
                     (wx, wy) = clamp_bubble_origin(
                         (saved.x - BAR_PAD_X).round(),
                         (saved.y - BAR_PAD_TOP).round(),
                         tw,
                         th,
-                        res.work_area,
+                        target_work_area,
                     );
                 }
                 let (cw, ch) = result_bubble_size_for(&res, true);
 
-                // Close the transient selection bar immediately so new selections stay unobstructed.
+                // Detach ownership before closing the transient selection bar so
+                // `close_selection_bar_immediate` does not cancel the stream being detached.
+                if bubble_id_for_entry != 0 {
+                    let _ = active_card_bubble_id.try_with(|v| {
+                        if *v == bubble_id_for_entry {
+                            *v = 0;
+                        }
+                    });
+                }
                 close_imm();
                 b_pin.dismiss_bar_keep_stream(bubble_id_for_entry);
 
@@ -176,9 +195,12 @@ pub(super) fn build_open_detached_bubble(
                 pin_attrs.movable = Some(res.window.movable.unwrap_or(true));
                 pin_attrs.resizable = Some(is_resizable);
                 if is_resizable {
-                    let min_w = res.window.min_width.unwrap_or(300) as f32 + BAR_PAD_X * 2.0;
-                    let min_h =
-                        res.window.min_height.unwrap_or(200) as f32 + BAR_PAD_TOP + BAR_PAD_BOTTOM;
+                    let min_w = (res.window.min_width.unwrap_or(300) as f32 * cur_ui_scale).round()
+                        + BAR_PAD_X * 2.0;
+                    let min_h = (res.window.min_height.unwrap_or(200) as f32 * cur_ui_scale)
+                        .round()
+                        + BAR_PAD_TOP
+                        + BAR_PAD_BOTTOM;
                     pin_attrs.min_size = Some(Some(size(px(min_w), px(min_h))));
                 }
 
@@ -192,6 +214,7 @@ pub(super) fn build_open_detached_bubble(
                     })
                 });
                 let card_session_for_content = card_session_entry.clone();
+                let has_card_for_top = card_session_for_content.is_some();
                 let always_on_top_sig = owner_pin.run(|| signal(initial_on_top));
 
                 let b_copy = b_pin.clone();
@@ -289,7 +312,8 @@ pub(super) fn build_open_detached_bubble(
                                             attrs.level = Some(WindowLevel::Floating);
                                             attrs.taskbar = Some(false);
                                             attrs.close_on_blur = Some(!next);
-                                            attrs.close_on_escape = Some(!next);
+                                            attrs.close_on_escape =
+                                                Some(!next && !has_card_for_top);
                                         } else {
                                             attrs.level = Some(if next {
                                                 WindowLevel::Floating
@@ -460,6 +484,35 @@ pub(super) fn build_open_detached_bubble(
                                 };
                                 let inner: AnyElement = if (cur_ui_scale - 1.0).abs() < 0.001 {
                                     inner_el
+                                } else if is_resizable {
+                                    let zoom_ref = element_ref();
+                                    let zoom_ref_scroll = zoom_ref;
+                                    scroll()
+                                        .element_ref(&zoom_ref)
+                                        .w_full()
+                                        .h_full()
+                                        .scrollbar(nsh_core::ScrollbarSetting::Hidden)
+                                        .zoom_range(1.0, 2.0)
+                                        .zoom(cur_ui_scale)
+                                        .content_offset(point(px(0.0), px(0.0)))
+                                        .zoomable(false)
+                                        .bounces_zoom(false)
+                                        .center_content(false)
+                                        .on_scroll(move |ev: &nsh_core::element::ScrollEvent| {
+                                            if ev.offset.x.0.abs() > 0.5
+                                                || ev.offset.y.0.abs() > 0.5
+                                            {
+                                                zoom_ref_scroll
+                                                    .scroll_to(point(px(0.0), px(0.0)), false);
+                                            }
+                                        })
+                                        .child(
+                                            view()
+                                                .w(relative(1.0 / cur_ui_scale))
+                                                .h(relative(1.0 / cur_ui_scale))
+                                                .child(inner_el),
+                                        )
+                                        .into_element()
                                 } else {
                                     scroll()
                                         .w(px((cw * cur_ui_scale).round()))

@@ -108,23 +108,7 @@ pub fn run_card_event(
     let raw_script = match source {
         ScriptSource::Inline(code) => code.clone(),
         ScriptSource::File(file_name) => {
-            let Some(base_dir) = base else {
-                return Err(ExecError::MissingBase);
-            };
-            let file_path = Path::new(file_name);
-            if file_path.is_absolute()
-                || file_path
-                    .components()
-                    .any(|c| matches!(c, std::path::Component::ParentDir))
-            {
-                return Err(ExecError::InvalidScriptPath(file_name.clone()));
-            }
-            let path = base_dir.join(file_name);
-            if !path.is_file() {
-                return Err(ExecError::MissingScript {
-                    name: file_name.clone(),
-                });
-            }
+            let path = crate::resolve_script_file(base, file_name)?;
             std::fs::read_to_string(&path).map_err(|e| ExecError::Io(e.to_string()))?
         }
     };
@@ -300,26 +284,7 @@ pub(super) fn run_outcome(
     let script_code = match source {
         ScriptSource::Inline(code) => code.clone(),
         ScriptSource::File(file_name) => {
-            let Some(base_dir) = base else {
-                return Err(ExecError::MissingBase);
-            };
-
-            // Prevent directory traversal and absolute path escaping
-            let file_path = Path::new(file_name);
-            if file_path.is_absolute()
-                || file_path
-                    .components()
-                    .any(|c| matches!(c, std::path::Component::ParentDir))
-            {
-                return Err(ExecError::InvalidScriptPath(file_name.clone()));
-            }
-
-            let path = base_dir.join(file_name);
-            if !path.is_file() {
-                return Err(ExecError::MissingScript {
-                    name: file_name.clone(),
-                });
-            }
+            let path = crate::resolve_script_file(base, file_name)?;
             std::fs::read_to_string(&path).map_err(|e| ExecError::Io(e.to_string()))?
         }
     };

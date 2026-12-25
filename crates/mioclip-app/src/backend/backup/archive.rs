@@ -31,6 +31,7 @@ pub const BACKUP_SCHEMA: &str = "mioclip.backup/v1";
 pub const SYNC_ARCHIVE_FILENAME: &str = "mioclip-sync.zip";
 pub const MAX_BACKUP_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_ENTRY_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_BACKUP_ENTRIES: usize = 4096;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -137,11 +138,17 @@ fn add_dir_recursive<W: Write + std::io::Seek>(
         if should_skip_file(&name) {
             continue;
         }
+        let ft = entry
+            .file_type()
+            .map_err(|e| format!("读取文件类型失败 ({prefix}/{name}): {e}"))?;
+        if ft.is_symlink() {
+            continue;
+        }
         let path = entry.path();
         let rel = format!("{prefix}/{name}");
-        if path.is_dir() {
+        if ft.is_dir() {
             add_dir_recursive(zip, opts, &path, &rel)?;
-        } else if path.is_file() {
+        } else if ft.is_file() {
             let bytes = fs::read(&path).map_err(|e| format!("读取扩展文件失败 ({rel}): {e}"))?;
             zip.start_file(&rel, opts)
                 .map_err(|e| format!("写入压缩包失败 ({rel}): {e}"))?;
@@ -311,6 +318,9 @@ fn validate_and_read_manifest(bytes: &[u8]) -> Result<BackupManifest, String> {
     }
     let mut archive =
         ZipArchive::new(Cursor::new(bytes)).map_err(|e| format!("无效的备份 ZIP 文件: {e}"))?;
+    if archive.len() > MAX_BACKUP_ENTRIES {
+        return Err(format!("备份条目数量超过 {MAX_BACKUP_ENTRIES} 安全限制"));
+    }
 
     let mut total_uncompressed = 0u64;
     for idx in 0..archive.len() {
@@ -385,34 +395,55 @@ pub fn restore_backup_bytes(
     let mut archive =
         ZipArchive::new(Cursor::new(bytes)).map_err(|e| format!("打开备份包失败: {e}"))?;
 
+    let mut total_extracted_bytes = 0u64;
+    if let Ok(manifest_file) = archive.by_name("manifest.json") {
+        let manifest_bytes = read_bounded(manifest_file, 1024 * 1024, "manifest.json")?;
+        total_extracted_bytes = total_extracted_bytes.saturating_add(manifest_bytes.len() as u64);
+    }
+
     // 1. Read settings.json (syncable settings + non-secret/non-path options + rules)
-    let incoming_settings: Option<Value> = archive
-        .by_name("settings.json")
-        .ok()
-        .map(|f| read_bounded(f, MAX_ENTRY_BYTES, "settings.json"))
-        .transpose()?
-        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-        .filter(|v| v.is_object());
+    let incoming_settings: Option<Value> = if let Ok(f) = archive.by_name("settings.json") {
+        let b = read_bounded(f, MAX_ENTRY_BYTES, "settings.json")?;
+        total_extracted_bytes = total_extracted_bytes.saturating_add(b.len() as u64);
+        if total_extracted_bytes > MAX_BACKUP_BYTES {
+            return Err("解压后总体积超过 64 MB 安全限制".into());
+        }
+        let v: Value =
+            serde_json::from_slice(&b).map_err(|e| format!("解析 settings.json 失败: {e}"))?;
+        v.is_object().then_some(v)
+    } else {
+        None
+    };
 
     // 2. Read optional secrets.json (only honored when manifest.includes_secrets is true)
     let incoming_secrets: Option<Value> = if manifest.includes_secrets {
-        archive
-            .by_name("secrets.json")
-            .ok()
-            .map(|f| read_bounded(f, MAX_ENTRY_BYTES, "secrets.json"))
-            .transpose()?
-            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-            .filter(|v| v.is_object())
+        if let Ok(f) = archive.by_name("secrets.json") {
+            let b = read_bounded(f, MAX_ENTRY_BYTES, "secrets.json")?;
+            total_extracted_bytes = total_extracted_bytes.saturating_add(b.len() as u64);
+            if total_extracted_bytes > MAX_BACKUP_BYTES {
+                return Err("解压后总体积超过 64 MB 安全限制".into());
+            }
+            let v: Value =
+                serde_json::from_slice(&b).map_err(|e| format!("解析 secrets.json 失败: {e}"))?;
+            v.is_object().then_some(v)
+        } else {
+            None
+        }
     } else {
         None
     };
 
     // 3. Read rule_subscriptions.json if present
-    let incoming_subs: Option<Vec<u8>> = archive
-        .by_name("rule_subscriptions.json")
-        .ok()
-        .map(|f| read_bounded(f, MAX_ENTRY_BYTES, "rule_subscriptions.json"))
-        .transpose()?;
+    let incoming_subs: Option<Vec<u8>> = if let Ok(f) = archive.by_name("rule_subscriptions.json") {
+        let b = read_bounded(f, MAX_ENTRY_BYTES, "rule_subscriptions.json")?;
+        total_extracted_bytes = total_extracted_bytes.saturating_add(b.len() as u64);
+        if total_extracted_bytes > MAX_BACKUP_BYTES {
+            return Err("解压后总体积超过 64 MB 安全限制".into());
+        }
+        Some(b)
+    } else {
+        None
+    };
 
     // 4. Extract extensions/, rules/, and sync_storage/ into sibling staging folders
     let staging_ext = config_dir.join("extensions.restore.tmp");
@@ -424,6 +455,16 @@ pub fn restore_backup_bytes(
     let staging_sync_storage = config_dir.join("sync_storage.restore.tmp");
     let backup_sync_storage = config_dir.join("sync_storage.restore.prev");
     let target_sync_storage = config_dir.join("sync_storage");
+    struct StagingCleanupGuard<'a>([&'a Path; 3]);
+    impl Drop for StagingCleanupGuard<'_> {
+        fn drop(&mut self) {
+            for dir in self.0 {
+                if dir.exists() {
+                    let _ = fs::remove_dir_all(dir);
+                }
+            }
+        }
+    }
     for tmp in [
         &staging_ext,
         &backup_ext,
@@ -436,6 +477,11 @@ pub fn restore_backup_bytes(
             let _ = fs::remove_dir_all(tmp);
         }
     }
+    let _staging_guard = StagingCleanupGuard([
+        staging_ext.as_path(),
+        staging_rules.as_path(),
+        staging_sync_storage.as_path(),
+    ]);
     let mut has_extensions_payload = false;
     let mut has_rules_payload = false;
     let mut has_sync_storage_payload = false;
@@ -476,6 +522,10 @@ pub fn restore_backup_bytes(
             fs::create_dir_all(parent).map_err(|e| format!("创建目录失败: {e}"))?;
         }
         let data = read_bounded(entry, MAX_ENTRY_BYTES, &name)?;
+        total_extracted_bytes = total_extracted_bytes.saturating_add(data.len() as u64);
+        if total_extracted_bytes > MAX_BACKUP_BYTES {
+            return Err("解压后总体积超过 64 MB 安全限制".into());
+        }
         let mut f = File::create(&out_path).map_err(|e| format!("写入文件失败: {e}"))?;
         f.write_all(&data)
             .map_err(|e| format!("保存文件失败: {e}"))?;

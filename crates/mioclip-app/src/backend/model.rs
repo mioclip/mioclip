@@ -101,6 +101,7 @@ pub(crate) struct Model {
     pub(crate) card_cancels: HashMap<u64, Arc<std::sync::atomic::AtomicBool>>,
     pub(crate) settings_sessions: HashMap<u64, String>,
     pub(crate) pinned_card_ids: std::collections::HashSet<u64>,
+    pub(crate) detached_bubble_ids: std::collections::HashSet<u64>,
     pub(crate) window_positions: HashMap<String, RememberedWindowBounds>,
     pub(crate) undo_stack: Vec<LayoutSnapshot>,
     pub(crate) redo_stack: Vec<LayoutSnapshot>,
@@ -250,6 +251,7 @@ pub(crate) static MODEL: LazyLock<Mutex<Model>> = LazyLock::new(|| {
         card_cancels: HashMap::new(),
         settings_sessions: HashMap::new(),
         pinned_card_ids: std::collections::HashSet::new(),
+        detached_bubble_ids: std::collections::HashSet::new(),
         window_positions,
         undo_stack: Vec::new(),
         redo_stack: Vec::new(),
@@ -324,8 +326,10 @@ impl Model {
         self.current_labels.clear();
         self.source = 0;
         clear_and_cancel(&mut self.active_cancel);
-        self.pending_ui_envelopes
-            .retain(|(bid, _, _)| *bid != 0 && self.card_cancels.contains_key(bid));
+        self.pending_ui_envelopes.retain(|(bid, _, _)| {
+            *bid != 0
+                && (self.pinned_card_ids.contains(bid) || self.detached_bubble_ids.contains(bid))
+        });
         self.pending_ui_bytes = self.pending_ui_envelopes.iter().map(|(_, b, _)| *b).sum();
         UI_QUEUE_CV.notify_all();
         self.shared.set_bar_hwnd(0);
@@ -345,10 +349,19 @@ impl Model {
         self.button_roots.clear();
         self.current_labels.clear();
         self.source = 0;
-        if bubble_id != 0
-            && let Some(flag) = self.active_cancel.take()
-        {
-            self.card_cancels.entry(bubble_id).or_insert(flag);
+        if bubble_id != 0 {
+            self.detached_bubble_ids.insert(bubble_id);
+            if let Some(flag) = self.active_cancel.take() {
+                if let std::collections::hash_map::Entry::Vacant(e) =
+                    self.card_cancels.entry(bubble_id)
+                {
+                    e.insert(flag);
+                } else {
+                    // An interactive event already owns `card_cancels[bubble_id]`; cancel
+                    // the displaced initial worker explicitly so it cannot run uncancelled.
+                    flag.store(true, Ordering::Release);
+                }
+            }
         }
         self.shared.set_bar_hwnd(0);
         #[cfg(target_os = "macos")]
@@ -361,6 +374,7 @@ impl Model {
             return;
         }
         self.settings_sessions.remove(&bubble_id);
+        self.detached_bubble_ids.remove(&bubble_id);
         if let Some(flag) = self.card_cancels.remove(&bubble_id) {
             flag.store(true, Ordering::Release);
         }
@@ -783,6 +797,7 @@ impl Model {
                 next.disabled_extensions.retain(|id| id != value);
                 if !enabled {
                     next.disabled_extensions.push(value.into());
+                    revoke_extension_cards(self, value);
                 }
             }
             "site" if !value.is_empty() => {

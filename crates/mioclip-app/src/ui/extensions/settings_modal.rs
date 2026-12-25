@@ -55,6 +55,13 @@ pub(super) fn extension_settings_modal(
     let active_custom_session: ActiveCustomSession = Rc::new(RefCell::new(None));
     let last_modal_id: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
 
+    {
+        let sess_unmount = active_custom_session.clone();
+        let b_unmount = backend.clone();
+        cleanup(move || {
+            clear_custom_session(&sess_unmount, &b_unmount);
+        });
+    }
     let clear_transient = {
         let sess_slot = active_custom_session.clone();
         let b_clear = backend.clone();
@@ -937,7 +944,7 @@ fn next_settings_session_id() -> u64 {
 fn render_custom_settings_ui(
     ext_id: String,
     backend: Rc<dyn AppBackend>,
-    settings_modal_id: Signal<Option<String>>,
+    _settings_modal_id: Signal<Option<String>>,
     option_error: Signal<Option<String>>,
     active_custom_session: ActiveCustomSession,
     close_modal_cb: Rc<dyn Fn()>,
@@ -966,12 +973,15 @@ fn render_custom_settings_ui(
     {
         let rx = backend.open_extension_settings_ui(&ext_id, session_id);
         let sess_init = session.clone();
-        let modal_chk = settings_modal_id;
-        let expected_id = ext_id.clone();
+        let sess_chk_init = active_custom_session.clone();
         session.owner().run(|| {
             spawn(async move {
                 while let Ok(ev) = rx.recv().await {
-                    if modal_chk.try_get().flatten().as_deref() != Some(expected_id.as_str()) {
+                    let is_current = sess_chk_init
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|(sid, _)| *sid == session_id);
+                    if !is_current {
                         break;
                     }
                     match ev {
@@ -1021,12 +1031,15 @@ fn render_custom_settings_ui(
         on_event_for_view: Rc::new(move |vid, vgen, _src, ev| {
             let rx = b_ev.dispatch_extension_settings_event(&ext_id_ev, session_id, vid, vgen, ev);
             let sess_d = sess_ev.clone();
-            let modal_chk = settings_modal_id;
-            let expected_id = ext_id_ev.clone();
+            let sess_chk_ev = active_custom_session.clone();
             sess_ev.owner().run(|| {
                 spawn(async move {
                     while let Ok(stream_ev) = rx.recv().await {
-                        if modal_chk.try_get().flatten().as_deref() != Some(expected_id.as_str()) {
+                        let is_current = sess_chk_ev
+                            .borrow()
+                            .as_ref()
+                            .is_some_and(|(sid, _)| *sid == session_id);
+                        if !is_current {
                             break;
                         }
                         match stream_ev {

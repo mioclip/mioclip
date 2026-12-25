@@ -327,11 +327,7 @@ impl CardSessionHandle {
             clear_confirm,
         ) = {
             let mut inner = self.inner.borrow_mut();
-            inner.session.executions.ensure_registered(
-                env.execution_id,
-                env.view_id,
-                env.generation,
-            );
+            inner.session.ensure_execution_for_envelope(&env);
             let outcome = inner.session.apply_envelope(env);
             let EnvelopeOutcome::Applied {
                 view_id,
@@ -373,6 +369,10 @@ impl CardSessionHandle {
                         opt_key_sets.push((vsigs.root_header_sig, model.root_header));
                         vec_key_sets.push((vsigs.root_blocks_sig, model.root_blocks.clone()));
                         opt_key_sets.push((vsigs.root_footer_sig, model.root_footer));
+                        for (&ck, &sig) in &vsigs.active_list_key_sigs {
+                            let val = model.active_list_key.get(&ck).copied().flatten();
+                            opt_key_sets.push((sig, val));
+                        }
                     } else {
                         vsigs.drop_detached(&result.detached_keys);
                         owner.run(|| {
@@ -412,6 +412,10 @@ impl CardSessionHandle {
                                 (model.children.get(&ck), vsigs.children_sigs.get(&ck))
                             {
                                 vec_key_sets.push((*sig, list.clone()));
+                            }
+                            if let Some(&active_sig) = vsigs.active_list_key_sigs.get(&ck) {
+                                let val = model.active_list_key.get(&ck).copied().flatten();
+                                opt_key_sets.push((active_sig, val));
                             }
                         }
                         for &(tk, tidx) in &result.dirty_tab_panels {
@@ -677,6 +681,7 @@ impl CardSessionHandle {
         let mut bool_sets = Vec::new();
         let mut usize_sets = Vec::new();
         let mut u64_sets = Vec::new();
+        let mut opt_key_sets = Vec::new();
         let mut vec_key_sets = Vec::new();
         let mut meta_set = None;
         let mut top_meta_set = None;
@@ -735,6 +740,10 @@ impl CardSessionHandle {
                     {
                         vec_key_sets.push((*sig, list.clone()));
                     }
+                    if let Some(&active_sig) = vsigs.active_list_key_sigs.get(&ck) {
+                        let val = model.active_list_key.get(&ck).copied().flatten();
+                        opt_key_sets.push((active_sig, val));
+                    }
                 }
                 for &(tk, tidx) in &res.dirty_tab_panels {
                     if let (Some(list), Some(sig)) = (
@@ -771,6 +780,9 @@ impl CardSessionHandle {
         for (sig, val) in vec_key_sets {
             let _ = sig.try_set(val);
         }
+        for (sig, val) in opt_key_sets {
+            let _ = sig.try_set(val);
+        }
         if let Some((sig, val)) = meta_set {
             let _ = sig.try_set(val);
         }
@@ -785,28 +797,77 @@ impl CardSessionHandle {
         }
     }
 
-    /// Replaces the current top view document directly (used by legacy `Signal<ResultCardDoc>` wrappers).
+    /// Replaces the current top view document directly (used by legacy `Signal<ResultCardDoc>` wrappers)
+    /// without allocating an `ExecutionId` that could collide with `MODEL.next_exec_id`.
     pub fn replace_top_doc(&self, doc: ResultCardDoc) {
-        let (win_id, vid, view_gen, exec_id) = {
+        let mut node_sets = Vec::new();
+        let mut opt_key_sets: Vec<(Signal<Option<NodeKey>>, Option<NodeKey>)> = Vec::new();
+        let mut vec_key_sets = Vec::new();
+        let mut meta_set = None;
+        let mut top_meta_set = None;
+        let mut state_set = None;
+        let mut form_bump = None;
+        {
             let mut inner = self.inner.borrow_mut();
-            let top = inner.session.top().unwrap();
-            let vid = top.id;
-            let view_gen = top.generation;
-            let (eid, _) = inner
-                .session
-                .executions
-                .begin_execution(vid, view_gen, None);
-            (inner.session.window_id, vid, view_gen, eid)
-        };
-        self.apply_envelope(UiEnvelope {
-            window_id: win_id,
-            view_id: vid,
-            generation: view_gen,
-            execution_id: exec_id,
-            sequence: 1,
-            update: mioclip_exec::ui::UiUpdate::replace(doc),
-            single_entry_ignore_missing: false,
-        });
+            let Ok((vid, res)) = inner.session.replace_top_local(doc) else {
+                return;
+            };
+            let inner_ref = &mut *inner;
+            let owner = inner_ref.owner;
+            if let Some(view_inst) = inner_ref.session.view_by_id(vid) {
+                let model = &view_inst.model;
+                if let Some(vsigs) = inner_ref.views.get_mut(&vid) {
+                    vsigs.drop_detached(&res.detached_keys);
+                    owner.run(|| {
+                        for (&k, node) in &model.nodes {
+                            vsigs.ensure_node_signals(k, node, model);
+                            if let Some(sig) = vsigs.node_sigs.get(&k) {
+                                node_sets.push((*sig, node.clone()));
+                            }
+                        }
+                    });
+                    opt_key_sets.push((vsigs.root_header_sig, model.root_header));
+                    vec_key_sets.push((vsigs.root_blocks_sig, model.root_blocks.clone()));
+                    opt_key_sets.push((vsigs.root_footer_sig, model.root_footer));
+                    for (&ck, &sig) in &vsigs.active_list_key_sigs {
+                        let val = model.active_list_key.get(&ck).copied().flatten();
+                        opt_key_sets.push((sig, val));
+                    }
+                    if res.meta_dirty {
+                        meta_set = Some((vsigs.meta_sig, model.meta.clone()));
+                        top_meta_set = Some(model.meta.clone());
+                    }
+                    if res.state_dirty {
+                        state_set = Some((vsigs.state_sig, model.state.clone()));
+                    }
+                    if res.form_dirty {
+                        form_bump = Some(vsigs.form_rev_sig);
+                    }
+                }
+            }
+        }
+        let _ = self.confirm_sig.try_set(None);
+        for (sig, val) in node_sets {
+            let _ = sig.try_set(val);
+        }
+        for (sig, val) in opt_key_sets {
+            let _ = sig.try_set(val);
+        }
+        for (sig, val) in vec_key_sets {
+            let _ = sig.try_set(val);
+        }
+        if let Some((sig, val)) = meta_set {
+            let _ = sig.try_set(val);
+        }
+        if let Some(meta) = top_meta_set {
+            let _ = self.top_meta_sig.try_set(meta);
+        }
+        if let Some((sig, val)) = state_set {
+            let _ = sig.try_set(val);
+        }
+        if let Some(sig) = form_bump {
+            sig.update(|r| *r += 1);
+        }
     }
 
     /// Pops the top view from the navigation stack (user back button / `Esc`).
@@ -1397,17 +1458,44 @@ impl CardSessionHandle {
             let Some(item_key) = active_opt else {
                 continue;
             };
+            let container_node = v.model.nodes.get(&ck);
+            if container_node.is_some_and(|n| !n.visibility().is_visible()) {
+                continue;
+            }
+            let filter_by = match container_node {
+                Some(CardNode::Scroll { filter_by, .. })
+                | Some(CardNode::Col { filter_by, .. }) => filter_by.as_deref(),
+                _ => None,
+            };
+            let query_terms: Vec<String> = filter_by
+                .and_then(|fb| v.model.form_values.get(fb))
+                .and_then(|val| val.as_str())
+                .map(|q| q.to_ascii_lowercase())
+                .map(|q| q.split_whitespace().map(str::to_owned).collect())
+                .unwrap_or_default();
             if let Some(CardNode::ListItem {
                 common,
+                title,
+                subtitle,
+                search_text,
                 on,
                 disabled: false,
                 ..
             }) = v.model.nodes.get(item_key)
                 && common.hidden.is_visible()
+                && (query_terms.is_empty() || {
+                    let haystack =
+                        if let Some(st) = search_text.as_deref().filter(|s| !s.is_empty()) {
+                            st.to_ascii_lowercase()
+                        } else {
+                            format!("{} {}", title, subtitle.as_deref().unwrap_or(""))
+                                .to_ascii_lowercase()
+                        };
+                    query_terms.iter().all(|term| haystack.contains(term))
+                })
                 && let Some(press_ref) = on.get("press")
                 && let Some(spec) = v.model.meta.resolve_action(press_ref)
             {
-                let _ = ck;
                 return Some((common.id.clone().unwrap_or_default(), spec.clone()));
             }
         }

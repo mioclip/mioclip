@@ -454,6 +454,9 @@ pub(super) fn build_bootstrap_code(
         if (typeof src.showCopy === "boolean") {{ w.showCopy = src.showCopy; any = true; }}
         if (typeof src.showPin === "boolean") {{ w.showPin = src.showPin; any = true; }}
         if (typeof src.showSettings === "boolean") {{ w.showSettings = src.showSettings; any = true; }}
+        if (typeof src.resizable === "boolean") {{ w.resizable = src.resizable; any = true; }}
+        if (typeof src.minWidth === "number" && isFinite(src.minWidth)) {{ w.minWidth = src.minWidth; any = true; }}
+        if (typeof src.minHeight === "number" && isFinite(src.minHeight)) {{ w.minHeight = src.minHeight; any = true; }}
         return any ? JSON.stringify(w) : "";
     }};
 }})();

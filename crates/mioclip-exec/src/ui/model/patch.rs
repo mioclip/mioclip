@@ -307,12 +307,13 @@ impl UiModel {
                         Value::Null => String::new(),
                         other => other.to_string(),
                     };
-                    let clean = sanitize_input_value_with_multiline(
+                    let mut clean = sanitize_input_value_with_multiline(
                         &s,
                         input_type.as_deref(),
                         *max_length,
                         *multiline,
                     );
+                    clamp_text(&mut clean);
                     *value = clean.clone();
                     new_form_val = Some(Value::String(clean));
                     bump_ext_rev = true;
@@ -336,7 +337,8 @@ impl UiModel {
                     new_form_val = Some(Value::String(v));
                     bump_ext_rev = true;
                 }
-                if let Some(opts) = patch.options {
+                if let Some(mut opts) = patch.options {
+                    sanitize_select_options(&mut opts);
                     *options = opts;
                 }
                 if let Some(d) = patch.disabled {
@@ -405,11 +407,23 @@ impl UiModel {
             res.hidden_keys.push(key);
         }
         res.dirty_nodes.insert(key);
-        // If visibility changed on a direct child of a list container, mark parent for nav refresh.
-        if old_vis != new_vis
-            && let Some(ParentSlot::Container(pk)) = self.parent_of.get(&key).copied()
-        {
-            res.dirty_containers.insert(pk);
+        // If visibility or disabled state changed on a direct child of a list container,
+        // clear stale `active_list_key` and mark parent for nav refresh.
+        let is_unavailable_list_item = matches!(
+            self.nodes.get(&key),
+            Some(CardNode::ListItem { disabled, common, .. })
+                if *disabled || !common.hidden.is_visible()
+        );
+        if let Some(ParentSlot::Container(pk)) = self.parent_of.get(&key).copied() {
+            if old_vis != new_vis {
+                res.dirty_containers.insert(pk);
+            }
+            if is_unavailable_list_item && self.active_list_key.get(&pk).copied() == Some(Some(key))
+            {
+                let next = self.next_available_list_item(pk, None);
+                self.active_list_key.insert(pk, next);
+                res.dirty_containers.insert(pk);
+            }
         }
         Ok(())
     }
@@ -534,6 +548,9 @@ impl UiModel {
             next_keys.push(ck);
         }
         self.children.insert(key, next_keys);
+        if let Some(slot) = self.active_list_key.get_mut(&key) {
+            *slot = None;
+        }
         res.dirty_containers.insert(key);
         Ok(())
     }
@@ -668,6 +685,10 @@ impl UiModel {
                 {
                     list[pos] = new_key;
                 }
+                if self.active_list_key.get(&pk).copied() == Some(Some(old_key)) {
+                    let next = self.next_available_list_item(pk, None);
+                    self.active_list_key.insert(pk, next);
+                }
                 res.dirty_containers.insert(pk);
             }
             ParentSlot::TabPanel { tabs_key, tab_idx } => {
@@ -721,18 +742,50 @@ impl UiModel {
         Ok(())
     }
 
-    /// Returns the first non-disabled, non-hidden direct `listItem` child in `container`.
+    /// Returns the first non-disabled, non-hidden direct `listItem` child in `container`
+    /// that also satisfies the container's active `filterBy` query (if any).
     fn next_available_list_item(
         &self,
         container: NodeKey,
         _after: Option<NodeKey>,
     ) -> Option<NodeKey> {
+        let filter_by = match self.nodes.get(&container) {
+            Some(CardNode::Scroll { filter_by, .. }) | Some(CardNode::Col { filter_by, .. }) => {
+                filter_by.as_deref()
+            }
+            _ => None,
+        };
+        let query_terms: Vec<String> = filter_by
+            .and_then(|fb| self.form_values.get(fb))
+            .and_then(|v| v.as_str())
+            .map(|q| q.to_ascii_lowercase())
+            .map(|q| q.split_whitespace().map(str::to_owned).collect())
+            .unwrap_or_default();
         let list = self.children.get(&container)?;
         list.iter().copied().find(|k| {
-            matches!(
-                self.nodes.get(k),
-                Some(CardNode::ListItem { disabled: false, common, .. }) if common.hidden.is_visible()
-            )
+            let Some(CardNode::ListItem {
+                title,
+                subtitle,
+                search_text,
+                disabled: false,
+                common,
+                ..
+            }) = self.nodes.get(k)
+            else {
+                return false;
+            };
+            if !common.hidden.is_visible() {
+                return false;
+            }
+            if query_terms.is_empty() {
+                return true;
+            }
+            let haystack = if let Some(st) = search_text.as_deref().filter(|s| !s.is_empty()) {
+                st.to_ascii_lowercase()
+            } else {
+                format!("{} {}", title, subtitle.as_deref().unwrap_or("")).to_ascii_lowercase()
+            };
+            query_terms.iter().all(|term| haystack.contains(term))
         })
     }
 
@@ -995,6 +1048,9 @@ impl UiModel {
                     rebuilt.push(ck);
                 }
                 self.children.insert(key, rebuilt);
+                if let Some(slot) = self.active_list_key.get_mut(&key) {
+                    *slot = None;
+                }
                 res.dirty_containers.insert(key);
             }
         }

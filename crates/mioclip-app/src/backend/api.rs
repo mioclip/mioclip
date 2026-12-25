@@ -32,6 +32,10 @@ pub trait AppBackend: Send + Sync + 'static {
     fn cursor_pos_dip(&self) -> Option<(f32, f32)> {
         None
     }
+    /// Logical DIP work area `[left, top, right, bottom]` of the monitor containing the cursor.
+    fn cursor_work_area_dip(&self) -> Option<[f32; 4]> {
+        None
+    }
     /// Position the native floating action bar window (used on Linux X11 where GTK 4 lacks window positioning).
     fn position_overlay(&self, _x: f32, _y: f32, _w: f32, _h: f32) {}
     /// Publish the visible bounding box `[left, top, right, bottom]` (in DIP) of the floating

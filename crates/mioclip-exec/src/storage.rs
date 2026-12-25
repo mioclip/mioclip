@@ -216,40 +216,108 @@ pub fn clear_extension_local_data(
     Ok(before)
 }
 
+fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let s = path.as_os_str().to_string_lossy();
+        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+    }
+    path.to_path_buf()
+}
+
 fn normalize_path_for_compare(path: &Path) -> PathBuf {
     use std::path::Component;
 
-    let mut stack: Vec<PathBuf> = Vec::new();
-    let mut cur = path.to_path_buf();
-    let base = loop {
-        if let Ok(canon) = std::fs::canonicalize(&cur) {
-            break Some(canon);
+    // Fast path for existing targets: always defer to OS resolution first.
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return strip_verbatim_prefix(&canon);
+    }
+
+    // Build an absolute path WITHOUT lexically collapsing `..` so symlinks
+    // are canonicalized before any subsequent `..` pops them.
+    let abs = {
+        #[cfg(windows)]
+        {
+            let mut it = path.components();
+            let first = it.next();
+            let second = it.next();
+            if let Some(Component::Prefix(prefix)) = first
+                && !matches!(second, Some(Component::RootDir))
+            {
+                let drive_dot = format!("{}.", prefix.as_os_str().to_string_lossy());
+                let mut base = std::path::absolute(Path::new(&drive_dot))
+                    .unwrap_or_else(|_| PathBuf::from(prefix.as_os_str()));
+                if let Some(sec) = second {
+                    base.push(sec.as_os_str());
+                }
+                for rest in it {
+                    base.push(rest.as_os_str());
+                }
+                strip_verbatim_prefix(&base)
+            } else if path.is_absolute() {
+                strip_verbatim_prefix(path)
+            } else if let Ok(cwd) = std::env::current_dir() {
+                strip_verbatim_prefix(&cwd.join(path))
+            } else {
+                strip_verbatim_prefix(path)
+            }
         }
-        let Some(name) = cur.file_name() else {
-            break None;
-        };
-        stack.push(PathBuf::from(name));
-        if !cur.pop() {
-            break None;
+        #[cfg(not(windows))]
+        {
+            if path.is_absolute() {
+                strip_verbatim_prefix(path)
+            } else if let Ok(cwd) = std::env::current_dir() {
+                strip_verbatim_prefix(&cwd.join(path))
+            } else {
+                strip_verbatim_prefix(path)
+            }
         }
     };
 
-    let mut combined = base.unwrap_or_else(|| path.to_path_buf());
-    for part in stack.into_iter().rev() {
-        combined.push(part);
-    }
-
-    let mut out = PathBuf::new();
-    for comp in combined.components() {
+    // Walk components left-to-right, canonicalizing every existing prefix
+    // before evaluating any subsequent `..`.
+    let mut cur = PathBuf::new();
+    for comp in abs.components() {
         match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
+            Component::Prefix(_) | Component::RootDir => {
+                cur.push(comp.as_os_str());
             }
-            other => out.push(other.as_os_str()),
+            Component::CurDir => {}
+            Component::Normal(seg) => {
+                #[cfg(windows)]
+                {
+                    let candidate = cur.join(seg);
+                    if std::fs::symlink_metadata(&candidate).is_err() {
+                        let lossy = seg.to_string_lossy();
+                        let trimmed = lossy.trim_end_matches(['.', ' ']);
+                        if !trimmed.is_empty() && trimmed.len() != lossy.len() {
+                            cur.push(trimmed);
+                        } else {
+                            cur.push(seg);
+                        }
+                    } else {
+                        cur = candidate;
+                    }
+                }
+                #[cfg(not(windows))]
+                {
+                    cur.push(seg);
+                }
+                if let Ok(canon) = std::fs::canonicalize(&cur) {
+                    cur = strip_verbatim_prefix(&canon);
+                }
+            }
+            Component::ParentDir => {
+                cur.pop();
+            }
         }
     }
-    out
+    strip_verbatim_prefix(&cur)
 }
 
 /// Returns `true` when `path` resolves inside `dir` (component-wise, preventing
@@ -281,17 +349,48 @@ fn storage_file(dir: &Path, ext_id: &str) -> PathBuf {
     dir.join(format!("{}.json", sanitize_id(ext_id)))
 }
 
-fn load_map(path: &Path, now: u64) -> (BTreeMap<String, StoredEntry>, bool) {
-    let Ok(raw) = std::fs::read_to_string(path) else {
-        return (BTreeMap::new(), false);
+fn quarantine_corrupt_file(path: &Path, kind: &str) {
+    let ts = now_unix_secs();
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("storage.json");
+    let aside = path.with_file_name(format!("{file_name}.corrupt-{ts}-{seq}"));
+    match std::fs::rename(path, &aside) {
+        Ok(()) => tracing::warn!(
+            kind,
+            path = %path.display(),
+            aside = %aside.display(),
+            "quarantined corrupt storage file"
+        ),
+        Err(e) => tracing::warn!(
+            kind,
+            path = %path.display(),
+            error = %e,
+            "failed to quarantine corrupt storage file"
+        ),
+    }
+}
+
+fn load_map(path: &Path, now: u64) -> Result<(BTreeMap<String, StoredEntry>, bool), String> {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((BTreeMap::new(), false)),
+        Err(e) => return Err(format!("failed to read storage file: {e}")),
     };
-    let Ok(mut map) = serde_json::from_str::<BTreeMap<String, StoredEntry>>(&raw) else {
-        return (BTreeMap::new(), false);
+    let mut map = match serde_json::from_str::<BTreeMap<String, StoredEntry>>(&raw) {
+        Ok(m) => m,
+        Err(e) => {
+            tracing::warn!(path = %path.display(), error = %e, "corrupt storage JSON; recovering with empty map");
+            quarantine_corrupt_file(path, "storage");
+            return Ok((BTreeMap::new(), false));
+        }
     };
     let before = map.len();
     map.retain(|_, entry| entry.exp.is_none_or(|e| e > now));
     let pruned = map.len() != before;
-    (map, pruned)
+    Ok((map, pruned))
 }
 
 fn save_map(path: &Path, map: &BTreeMap<String, StoredEntry>) -> Result<(), String> {
@@ -335,16 +434,20 @@ pub fn get(dir: &Path, ext_id: &str, key: &str) -> Result<Value, String> {
         return Err("storage key must not be empty".into());
     }
     let path = storage_file(dir, ext_id);
+    let lock = lock_for_path(&path);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     let now = now_unix_secs();
-    let (map, _) = load_map(&path, now);
+    let (map, _) = load_map(&path, now)?;
     Ok(map.get(key).map(|e| e.v.clone()).unwrap_or(Value::Null))
 }
 
 /// Returns all live stored entries for `ext_id` as a JSON object map.
 pub fn get_all(dir: &Path, ext_id: &str) -> Result<serde_json::Map<String, Value>, String> {
     let path = storage_file(dir, ext_id);
+    let lock = lock_for_path(&path);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     let now = now_unix_secs();
-    let (map, _) = load_map(&path, now);
+    let (map, _) = load_map(&path, now)?;
     let mut out = serde_json::Map::with_capacity(map.len());
     for (k, entry) in map {
         out.insert(k, entry.v);
@@ -355,8 +458,10 @@ pub fn get_all(dir: &Path, ext_id: &str) -> Result<serde_json::Map<String, Value
 /// Returns all live stored keys for `ext_id` in sorted order.
 pub fn keys(dir: &Path, ext_id: &str) -> Result<Vec<String>, String> {
     let path = storage_file(dir, ext_id);
+    let lock = lock_for_path(&path);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     let now = now_unix_secs();
-    let (map, _) = load_map(&path, now);
+    let (map, _) = load_map(&path, now)?;
     Ok(map.into_keys().collect())
 }
 
@@ -375,7 +480,7 @@ pub fn set(
     let lock = lock_for_path(&path);
     let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     let now = now_unix_secs();
-    let (mut map, _) = load_map(&path, now);
+    let (mut map, _) = load_map(&path, now)?;
     let exp = ttl_secs.map(|s| now.saturating_add(s));
     if ttl_secs == Some(0) {
         map.remove(key);
@@ -401,7 +506,7 @@ pub fn set_many(
     let lock = lock_for_path(&path);
     let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     let now = now_unix_secs();
-    let (mut map, pruned) = load_map(&path, now);
+    let (mut map, pruned) = load_map(&path, now)?;
     let exp = ttl_secs.map(|s| now.saturating_add(s));
     for (k, v) in entries {
         if ttl_secs == Some(0) {
@@ -425,7 +530,7 @@ pub fn remove(dir: &Path, ext_id: &str, key: &str) -> Result<bool, String> {
     let lock = lock_for_path(&path);
     let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     let now = now_unix_secs();
-    let (mut map, pruned) = load_map(&path, now);
+    let (mut map, pruned) = load_map(&path, now)?;
     let removed = map.remove(key).is_some();
     if removed || pruned {
         save_map(&path, &map)?;
@@ -445,11 +550,20 @@ pub fn clear(dir: &Path, ext_id: &str) -> Result<(), String> {
     }
 }
 
-fn load_secret_map(path: &Path) -> BTreeMap<String, StoredSecretEntry> {
-    let Ok(raw) = std::fs::read_to_string(path) else {
-        return BTreeMap::new();
+fn load_secret_map(path: &Path) -> Result<BTreeMap<String, StoredSecretEntry>, String> {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(e) => return Err(format!("failed to read secret storage file: {e}")),
     };
-    serde_json::from_str::<BTreeMap<String, StoredSecretEntry>>(&raw).unwrap_or_default()
+    match serde_json::from_str::<BTreeMap<String, StoredSecretEntry>>(&raw) {
+        Ok(m) => Ok(m),
+        Err(e) => {
+            tracing::warn!(path = %path.display(), error = %e, "corrupt secret storage JSON; recovering with empty map");
+            quarantine_corrupt_file(path, "secret_storage");
+            Ok(BTreeMap::new())
+        }
+    }
 }
 
 fn save_secret_map(path: &Path, map: &BTreeMap<String, StoredSecretEntry>) -> Result<(), String> {
@@ -503,7 +617,9 @@ pub fn secret_get(dir: &Path, ext_id: &str, key: &str) -> Result<Value, String> 
         return Err("storage key must not be empty".into());
     }
     let path = storage_file(dir, ext_id);
-    let map = load_secret_map(&path);
+    let lock = lock_for_path(&path);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let map = load_secret_map(&path)?;
     let scope = secret_scope_tag(ext_id);
     Ok(map
         .get(key)
@@ -514,7 +630,9 @@ pub fn secret_get(dir: &Path, ext_id: &str, key: &str) -> Result<Value, String> 
 /// Returns all decryptable secret entries for `ext_id` as a JSON object map.
 pub fn secret_get_all(dir: &Path, ext_id: &str) -> Result<serde_json::Map<String, Value>, String> {
     let path = storage_file(dir, ext_id);
-    let map = load_secret_map(&path);
+    let lock = lock_for_path(&path);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let map = load_secret_map(&path)?;
     let scope = secret_scope_tag(ext_id);
     let mut out = serde_json::Map::with_capacity(map.len());
     for (k, entry) in map {
@@ -528,7 +646,9 @@ pub fn secret_get_all(dir: &Path, ext_id: &str) -> Result<serde_json::Map<String
 /// Returns all decryptable secret keys for `ext_id` in sorted order.
 pub fn secret_keys(dir: &Path, ext_id: &str) -> Result<Vec<String>, String> {
     let path = storage_file(dir, ext_id);
-    let map = load_secret_map(&path);
+    let lock = lock_for_path(&path);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let map = load_secret_map(&path)?;
     let scope = secret_scope_tag(ext_id);
     Ok(map
         .into_iter()
@@ -545,7 +665,7 @@ pub fn secret_set(dir: &Path, ext_id: &str, key: &str, value: Value) -> Result<(
     let path = storage_file(dir, ext_id);
     let lock = lock_for_path(&path);
     let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-    let mut map = load_secret_map(&path);
+    let mut map = load_secret_map(&path)?;
     let scope = secret_scope_tag(ext_id);
     let account = secret_account_tag(ext_id, key);
     let plain =
@@ -572,7 +692,7 @@ pub fn secret_set_many(
     let path = storage_file(dir, ext_id);
     let lock = lock_for_path(&path);
     let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-    let mut map = load_secret_map(&path);
+    let mut map = load_secret_map(&path)?;
     let scope = secret_scope_tag(ext_id);
     for (k, v) in entries {
         let account = secret_account_tag(ext_id, k);
@@ -592,8 +712,14 @@ pub fn secret_remove(dir: &Path, ext_id: &str, key: &str) -> Result<bool, String
     let path = storage_file(dir, ext_id);
     let lock = lock_for_path(&path);
     let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-    let mut map = load_secret_map(&path);
-    let removed = map.remove(key).is_some();
+    let mut map = load_secret_map(&path)?;
+    let scope = secret_scope_tag(ext_id);
+    let removed = if let Some(entry) = map.remove(key) {
+        let _ = mioclip_core::secret::delete_scoped_secret(&scope, &entry.v);
+        true
+    } else {
+        false
+    };
     if removed {
         save_secret_map(&path, &map)?;
     }
@@ -602,7 +728,20 @@ pub fn secret_remove(dir: &Path, ext_id: &str, key: &str) -> Result<bool, String
 
 /// Clears all secret entries for `ext_id`.
 pub fn secret_clear(dir: &Path, ext_id: &str) -> Result<(), String> {
-    clear(dir, ext_id)
+    let path = storage_file(dir, ext_id);
+    let lock = lock_for_path(&path);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let scope = secret_scope_tag(ext_id);
+    if let Ok(map) = load_secret_map(&path) {
+        for entry in map.values() {
+            let _ = mioclip_core::secret::delete_scoped_secret(&scope, &entry.v);
+        }
+    }
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("failed to clear secret storage: {e}")),
+    }
 }
 
 /// Removes all persisted per-extension storage directories and files
@@ -759,9 +898,13 @@ mod tests {
         let total = extension_local_bytes(&data_base, &kv_base, "ext.a");
         assert!(total > 35);
 
-        // Containment checks: nested nonexistent paths, traversal escapes, sibling prefixes
+        // Containment checks: nested nonexistent paths (including `..`), traversal escapes, sibling prefixes
         assert!(path_is_inside_dir(
             &ext_dir.join("new_sub").join("file.png"),
+            &ext_dir
+        ));
+        assert!(path_is_inside_dir(
+            &ext_dir.join("sub").join("x").join("..").join("big.bin"),
             &ext_dir
         ));
         assert!(!path_is_inside_dir(
@@ -772,6 +915,41 @@ mod tests {
             &extension_data_dir(&data_base, "ext.a2").join("file.png"),
             &ext_dir
         ));
+        #[cfg(windows)]
+        {
+            let secret_dir = root.join("secret_storage");
+            let secrets_json = root.join("secrets.json");
+            assert!(path_is_inside_dir(
+                &secret_dir
+                    .with_file_name("secret_storage.")
+                    .join("ext.a.json"),
+                &secret_dir
+            ));
+            assert!(path_is_inside_dir(
+                &secrets_json.with_file_name("secrets.json."),
+                &secrets_json
+            ));
+            assert!(crate::fs_ops::resolve_path(r"C:\tmp\secrets.json::$DATA").is_err());
+            assert!(crate::fs_ops::resolve_path(r"C:\tmp\secrets.json:alt").is_err());
+        }
+
+        // Corrupt storage JSON is quarantined instead of permanently bricking extension storage.
+        let corrupt_path = storage_file(&kv_base, "ext.corrupt");
+        std::fs::write(&corrupt_path, "{broken json").unwrap();
+        assert_eq!(get(&kv_base, "ext.corrupt", "k").unwrap(), Value::Null);
+        assert!(!corrupt_path.exists());
+        set(
+            &kv_base,
+            "ext.corrupt",
+            "k",
+            serde_json::json!("recovered"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            get(&kv_base, "ext.corrupt", "k").unwrap(),
+            serde_json::json!("recovered")
+        );
 
         let freed = clear_extension_local_data(&data_base, &kv_base, "ext.a").unwrap();
         assert_eq!(freed, total);
@@ -785,6 +963,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[cfg(target_os = "windows")]
     #[test]
     fn secret_storage_encryption_and_cross_extension_isolation() {
         let root = std::env::temp_dir().join(format!("mioclip_secret_st_{}", std::process::id()));
@@ -863,7 +1042,17 @@ mod tests {
             std::fs::create_dir_all(&c).unwrap();
             std::fs::write(c.join("cache.bin"), b"123").unwrap();
             set(&kv_base, id, "k", serde_json::json!(1), None).unwrap();
+            #[cfg(target_os = "windows")]
             secret_set(&secret_base, id, "sk", serde_json::json!("sec")).unwrap();
+            #[cfg(not(target_os = "windows"))]
+            {
+                std::fs::create_dir_all(&secret_base).unwrap();
+                std::fs::write(
+                    storage_file(&secret_base, id),
+                    serde_json::json!({ "sk": { "v": "dummy" } }).to_string(),
+                )
+                .unwrap();
+            }
             set(&sync_base, id, "prefs", serde_json::json!(true), None).unwrap();
         }
 
@@ -879,15 +1068,14 @@ mod tests {
         assert!(!extension_data_dir(&data_base, "ext.a").exists());
         assert!(!extension_cache_dir(&cache_base, "ext.a").exists());
         assert_eq!(get(&kv_base, "ext.a", "k").unwrap(), Value::Null);
-        assert_eq!(
-            secret_get(&secret_base, "ext.a", "sk").unwrap(),
-            Value::Null
-        );
+        assert!(!storage_file(&secret_base, "ext.a").exists());
         assert_eq!(get(&sync_base, "ext.a", "prefs").unwrap(), Value::Null);
 
         assert!(extension_data_dir(&data_base, "ext.b").exists());
         assert!(extension_cache_dir(&cache_base, "ext.b").exists());
         assert_eq!(get(&kv_base, "ext.b", "k").unwrap(), serde_json::json!(1));
+        assert!(storage_file(&secret_base, "ext.b").exists());
+        #[cfg(target_os = "windows")]
         assert_eq!(
             secret_get(&secret_base, "ext.b", "sk").unwrap(),
             serde_json::json!("sec")

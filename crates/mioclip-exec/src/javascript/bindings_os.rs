@@ -167,27 +167,37 @@ pub(super) fn register_os_and_process_bindings<'js>(
                     })
                 });
 
-                // Asynchronously drain stdout and stderr to avoid filling the OS pipe buffer
-                let stdout_handle = child.stdout.take().map(|mut out| {
+                // Asynchronously drain stdout and stderr to avoid filling the OS pipe buffer.
+                // Deliver over channels so a grandchild inheriting the pipe write-end after
+                // the direct child exits can never hang the worker thread past deadline/cancel.
+                const MAX_RUN_OUTPUT_BYTES: u64 = 4 * 1024 * 1024;
+                let (out_tx, out_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+                let has_stdout = child.stdout.take().map(|out| {
                     std::thread::spawn(move || {
                         use std::io::Read;
                         let mut b = Vec::new();
-                        let _ = out.read_to_end(&mut b);
-                        b
-                    })
+                        let _ = out.take(MAX_RUN_OUTPUT_BYTES).read_to_end(&mut b);
+                        let _ = out_tx.send(b);
+                    });
                 });
 
-                let stderr_handle = child.stderr.take().map(|mut err| {
+                let (err_tx, err_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+                let has_stderr = child.stderr.take().map(|err| {
                     std::thread::spawn(move || {
                         use std::io::Read;
                         let mut b = Vec::new();
-                        let _ = err.read_to_end(&mut b);
-                        b
-                    })
+                        let _ = err.take(MAX_RUN_OUTPUT_BYTES).read_to_end(&mut b);
+                        let _ = err_tx.send(b);
+                    });
                 });
 
-                // Poll child process completion with 10ms ticks until deadline
+                // Poll child process completion with 10ms ticks until deadline or cancel
                 let status_res = loop {
+                    if crate::is_cancelled() {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break Err("Command execution cancelled".to_string());
+                    }
                     match child.try_wait() {
                         Ok(Some(status)) => break Ok(status),
                         Ok(None) => {
@@ -208,11 +218,41 @@ pub(super) fn register_os_and_process_bindings<'js>(
                     }
                 };
 
-                let stdout_bytes = stdout_handle.and_then(|h| h.join().ok()).unwrap_or_default();
-                let stderr_bytes = stderr_handle.and_then(|h| h.join().ok()).unwrap_or_default();
-                if let Some(h) = stdin_handle {
-                    let _ = h.join();
-                }
+                let drain_pipe = |rx: std::sync::mpsc::Receiver<Vec<u8>>, active: bool| -> Vec<u8> {
+                    if !active {
+                        return Vec::new();
+                    }
+                    let grace_end =
+                        Instant::now() + Duration::from_millis(200);
+                    loop {
+                        if let Ok(bytes) = rx.try_recv() {
+                            return bytes;
+                        }
+                        if crate::is_cancelled()
+                            || Instant::now() >= grace_end
+                            || started.elapsed().as_millis() as u64
+                                >= run_deadline.load(Ordering::Relaxed)
+                        {
+                            return Vec::new();
+                        }
+                        match rx.recv_timeout(Duration::from_millis(15)) {
+                            Ok(bytes) => return bytes,
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                                return Vec::new();
+                            }
+                        }
+                    }
+                };
+
+                let (stdout_bytes, stderr_bytes) = if status_res.is_ok() {
+                    let out = drain_pipe(out_rx, has_stdout.is_some());
+                    let err = drain_pipe(err_rx, has_stderr.is_some());
+                    (out, err)
+                } else {
+                    (Vec::new(), Vec::new())
+                };
+                drop(stdin_handle);
 
                 match status_res {
                     Ok(status) => {
