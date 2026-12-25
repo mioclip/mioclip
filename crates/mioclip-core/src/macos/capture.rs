@@ -719,23 +719,32 @@ fn corners_from_whole_rect(
     if !is_sane_selection_rect(r, mouse_end) {
         return None;
     }
+    let left = r.origin.x.round() as i32;
+    let top = r.origin.y.round() as i32;
+    let right = (r.origin.x + r.size.width).round() as i32;
+    let bottom = (r.origin.y + r.size.height).round() as i32;
     let is_single_line = r.size.height <= 42.0
         && !selected_text.contains('\n')
         && (mouse_start == Point::default()
             || mouse_end == Point::default()
             || (mouse_end.y - mouse_start.y).abs() <= 24);
-    if !is_single_line && mouse_end != Point::default() {
-        return None;
+    if is_single_line || mouse_end == Point::default() {
+        return Some((
+            Point::new(left, top),
+            Point::new(left, bottom),
+            Point::new(right, top),
+            Point::new(right, bottom),
+        ));
     }
-    let left = r.origin.x.round() as i32;
-    let top = r.origin.y.round() as i32;
-    let right = (r.origin.x + r.size.width).round() as i32;
-    let bottom = (r.origin.y + r.size.height).round() as i32;
+    // Preserve the full vertical band of multi-line selections so the bar never covers
+    // any selected line, while clamping X to `mouse_end.x` so a wide line never flings
+    // the toolbar far away from the cursor.
+    let anchor_x = mouse_end.x.clamp(left, right);
     Some((
-        Point::new(left, top),
-        Point::new(left, bottom),
-        Point::new(right, top),
-        Point::new(right, bottom),
+        Point::new(anchor_x, top),
+        Point::new(anchor_x, bottom),
+        Point::new(anchor_x, top),
+        Point::new(anchor_x, bottom),
     ))
 }
 
@@ -1041,17 +1050,19 @@ mod tests {
         assert_eq!(anchor.x, 95);
         assert_eq!(anchor.place, Place::Below);
 
-        // Union bounding box must be rejected for multi-line drag so caller falls back to MouseDual.
+        // Union bounding box keeps the full vertical avoid band (90..140) while clamping X
+        // to the release cursor (95, never 830) so the toolbar stays near the cursor without
+        // overlapping any selected line.
         let union = rect(60.0, 90.0, 770.0, 50.0);
-        assert!(corners_from_whole_rect(union, "line1 line2", mouse_start, mouse_end).is_none());
-        let fallback_sel = Selection {
-            text: "line1 line2".into(),
-            pos_level: PosLevel::MouseDual,
-            mouse_start,
-            mouse_end,
-            ..Default::default()
-        };
-        assert_eq!(fallback_sel.anchor_with(0, 1.0).unwrap().x, 95);
+        assert_eq!(
+            corners_from_whole_rect(union, "line1 line2", mouse_start, mouse_end),
+            Some((
+                Point::new(95, 90),
+                Point::new(95, 140),
+                Point::new(95, 90),
+                Point::new(95, 140),
+            ))
+        );
     }
 
     #[test]

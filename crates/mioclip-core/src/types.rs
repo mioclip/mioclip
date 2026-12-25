@@ -257,14 +257,6 @@ impl Selection {
         let p = ABOVE_BIAS;
         match self.pos_level {
             PosLevel::SelFull => {
-                // A clearly downward drag should stay Below even when a tall multi-block
-                // selection pushes `cut_y` slightly below `mouse_end.y`.
-                if self.mouse_start != Point::default()
-                    && self.mouse_end != Point::default()
-                    && self.mouse_end.y > self.mouse_start.y + (line_h / 2).max(6)
-                {
-                    return Place::Below;
-                }
                 let sel_top = self.start_top.y.min(self.end_top.y);
                 let sel_bottom = self.start_bottom.y.max(self.end_bottom.y);
                 let sel_height = (sel_bottom - sel_top).max(line_h);
@@ -759,10 +751,11 @@ mod tests {
     }
 
     #[test]
-    fn downward_multiline_cross_block_drag_stays_below_near_cursor() {
-        // Mirrors GitHub `<h2>All workflows</h2>` -> `<p>Showing runs from all workflows</p>`
-        // where AX endpoint snapped to the left block edge (`x = 200`) far from cursor (`x = 430`).
-        let s = Selection {
+    fn multiline_cross_block_drag_avoids_text_and_tracks_cursor() {
+        // Mirrors GitHub `<h2>All workflows</h2>` -> `<p>Showing runs from all workflows</p>`:
+        // cursor in upper half picks Above line 1 (matching PopClip, zero overlap);
+        // cursor in lower half picks Below line 2 (zero overlap).
+        let mut s = Selection {
             text: "All workflows\nShowing runs from all workflows".into(),
             pos_level: PosLevel::SelFull,
             start_top: Point::new(200, 200),
@@ -770,13 +763,19 @@ mod tests {
             end_top: Point::new(200, 270),
             end_bottom: Point::new(200, 290),
             mouse_start: Point::new(225, 215),
-            mouse_end: Point::new(430, 238),
+            mouse_end: Point::new(430, 225),
             ..Default::default()
         };
-        let a = s.anchor_with(0, 1.0).unwrap();
-        assert_eq!(a.place, Place::Below);
-        assert_eq!(a.x, 430);
-        assert_eq!(a.avoid_bottom, 298);
+        let upper = s.anchor_with(0, 1.0).unwrap();
+        assert_eq!(upper.place, Place::Above);
+        assert_eq!(upper.x, 430);
+        assert_eq!(upper.avoid_top, 192);
+
+        s.mouse_end = Point::new(430, 260);
+        let lower = s.anchor_with(0, 1.0).unwrap();
+        assert_eq!(lower.place, Place::Below);
+        assert_eq!(lower.x, 430);
+        assert_eq!(lower.avoid_bottom, 298);
     }
 
     #[test]
