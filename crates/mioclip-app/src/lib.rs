@@ -59,12 +59,15 @@ pub fn ensure_app_initialized() {
         backend::init_tracing();
         backend::protocol::register_if_packaged();
         #[cfg(target_os = "macos")]
-        if !mioclip_core::win::accessibility_trusted() {
-            let trusted = mioclip_core::win::request_accessibility_permission();
-            tracing::info!(
-                trusted,
-                "requested macOS Accessibility permission on startup"
-            );
+        {
+            mioclip_core::win::init_frontmost_observer();
+            if !mioclip_core::win::accessibility_trusted() {
+                let trusted = mioclip_core::win::request_accessibility_permission();
+                tracing::info!(
+                    trusted,
+                    "requested macOS Accessibility permission on startup"
+                );
+            }
         }
     });
 }

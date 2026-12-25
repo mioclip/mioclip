@@ -10,9 +10,10 @@ use objc2::rc::autoreleasepool;
 use objc2::runtime::{AnyClass, AnyObject, Bool};
 
 use crate::macos::ffi::{
-    CGEventCreateKeyboardEvent, CGEventPost, CGEventSetFlags, CfGuard,
+    CGEventCreateKeyboardEvent, CGEventPost, CGEventSetFlags, CGEventSetIntegerValueField, CfGuard,
     K_CG_EVENT_FLAG_MASK_COMMAND, K_CG_EVENT_FLAG_MASK_CONTROL, K_CG_EVENT_FLAG_MASK_SHIFT,
-    K_CG_HID_EVENT_TAP, ns_string, ns_to_string,
+    K_CG_EVENT_SOURCE_USER_DATA, K_CG_HID_EVENT_TAP, MIOCLIP_SYNTHETIC_EVENT_TAG, ns_string,
+    ns_to_string,
 };
 use crate::manifest::CopyShortcut;
 
@@ -348,6 +349,16 @@ pub(crate) fn synthesize_copy(_pid: i32, shortcut: CopyShortcut) {
         unsafe {
             CGEventSetFlags(d.as_ptr().cast_mut(), flags);
             CGEventSetFlags(u.as_ptr().cast_mut(), flags);
+            CGEventSetIntegerValueField(
+                d.as_ptr().cast_mut(),
+                K_CG_EVENT_SOURCE_USER_DATA,
+                MIOCLIP_SYNTHETIC_EVENT_TAG,
+            );
+            CGEventSetIntegerValueField(
+                u.as_ptr().cast_mut(),
+                K_CG_EVENT_SOURCE_USER_DATA,
+                MIOCLIP_SYNTHETIC_EVENT_TAG,
+            );
             // Post via HID event tap so AppKit/Chromium/Electron process menu key equivalents
             // (direct CGEventPostToPid events are frequently ignored for Cmd+C).
             CGEventPost(K_CG_HID_EVENT_TAP, d.as_ptr().cast_mut());

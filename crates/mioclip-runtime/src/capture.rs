@@ -305,6 +305,12 @@ fn run(shared: &Shared, sink: fn(Message)) {
                     continue;
                 }
                 bar_shown_at = None;
+                tracing::debug!(
+                    kind = ?raw.kind,
+                    hwnd = raw.hwnd,
+                    happened_at,
+                    "capture dismissing bar from input event"
+                );
                 sink(Message::Dismiss);
             }
             Some(Event::Trigger(trigger)) => {

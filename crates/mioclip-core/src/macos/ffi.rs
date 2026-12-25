@@ -114,6 +114,8 @@ pub const K_CG_EVENT_FLAG_MASK_ALTERNATE: CGEventFlags = 0x0008_0000;
 pub const K_CG_EVENT_FLAG_MASK_COMMAND: CGEventFlags = 0x0010_0000;
 
 pub const K_CG_KEYBOARD_EVENT_KEYCODE: CGEventField = 9;
+pub const K_CG_EVENT_SOURCE_USER_DATA: CGEventField = 42;
+pub const MIOCLIP_SYNTHETIC_EVENT_TAG: i64 = 0x4D49_4F43_4C49_5001;
 pub const K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY: CGWindowListOption = 1 << 0;
 pub const K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS: CGWindowListOption = 1 << 4;
 pub const K_CG_NULL_WINDOW_ID: CGWindowID = 0;
@@ -215,6 +217,7 @@ unsafe extern "C" {
     pub fn CGEventGetLocation(event: CGEventRef) -> CGPoint;
     pub fn CGEventGetFlags(event: CGEventRef) -> CGEventFlags;
     pub fn CGEventGetIntegerValueField(event: CGEventRef, field: CGEventField) -> i64;
+    pub fn CGEventSetIntegerValueField(event: CGEventRef, field: CGEventField, value: i64);
     pub fn CGEventCreate(source: CGEventSourceRef) -> CGEventRef;
     pub fn CGEventCreateKeyboardEvent(
         source: CGEventSourceRef,

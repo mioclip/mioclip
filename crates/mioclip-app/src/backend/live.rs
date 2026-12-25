@@ -82,6 +82,11 @@ impl AppBackend for LiveBackend {
             #[cfg(not(target_os = "macos"))]
             let fg = win::foreground_window();
             if fg != Some(win::to_hwnd(m.source)) {
+                tracing::debug!(
+                    source = m.source,
+                    fg = fg.map(|w| w.0).unwrap_or(0),
+                    "poll dismissing bar: foreground window changed"
+                );
                 m.dismiss();
             } else if m.shared.bar_hwnd.load(Ordering::Acquire) == 0 {
                 #[cfg(windows)]

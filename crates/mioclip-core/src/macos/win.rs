@@ -1,15 +1,16 @@
 //! macOS window, app, display, cursor, and accessibility metadata helpers.
 
 use std::collections::HashMap;
-use std::ffi::c_double;
+use std::ffi::{c_double, c_int, c_void};
 use std::path::Path;
 use std::ptr;
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::{Mutex, Once, OnceLock};
 use std::time::{Duration, Instant};
 
-use objc2::msg_send;
 use objc2::rc::autoreleasepool;
-use objc2::runtime::{AnyClass, AnyObject};
+use objc2::runtime::{AnyClass, AnyObject, NSObject};
+use objc2::{ClassType, define_class, msg_send, sel};
 
 use crate::macos::ffi::{
     AXIsProcessTrusted, AXIsProcessTrustedWithOptions, AXUIElementCreateApplication,
@@ -143,18 +144,141 @@ fn app_display_or_exec_name(app: *mut AnyObject) -> Option<String> {
         .map(|s| s.to_ascii_lowercase())
 }
 
+static FRONTMOST_PID: AtomicI32 = AtomicI32::new(0);
+
+unsafe extern "C" {
+    static _dispatch_main_q: c_void;
+    fn dispatch_async_f(
+        queue: *const c_void,
+        context: *mut c_void,
+        work: extern "C" fn(*mut c_void),
+    );
+    fn pthread_main_np() -> c_int;
+}
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[name = "MioClipWorkspaceObserver"]
+    struct WorkspaceObserver;
+
+    impl WorkspaceObserver {
+        #[unsafe(method(handleAppActivated:))]
+        fn handle_app_activated(&self, notif: Option<&AnyObject>) {
+            let Some(notif) = notif else { return };
+            autoreleasepool(|_| {
+                let user_info: *mut AnyObject = unsafe { msg_send![notif, userInfo] };
+                if user_info.is_null() {
+                    return;
+                }
+                let key = ns_string("NSWorkspaceApplicationKey");
+                if key.is_null() {
+                    return;
+                }
+                let app: *mut AnyObject = unsafe { msg_send![user_info, objectForKey: key] };
+                if app.is_null() {
+                    return;
+                }
+                let pid: i32 = unsafe { msg_send![app, processIdentifier] };
+                if pid > 0 {
+                    FRONTMOST_PID.store(pid, Ordering::Release);
+                }
+            });
+        }
+    }
+);
+
+extern "C" fn register_frontmost_observer_on_main(_: *mut c_void) {
+    static OBSERVER_REGISTERED: Once = Once::new();
+    OBSERVER_REGISTERED.call_once(|| {
+        autoreleasepool(|_| {
+            let Some(ws_cls) = AnyClass::get(c"NSWorkspace") else {
+                return;
+            };
+            let ws: *mut AnyObject = unsafe { msg_send![ws_cls, sharedWorkspace] };
+            if ws.is_null() {
+                return;
+            }
+            let nc: *mut AnyObject = unsafe { msg_send![ws, notificationCenter] };
+            if nc.is_null() {
+                return;
+            }
+            let notif_name = ns_string("NSWorkspaceDidActivateApplicationNotification");
+            if notif_name.is_null() {
+                return;
+            }
+            let observer: objc2::rc::Retained<WorkspaceObserver> =
+                unsafe { msg_send![WorkspaceObserver::class(), new] };
+            let observer_ptr: *const WorkspaceObserver = &*observer;
+            unsafe {
+                let _: () = msg_send![
+                    nc,
+                    addObserver: observer_ptr,
+                    selector: sel!(handleAppActivated:),
+                    name: notif_name,
+                    object: ptr::null_mut::<AnyObject>(),
+                ];
+            }
+            // Keep the observer registered for the lifetime of the process.
+            std::mem::forget(observer);
+
+            // Seed cache strictly after registering to avoid missing a concurrent activation.
+            let app: *mut AnyObject = unsafe { msg_send![ws, frontmostApplication] };
+            if !app.is_null() {
+                let pid: i32 = unsafe { msg_send![app, processIdentifier] };
+                if pid > 0 {
+                    FRONTMOST_PID.store(pid, Ordering::Release);
+                }
+            }
+        });
+    });
+}
+
+/// Register the main-thread `NSWorkspaceDidActivateApplicationNotification` observer
+/// so background/engine threads read a lock-free, consistent `FRONTMOST_PID`.
+pub fn init_frontmost_observer() {
+    static OBSERVER_SCHEDULED: Once = Once::new();
+    OBSERVER_SCHEDULED.call_once(|| {
+        if unsafe { pthread_main_np() } != 0 {
+            register_frontmost_observer_on_main(ptr::null_mut());
+        } else {
+            unsafe {
+                dispatch_async_f(
+                    ptr::addr_of!(_dispatch_main_q),
+                    ptr::null_mut(),
+                    register_frontmost_observer_on_main,
+                );
+            }
+        }
+    });
+}
+
 pub fn foreground_window() -> Option<NativeWindow> {
+    init_frontmost_observer();
+    let cached = FRONTMOST_PID.load(Ordering::Acquire);
+    if cached > 0 {
+        return Some(NativeWindow(cached as isize));
+    }
     let pid = frontmost_pid();
     (pid > 0).then_some(NativeWindow(pid as isize))
 }
 
 /// Non-pumping `foreground_window` lookup for periodic UI-thread guard polls.
 pub fn foreground_window_no_pump() -> Option<NativeWindow> {
+    init_frontmost_observer();
+    let cached = FRONTMOST_PID.load(Ordering::Acquire);
+    if cached > 0 {
+        return Some(NativeWindow(cached as isize));
+    }
     let pid = frontmost_pid_inner(false);
     (pid > 0).then_some(NativeWindow(pid as isize))
 }
 
 pub(crate) fn foreground_window_in_hook() -> Option<NativeWindow> {
+    init_frontmost_observer();
+    let cached = FRONTMOST_PID.load(Ordering::Acquire);
+    if cached > 0 {
+        return Some(NativeWindow(cached as isize));
+    }
     let pid = frontmost_pid_inner(false);
     (pid > 0).then_some(NativeWindow(pid as isize))
 }

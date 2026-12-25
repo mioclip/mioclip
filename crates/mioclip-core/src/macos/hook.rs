@@ -16,9 +16,10 @@ use crate::macos::ffi::{
     K_CG_EVENT_FLAG_MASK_CONTROL, K_CG_EVENT_FLAG_MASK_SHIFT, K_CG_EVENT_KEY_DOWN,
     K_CG_EVENT_LEFT_MOUSE_DOWN, K_CG_EVENT_LEFT_MOUSE_DRAGGED, K_CG_EVENT_LEFT_MOUSE_UP,
     K_CG_EVENT_OTHER_MOUSE_DOWN, K_CG_EVENT_RIGHT_MOUSE_DOWN, K_CG_EVENT_SCROLL_WHEEL,
-    K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT, K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT,
-    K_CG_EVENT_TAP_OPTION_LISTEN_ONLY, K_CG_HEAD_INSERT_EVENT_TAP, K_CG_KEYBOARD_EVENT_KEYCODE,
-    K_CG_SESSION_EVENT_TAP, kCFRunLoopCommonModes,
+    K_CG_EVENT_SOURCE_USER_DATA, K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT,
+    K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT, K_CG_EVENT_TAP_OPTION_LISTEN_ONLY,
+    K_CG_HEAD_INSERT_EVENT_TAP, K_CG_KEYBOARD_EVENT_KEYCODE, K_CG_SESSION_EVENT_TAP,
+    MIOCLIP_SYNTHETIC_EVENT_TAG, kCFRunLoopCommonModes,
 };
 use crate::types::{Point, Rect};
 
@@ -225,6 +226,12 @@ fn snapshot(event_type: CGEventType, event: CGEventRef) -> Option<RawMouseEvent>
         if !BAR_ACTIVE.load(Ordering::Relaxed) {
             return None;
         }
+        // Ignore MioClip's own synthetic keystrokes (e.g. Cmd+C fallback delivered
+        // asynchronously after `BAR_ACTIVE` flips to `true`).
+        let user_data = unsafe { CGEventGetIntegerValueField(event, K_CG_EVENT_SOURCE_USER_DATA) };
+        if user_data == MIOCLIP_SYNTHETIC_EVENT_TAG {
+            return None;
+        }
         let keycode = unsafe { CGEventGetIntegerValueField(event, K_CG_KEYBOARD_EVENT_KEYCODE) };
         if !is_dismiss_keycode(keycode) {
             return None;
@@ -366,4 +373,28 @@ fn snapshot(event_type: CGEventType, event: CGEventRef) -> Option<RawMouseEvent>
             0
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::macos::ffi::{CGEventCreateKeyboardEvent, CGEventSetIntegerValueField};
+
+    #[test]
+    fn synthetic_event_tag_round_trips_on_keyboard_event() {
+        let ev = unsafe { CGEventCreateKeyboardEvent(ptr::null(), 0x08, true) };
+        let Some(guard) = CfGuard::new(ev) else {
+            panic!("CGEventCreateKeyboardEvent returned null");
+        };
+        unsafe {
+            CGEventSetIntegerValueField(
+                guard.as_ptr().cast_mut(),
+                K_CG_EVENT_SOURCE_USER_DATA,
+                MIOCLIP_SYNTHETIC_EVENT_TAG,
+            );
+            let read_back =
+                CGEventGetIntegerValueField(guard.as_ptr().cast_mut(), K_CG_EVENT_SOURCE_USER_DATA);
+            assert_eq!(read_back, MIOCLIP_SYNTHETIC_EVENT_TAG);
+        }
+    }
 }

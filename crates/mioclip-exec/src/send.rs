@@ -226,6 +226,7 @@ mod imp {
     type CGEventRef = *mut c_void;
     type CGEventSourceRef = *const c_void;
     type CGEventFlags = u64;
+    type CGEventField = u32;
     type CGEventTapLocation = u32;
     type CGEventSourceStateID = i32;
     type CGKeyCode = u16;
@@ -236,6 +237,8 @@ mod imp {
     const K_CG_EVENT_FLAG_MASK_CONTROL: CGEventFlags = 0x0004_0000;
     const K_CG_EVENT_FLAG_MASK_ALTERNATE: CGEventFlags = 0x0008_0000;
     const K_CG_EVENT_FLAG_MASK_COMMAND: CGEventFlags = 0x0010_0000;
+    const K_CG_EVENT_SOURCE_USER_DATA: CGEventField = 42;
+    const MIOCLIP_SYNTHETIC_EVENT_TAG: i64 = 0x4D49_4F43_4C49_5001;
 
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
@@ -251,6 +254,7 @@ mod imp {
             key_down: bool,
         ) -> CGEventRef;
         fn CGEventSetFlags(event: CGEventRef, flags: CGEventFlags);
+        fn CGEventSetIntegerValueField(event: CGEventRef, field: CGEventField, value: i64);
         fn CGEventKeyboardSetUnicodeString(
             event: CGEventRef,
             string_length: c_long,
@@ -317,6 +321,16 @@ mod imp {
         unsafe {
             CGEventSetFlags(down, flags);
             CGEventSetFlags(up, flags);
+            CGEventSetIntegerValueField(
+                down,
+                K_CG_EVENT_SOURCE_USER_DATA,
+                MIOCLIP_SYNTHETIC_EVENT_TAG,
+            );
+            CGEventSetIntegerValueField(
+                up,
+                K_CG_EVENT_SOURCE_USER_DATA,
+                MIOCLIP_SYNTHETIC_EVENT_TAG,
+            );
             if let Some(u) = unicode {
                 CGEventKeyboardSetUnicodeString(down, u.len() as c_long, u.as_ptr());
                 CGEventKeyboardSetUnicodeString(up, u.len() as c_long, u.as_ptr());

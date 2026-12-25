@@ -963,6 +963,12 @@ pub(super) fn build_apply_toolbar_event(ctx: OverlayEventCtx) -> Rc<dyn Fn(Toolb
                                         >= Duration::from_millis(BAR_AWAY_DISMISS_MS)
                                     {
                                         let _ = open_path.try_set(Vec::new());
+                                        tracing::debug!(
+                                            cx,
+                                            cy,
+                                            ?aabb,
+                                            "guard auto-dismissing bar: cursor stayed away"
+                                        );
                                         b_guard.dismiss();
                                         dismiss_guard();
                                         break;
