@@ -20,7 +20,7 @@ use crate::macos::ffi::{
     ax_copy_attr, ax_copy_bool, ax_copy_string, cf_string, cf_to_string, cf_to_string_or_number,
 };
 use crate::manifest::CompiledRules;
-use crate::types::{CaptureMethod, Point, PosLevel, Selection};
+use crate::types::{CaptureMethod, Place, Point, PosLevel, Selection};
 use crate::win;
 
 pub struct Engine {
@@ -100,9 +100,9 @@ impl Engine {
             return None;
         }
 
-        let prefer_place = match profile.prefer_place {
-            crate::manifest::BarPlacePolicy::Below => Some(crate::types::Place::Below),
-            crate::manifest::BarPlacePolicy::Above => Some(crate::types::Place::Above),
+        let rule_prefer_place = match profile.prefer_place {
+            crate::manifest::BarPlacePolicy::Below => Some(Place::Below),
+            crate::manifest::BarPlacePolicy::Above => Some(Place::Above),
             _ => None,
         };
 
@@ -137,6 +137,13 @@ impl Engine {
                 );
                 return None;
             }
+            let prefer_place = macos_prefer_place(
+                rule_prefer_place,
+                PosLevel::MouseSingle,
+                None,
+                trigger.mouse_start,
+                trigger.mouse_end,
+            );
             return Some(Selection {
                 text: String::new(),
                 html: None,
@@ -169,7 +176,7 @@ impl Engine {
                 pid,
                 &process,
                 hwnd.0,
-                prefer_place,
+                rule_prefer_place,
                 profile.editable,
             ) {
                 return Some(ax_sel);
@@ -191,7 +198,7 @@ impl Engine {
                     pid,
                     &process,
                     hwnd.0,
-                    prefer_place,
+                    rule_prefer_place,
                     profile.editable,
                 ) {
                     tracing::debug!(
@@ -272,6 +279,13 @@ impl Engine {
             },
         };
 
+        let prefer_place = macos_prefer_place(
+            rule_prefer_place,
+            trigger.fallback_pos_level,
+            None,
+            trigger.mouse_start,
+            trigger.mouse_end,
+        );
         Some(Selection {
             text: cleaned,
             html,
@@ -893,12 +907,87 @@ fn ax_selection_corners(
     corners_from_whole_rect(r, selected_text, mouse_start, mouse_end)
 }
 
+/// Vertical travel threshold (logical points) beyond which a downward drag
+/// places the macOS bar below the selection to stay close to the release cursor.
+const MACOS_TALL_DOWNWARD_DRAG_PT: i32 = 85;
+/// Horizontal slack (logical points) around the AX selection span when anchoring
+/// the bar at the release cursor X.
+const MACOS_ANCHOR_X_SLACK_PT: i32 = 24;
+
+/// PopClip-style placement policy for macOS:
+/// - Honors explicit app rule overrides (`BarPlacePolicy::Above` / `Below`).
+/// - Defaults to `Place::Above` so single-line, double-click, compact 2–3 line
+///   selections, upward drags, hold popups, and hotkeys sit cleanly above the text
+///   (and `preview_deliver` still flips `Below` when the top edge lacks room).
+/// - Uses `Place::Below` only when the user dragged far downward (`> 85pt`).
+fn macos_prefer_place(
+    rule_prefer_place: Option<Place>,
+    pos_level: PosLevel,
+    sel_top: Option<i32>,
+    mouse_start: Point,
+    mouse_end: Point,
+) -> Option<Place> {
+    if let Some(place) = rule_prefer_place {
+        return Some(place);
+    }
+    let tall_downward = match pos_level {
+        PosLevel::SelFull => {
+            if let Some(top) = sel_top
+                && mouse_end != Point::default()
+            {
+                mouse_end.y - top > MACOS_TALL_DOWNWARD_DRAG_PT
+            } else {
+                false
+            }
+        }
+        PosLevel::MouseDual => {
+            mouse_start != Point::default()
+                && mouse_end != Point::default()
+                && mouse_end.y - mouse_start.y > MACOS_TALL_DOWNWARD_DRAG_PT
+        }
+        PosLevel::MouseSingle | PosLevel::None => false,
+    };
+    if tall_downward {
+        Some(Place::Below)
+    } else {
+        Some(Place::Above)
+    }
+}
+
+/// Anchors an AX selection horizontally at the release cursor X (clamped near the
+/// selection span) while preserving the full vertical avoid band `sel_top..sel_bottom`.
+fn anchor_ax_corners_to_cursor(
+    st: Point,
+    sb: Point,
+    et: Point,
+    eb: Point,
+    mouse_end: Point,
+) -> (Point, Point, Point, Point) {
+    if mouse_end == Point::default() {
+        return (st, sb, et, eb);
+    }
+    let sel_left = st.x.min(et.x);
+    let sel_right = st.x.max(et.x);
+    let anchor_x = mouse_end.x.clamp(
+        sel_left - MACOS_ANCHOR_X_SLACK_PT,
+        sel_right + MACOS_ANCHOR_X_SLACK_PT,
+    );
+    let sel_top = st.y.min(et.y);
+    let sel_bottom = sb.y.max(eb.y);
+    (
+        Point::new(anchor_x, sel_top),
+        Point::new(anchor_x, sel_bottom),
+        Point::new(anchor_x, sel_top),
+        Point::new(anchor_x, sel_bottom),
+    )
+}
+
 fn capture_via_ax(
     trigger: &Trigger,
     pid: i32,
     process: &str,
     hwnd: isize,
-    prefer_place: Option<crate::types::Place>,
+    rule_prefer_place: Option<Place>,
     editable_policy: crate::manifest::EditablePolicy,
 ) -> Option<Selection> {
     let focused_guard = ax_focused_element(pid)?;
@@ -921,6 +1010,7 @@ fn capture_via_ax(
     let (pos_level, start_top, start_bottom, end_top, end_bottom) = if let Some((st, sb, et, eb)) =
         ax_selection_corners(el, &cleaned, trigger.mouse_start, trigger.mouse_end)
     {
+        let (st, sb, et, eb) = anchor_ax_corners_to_cursor(st, sb, et, eb, trigger.mouse_end);
         (PosLevel::SelFull, st, sb, et, eb)
     } else {
         (
@@ -931,6 +1021,14 @@ fn capture_via_ax(
             Point::default(),
         )
     };
+    let sel_top = (pos_level == PosLevel::SelFull).then(|| start_top.y.min(end_top.y));
+    let prefer_place = macos_prefer_place(
+        rule_prefer_place,
+        pos_level,
+        sel_top,
+        trigger.mouse_start,
+        trigger.mouse_end,
+    );
 
     Some(Selection {
         text: cleaned,
@@ -1025,7 +1123,7 @@ mod tests {
     }
 
     #[test]
-    fn multiline_short_second_line_anchors_at_end_or_mouse() {
+    fn multiline_short_second_line_anchors_above_at_cursor_x() {
         // Mirrors screenshot: wide line 1 (x=60..830), short line 2 (x=60..95).
         let first = rect(60.0, 90.0, 14.0, 20.0);
         let last = rect(81.0, 120.0, 14.0, 20.0);
@@ -1035,6 +1133,14 @@ mod tests {
         assert!(are_sane_corner_rects(first, last, mouse_start, mouse_end));
         let (st, sb, et, eb) = corners_from_endpoints(first, last);
         assert_eq!(eb, Point::new(95, 140));
+        let (st, sb, et, eb) = anchor_ax_corners_to_cursor(st, sb, et, eb, mouse_end);
+        let prefer_place = macos_prefer_place(
+            None,
+            PosLevel::SelFull,
+            Some(st.y.min(et.y)),
+            mouse_start,
+            mouse_end,
+        );
         let sel = Selection {
             text: "line1 line2".into(),
             pos_level: PosLevel::SelFull,
@@ -1044,11 +1150,14 @@ mod tests {
             end_bottom: eb,
             mouse_start,
             mouse_end,
+            prefer_place,
             ..Default::default()
         };
         let anchor = sel.anchor_with(0, 1.0).unwrap();
         assert_eq!(anchor.x, 95);
-        assert_eq!(anchor.place, Place::Below);
+        assert_eq!(anchor.place, Place::Above);
+        assert_eq!(anchor.avoid_top, 90 - 8);
+        assert_eq!(anchor.avoid_bottom, 140 + 8);
 
         // Union bounding box keeps the full vertical avoid band (90..140) while clamping X
         // to the release cursor (95, never 830) so the toolbar stays near the cursor without
@@ -1062,6 +1171,137 @@ mod tests {
                 Point::new(95, 90),
                 Point::new(95, 140),
             ))
+        );
+    }
+
+    #[test]
+    fn popclip_prefer_place_matrix() {
+        // Single-line selection -> Above.
+        assert_eq!(
+            macos_prefer_place(
+                None,
+                PosLevel::SelFull,
+                Some(200),
+                Point::new(100, 210),
+                Point::new(280, 212),
+            ),
+            Some(Place::Above)
+        );
+        // Compact 2-line cross-block selection (GitHub screenshot) -> Above.
+        assert_eq!(
+            macos_prefer_place(
+                None,
+                PosLevel::SelFull,
+                Some(100),
+                Point::new(100, 112),
+                Point::new(300, 152),
+            ),
+            Some(Place::Above)
+        );
+        // Tall downward drag (SelFull) -> Below.
+        assert_eq!(
+            macos_prefer_place(
+                None,
+                PosLevel::SelFull,
+                Some(100),
+                Point::new(100, 112),
+                Point::new(300, 210),
+            ),
+            Some(Place::Below)
+        );
+        // Tall downward drag (MouseDual clipboard fallback) -> Below.
+        assert_eq!(
+            macos_prefer_place(
+                None,
+                PosLevel::MouseDual,
+                None,
+                Point::new(100, 112),
+                Point::new(300, 210),
+            ),
+            Some(Place::Below)
+        );
+        // Tall upward drag -> Above.
+        assert_eq!(
+            macos_prefer_place(
+                None,
+                PosLevel::SelFull,
+                Some(100),
+                Point::new(300, 240),
+                Point::new(100, 110),
+            ),
+            Some(Place::Above)
+        );
+        assert_eq!(
+            macos_prefer_place(
+                None,
+                PosLevel::MouseDual,
+                None,
+                Point::new(300, 240),
+                Point::new(100, 110),
+            ),
+            Some(Place::Above)
+        );
+        // Double-click / Hold (MouseSingle) -> Above.
+        assert_eq!(
+            macos_prefer_place(
+                None,
+                PosLevel::MouseSingle,
+                None,
+                Point::new(200, 200),
+                Point::new(200, 200),
+            ),
+            Some(Place::Above)
+        );
+        // Explicit rule override wins in both directions.
+        assert_eq!(
+            macos_prefer_place(
+                Some(Place::Below),
+                PosLevel::SelFull,
+                Some(200),
+                Point::new(100, 210),
+                Point::new(280, 212),
+            ),
+            Some(Place::Below)
+        );
+        assert_eq!(
+            macos_prefer_place(
+                Some(Place::Above),
+                PosLevel::SelFull,
+                Some(100),
+                Point::new(100, 112),
+                Point::new(300, 260),
+            ),
+            Some(Place::Above)
+        );
+    }
+
+    #[test]
+    fn anchor_ax_corners_clamps_cursor_x_with_slack() {
+        let st = Point::new(100, 100);
+        let sb = Point::new(100, 120);
+        let et = Point::new(400, 130);
+        let eb = Point::new(400, 150);
+
+        // Inside span -> exact cursor X, full vertical avoid band.
+        let (nst, nsb, net, neb) =
+            anchor_ax_corners_to_cursor(st, sb, et, eb, Point::new(260, 140));
+        assert_eq!(nst, Point::new(260, 100));
+        assert_eq!(nsb, Point::new(260, 150));
+        assert_eq!(net, Point::new(260, 100));
+        assert_eq!(neb, Point::new(260, 150));
+
+        // Far right of span -> clamped to sel_right + 24.
+        let (nst, _, _, _) = anchor_ax_corners_to_cursor(st, sb, et, eb, Point::new(600, 140));
+        assert_eq!(nst.x, 424);
+
+        // Far left of span -> clamped to sel_left - 24.
+        let (nst, _, _, _) = anchor_ax_corners_to_cursor(st, sb, et, eb, Point::new(10, 110));
+        assert_eq!(nst.x, 76);
+
+        // Hotkey (no mouse_end) -> untouched.
+        assert_eq!(
+            anchor_ax_corners_to_cursor(st, sb, et, eb, Point::default()),
+            (st, sb, et, eb)
         );
     }
 

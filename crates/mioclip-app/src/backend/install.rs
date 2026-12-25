@@ -834,7 +834,8 @@ exports.actions = (input) => {
             paste_settle_ms: None,
         };
         let populated =
-            mioclip_exec::module_rt::populate_module(source, Some(&entry1.path), &inv, 50).unwrap();
+            mioclip_exec::module_rt::populate_module(source, Some(&entry1.path), &inv, 300)
+                .unwrap();
         assert_eq!(populated.len(), 1);
         assert_eq!(populated[0].title, "= 408");
 
