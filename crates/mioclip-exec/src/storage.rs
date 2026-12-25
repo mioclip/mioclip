@@ -66,9 +66,34 @@ static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 fn lock_for_path(path: &Path) -> Arc<Mutex<()>> {
     static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
     let table = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
-    let key = normalize_path_for_compare(path);
     let mut guard = table.lock().unwrap_or_else(|e| e.into_inner());
+    let base = match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => {
+            normalize_path_for_compare(parent).join(name)
+        }
+        _ => normalize_path_for_compare(path),
+    };
+    #[cfg(windows)]
+    let key = PathBuf::from(base.to_string_lossy().to_ascii_lowercase());
+    #[cfg(not(windows))]
+    let key = base;
     Arc::clone(guard.entry(key).or_insert_with(|| Arc::new(Mutex::new(()))))
+}
+
+fn rename_replacing(tmp: &Path, dst: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        for delay_ms in [2_u64, 5, 10, 20, 40] {
+            match std::fs::rename(tmp, dst) {
+                Ok(()) => return Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                    std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    std::fs::rename(tmp, dst)
 }
 
 fn unique_tmp_path(path: &Path, fallback_name: &str) -> PathBuf {
@@ -421,7 +446,7 @@ fn save_map(path: &Path, map: &BTreeMap<String, StoredEntry>) -> Result<(), Stri
     }
     let tmp = unique_tmp_path(path, "storage");
     std::fs::write(&tmp, &bytes).map_err(|e| format!("failed to write storage temp file: {e}"))?;
-    if let Err(e) = std::fs::rename(&tmp, path) {
+    if let Err(e) = rename_replacing(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
         return Err(format!("failed to commit storage file: {e}"));
     }
@@ -597,7 +622,7 @@ fn save_secret_map(path: &Path, map: &BTreeMap<String, StoredSecretEntry>) -> Re
     std::fs::write(&tmp, &bytes)
         .map_err(|e| format!("failed to write secret storage temp file: {e}"))?;
     restrict_file_permissions(&tmp);
-    if let Err(e) = std::fs::rename(&tmp, path) {
+    if let Err(e) = rename_replacing(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
         return Err(format!("failed to commit secret storage file: {e}"));
     }

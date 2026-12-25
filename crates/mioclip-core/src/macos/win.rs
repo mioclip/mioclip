@@ -939,7 +939,12 @@ pub fn monitor_work_area(point_px: (i32, i32), _scale: f64) -> Option<[f32; 4]> 
     })
 }
 
-pub fn trim_working_set() {}
+/// Releases idle `libmalloc` heap pages back to macOS when MioClip sits in the menu bar.
+pub fn trim_working_set() {
+    unsafe {
+        crate::macos::ffi::malloc_zone_pressure_relief(ptr::null_mut(), 0);
+    }
+}
 
 pub fn is_cursor_ibeam(cursor: isize) -> bool {
     cursor == 1
@@ -1112,5 +1117,10 @@ mod tests {
         assert!(!should_proactively_wake_bundle("com.apple.finder"));
         assert!(!should_proactively_wake_bundle("com.apple.Terminal"));
         assert!(!should_proactively_wake_bundle("com.apple.Notes"));
+    }
+
+    #[test]
+    fn trim_working_set_runs_cleanly() {
+        trim_working_set();
     }
 }

@@ -248,6 +248,10 @@ unsafe extern "C" {
     pub fn IsSecureEventInputEnabled() -> bool;
 }
 
+unsafe extern "C" {
+    pub fn malloc_zone_pressure_relief(zone: *mut c_void, goal: usize) -> usize;
+}
+
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
     pub static kAXTrustedCheckOptionPrompt: CFStringRef;
