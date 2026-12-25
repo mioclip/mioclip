@@ -661,26 +661,22 @@ fn are_sane_corner_rects(
         if dx * dx + dy * dy > 450.0 * 450.0 {
             return false;
         }
-        // For drag gestures, ensure the release-side endpoint is reasonably near `mouse_end`
-        // so stale/reversed AX bounds fall back to `MouseDual` instead of jumping across text.
+        // For drag gestures, ensure the endpoint nearest `mouse_end` is reasonably close
+        // so stale/bogus AX bounds fall back to `MouseDual` instead of jumping across text.
         if mouse_start != Point::default() && mouse_start != mouse_end {
-            let line_h = first.size.height.max(16.0);
-            let drag_dx = mouse_end.x - mouse_start.x;
-            let drag_dy = mouse_end.y - mouse_start.y;
-            let forward = if f64::from(drag_dy.abs()) <= line_h {
-                drag_dx >= 0
+            let start_pt = (first.origin.x, first.origin.y + first.size.height * 0.5);
+            let end_pt = (
+                last.origin.x + last.size.width,
+                last.origin.y + last.size.height * 0.5,
+            );
+            let d_start_sq = (start_pt.0 - mx).powi(2) + (start_pt.1 - my).powi(2);
+            let d_end_sq = (end_pt.0 - mx).powi(2) + (end_pt.1 - my).powi(2);
+            let (near_x, near_y) = if d_end_sq <= d_start_sq {
+                end_pt
             } else {
-                drag_dy > 0
+                start_pt
             };
-            let (end_x, end_y) = if forward {
-                (
-                    last.origin.x + last.size.width,
-                    last.origin.y + last.size.height * 0.5,
-                )
-            } else {
-                (first.origin.x, first.origin.y + first.size.height * 0.5)
-            };
-            if (end_x - mx).abs() > 240.0 || (end_y - my).abs() > 140.0 {
+            if (near_x - mx).abs() > 240.0 || (near_y - my).abs() > 140.0 {
                 return false;
             }
         }
@@ -1126,13 +1122,13 @@ mod tests {
     #[test]
     fn drag_endpoint_far_from_release_cursor_is_rejected() {
         let first = rect(100.0, 200.0, 12.0, 20.0);
-        let last = rect(600.0, 320.0, 12.0, 20.0);
-        // Forward drag released way far from `last` falls back to `MouseDual`.
+        let last = rect(700.0, 320.0, 12.0, 20.0);
+        // Cursor released in the middle, >240pt from both endpoints -> falls back to `MouseDual`.
         assert!(!are_sane_corner_rects(
             first,
             last,
             Point::new(100, 210),
-            Point::new(260, 210)
+            Point::new(400, 210)
         ));
     }
 }

@@ -308,15 +308,28 @@ impl Selection {
             // cursor finished at; `avoid_top`/`avoid_bottom` cover the whole
             // selection so a flip at the screen edge still clears the text.
             PosLevel::SelFull => {
-                let forward = self.dragged_forward_with(line_h);
-                let sel_top = self.start_top.y.min(self.end_top.y);
-                let sel_bottom = self.start_bottom.y.max(self.end_bottom.y);
-                Some(Anchor {
-                    x: if forward {
+                let anchor_x = if self.mouse_end != Point::default() {
+                    let start_mid = Point::new(
+                        self.start_top.x,
+                        (self.start_top.y + self.start_bottom.y) / 2,
+                    );
+                    let end_mid =
+                        Point::new(self.end_bottom.x, (self.end_top.y + self.end_bottom.y) / 2);
+                    if end_mid.distance_sq(self.mouse_end) <= start_mid.distance_sq(self.mouse_end)
+                    {
                         self.end_bottom.x
                     } else {
                         self.start_top.x
-                    },
+                    }
+                } else if self.dragged_forward_with(line_h) {
+                    self.end_bottom.x
+                } else {
+                    self.start_top.x
+                };
+                let sel_top = self.start_top.y.min(self.end_top.y);
+                let sel_bottom = self.start_bottom.y.max(self.end_bottom.y);
+                Some(Anchor {
+                    x: anchor_x,
                     avoid_top: sel_top - text_gap,
                     avoid_bottom: sel_bottom + text_gap,
                     place,
@@ -700,5 +713,31 @@ mod tests {
 
         s.prefer_place = Some(Place::Below);
         assert_eq!(s.anchor(0).unwrap().place, Place::Below);
+    }
+
+    #[test]
+    fn diagonal_single_line_left_to_right_exceeding_line_height_anchors_at_end() {
+        let mut s = sel(PosLevel::SelFull);
+        s.start_top = Point::new(100, 300);
+        s.start_bottom = Point::new(100, 316);
+        s.end_top = Point::new(500, 300);
+        s.end_bottom = Point::new(500, 316);
+        s.mouse_start = Point::new(100, 320);
+        s.mouse_end = Point::new(500, 295);
+
+        assert_eq!(s.anchor(0).unwrap().x, 500);
+    }
+
+    #[test]
+    fn diagonal_single_line_right_to_left_exceeding_line_height_anchors_at_start() {
+        let mut s = sel(PosLevel::SelFull);
+        s.start_top = Point::new(100, 300);
+        s.start_bottom = Point::new(100, 316);
+        s.end_top = Point::new(500, 300);
+        s.end_bottom = Point::new(500, 316);
+        s.mouse_start = Point::new(500, 295);
+        s.mouse_end = Point::new(100, 325);
+
+        assert_eq!(s.anchor(0).unwrap().x, 100);
     }
 }
