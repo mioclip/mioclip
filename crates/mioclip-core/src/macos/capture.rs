@@ -618,7 +618,23 @@ fn is_sane_endpoint_rect(r: CGRect, allow_zero_width: bool) -> bool {
     width_ok && r.size.width < 200.0 && r.size.height > 0.0 && r.size.height < 100.0
 }
 
-fn are_sane_corner_rects(first: CGRect, last: CGRect, mouse_end: Point) -> bool {
+fn rect_is_after(a: CGRect, b: CGRect) -> bool {
+    let line_tol = a.size.height.min(b.size.height).max(8.0) * 0.5;
+    a.origin.y > b.origin.y + line_tol
+        || ((a.origin.y - b.origin.y).abs() <= line_tol && a.origin.x > b.origin.x)
+}
+
+fn are_sane_corner_rects(
+    first: CGRect,
+    last: CGRect,
+    mouse_start: Point,
+    mouse_end: Point,
+) -> bool {
+    let (first, last) = if rect_is_after(first, last) {
+        (last, first)
+    } else {
+        (first, last)
+    };
     let min_x = first.origin.x.min(last.origin.x);
     let min_y = first.origin.y.min(last.origin.y);
     let max_x = (first.origin.x + first.size.width).max(last.origin.x + last.size.width);
@@ -645,11 +661,42 @@ fn are_sane_corner_rects(first: CGRect, last: CGRect, mouse_end: Point) -> bool 
         if dx * dx + dy * dy > 450.0 * 450.0 {
             return false;
         }
+        // For drag gestures, ensure the release-side endpoint is reasonably near `mouse_end`
+        // so stale/reversed AX bounds fall back to `MouseDual` instead of jumping across text.
+        if mouse_start != Point::default() && mouse_start != mouse_end {
+            let line_h = first.size.height.max(16.0);
+            let drag_dx = mouse_end.x - mouse_start.x;
+            let drag_dy = mouse_end.y - mouse_start.y;
+            let forward = if f64::from(drag_dy.abs()) <= line_h {
+                drag_dx >= 0
+            } else {
+                drag_dy > 0
+            };
+            let (end_x, end_y) = if forward {
+                (
+                    last.origin.x + last.size.width,
+                    last.origin.y + last.size.height * 0.5,
+                )
+            } else {
+                (first.origin.x, first.origin.y + first.size.height * 0.5)
+            };
+            if (end_x - mx).abs() > 240.0 || (end_y - my).abs() > 140.0 {
+                return false;
+            }
+        }
     }
     true
 }
 
 fn corners_from_endpoints(first: CGRect, last: CGRect) -> (Point, Point, Point, Point) {
+    // Always normalize to visual reading order (top-left -> bottom-right), matching
+    // Windows UIA `GetBoundingRectangles`. Chromium/Electron `AXSelectedTextMarkerRange`
+    // can preserve backward `anchor -> focus` order on right-to-left / bottom-to-top drags.
+    let (first, last) = if rect_is_after(first, last) {
+        (last, first)
+    } else {
+        (first, last)
+    };
     (
         Point::new(first.origin.x.round() as i32, first.origin.y.round() as i32),
         Point::new(
@@ -714,6 +761,7 @@ fn ax_bounds_for_cf_range(el: *mut std::ffi::c_void, range: CFRange) -> Option<C
 
 fn ax_text_range_corners(
     el: *mut std::ffi::c_void,
+    mouse_start: Point,
     mouse_end: Point,
 ) -> Option<(Point, Point, Point, Point)> {
     let range_val = ax_copy_attr(el, "AXSelectedTextRange")?;
@@ -768,34 +816,43 @@ fn ax_text_range_corners(
         )
         .filter(|r| is_sane_endpoint_rect(*r, true))
     })?;
-    are_sane_corner_rects(first, last, mouse_end).then(|| corners_from_endpoints(first, last))
+    are_sane_corner_rects(first, last, mouse_start, mouse_end)
+        .then(|| corners_from_endpoints(first, last))
 }
 
 fn ax_marker_range_corners(
     el: *mut std::ffi::c_void,
+    mouse_start: Point,
     mouse_end: Point,
 ) -> Option<(Point, Point, Point, Point)> {
     let marker_range = ax_copy_attr(el, "AXSelectedTextMarkerRange")?;
     let start_m = CfGuard::new(unsafe { AXTextMarkerRangeCopyStartMarker(marker_range.as_ptr()) })?;
     let end_m = CfGuard::new(unsafe { AXTextMarkerRangeCopyEndMarker(marker_range.as_ptr()) })?;
 
+    // Chromium/Electron can expose backward `anchor -> focus` text marker ranges on
+    // right-to-left / bottom-to-top drags. Swap markers before stepping Next/Previous
+    // so both sampled character rects stay strictly inside the selection.
+    let start_caret = ax_bounds_for_marker_range(el, start_m.as_ptr(), start_m.as_ptr())
+        .filter(|r| is_sane_endpoint_rect(*r, true));
+    let end_caret = ax_bounds_for_marker_range(el, end_m.as_ptr(), end_m.as_ptr())
+        .filter(|r| is_sane_endpoint_rect(*r, true));
+    let (start_m, end_m, start_caret, end_caret) = match (start_caret, end_caret) {
+        (Some(sc), Some(ec)) if rect_is_after(sc, ec) => (end_m, start_m, Some(ec), Some(sc)),
+        _ => (start_m, end_m, start_caret, end_caret),
+    };
+
     let first = ax_copy_param_attr(el, "AXNextTextMarkerForTextMarker", start_m.as_ptr())
         .and_then(|next_m| ax_bounds_for_marker_range(el, start_m.as_ptr(), next_m.as_ptr()))
         .filter(|r| is_sane_endpoint_rect(*r, false))
-        .or_else(|| {
-            ax_bounds_for_marker_range(el, start_m.as_ptr(), start_m.as_ptr())
-                .filter(|r| is_sane_endpoint_rect(*r, true))
-        })?;
+        .or(start_caret)?;
 
     let last = ax_copy_param_attr(el, "AXPreviousTextMarkerForTextMarker", end_m.as_ptr())
         .and_then(|prev_m| ax_bounds_for_marker_range(el, prev_m.as_ptr(), end_m.as_ptr()))
         .filter(|r| is_sane_endpoint_rect(*r, false))
-        .or_else(|| {
-            ax_bounds_for_marker_range(el, end_m.as_ptr(), end_m.as_ptr())
-                .filter(|r| is_sane_endpoint_rect(*r, true))
-        })?;
+        .or(end_caret)?;
 
-    are_sane_corner_rects(first, last, mouse_end).then(|| corners_from_endpoints(first, last))
+    are_sane_corner_rects(first, last, mouse_start, mouse_end)
+        .then(|| corners_from_endpoints(first, last))
 }
 
 fn ax_selection_corners(
@@ -805,12 +862,12 @@ fn ax_selection_corners(
     mouse_end: Point,
 ) -> Option<(Point, Point, Point, Point)> {
     // Strategy 1: first & last character bounds via AXSelectedTextRange.
-    if let Some(corners) = ax_text_range_corners(el, mouse_end) {
+    if let Some(corners) = ax_text_range_corners(el, mouse_start, mouse_end) {
         return Some(corners);
     }
 
     // Strategy 2: first & last character bounds via AXSelectedTextMarkerRange (WebKit/Chromium/Electron).
-    if let Some(corners) = ax_marker_range_corners(el, mouse_end) {
+    if let Some(corners) = ax_marker_range_corners(el, mouse_start, mouse_end) {
         return Some(corners);
     }
 
@@ -943,7 +1000,12 @@ mod tests {
         assert!(is_sane_endpoint_rect(first, false));
         assert!(is_sane_endpoint_rect(last, false));
         // `first` is >650pt away from `mouse_end`, yet the union rect encloses `mouse_end`.
-        assert!(are_sane_corner_rects(first, last, Point::new(760, 210)));
+        assert!(are_sane_corner_rects(
+            first,
+            last,
+            Point::new(100, 210),
+            Point::new(760, 210)
+        ));
     }
 
     #[test]
@@ -954,7 +1016,7 @@ mod tests {
         let mouse_start = Point::new(60, 100);
         let mouse_end = Point::new(95, 130);
 
-        assert!(are_sane_corner_rects(first, last, mouse_end));
+        assert!(are_sane_corner_rects(first, last, mouse_start, mouse_end));
         let (st, sb, et, eb) = corners_from_endpoints(first, last);
         assert_eq!(eb, Point::new(95, 140));
         let sel = Selection {
@@ -1014,7 +1076,63 @@ mod tests {
     fn bogus_origin_endpoint_far_from_cursor_is_rejected() {
         let bogus = rect(0.0, 0.0, 10.0, 20.0);
         let valid = rect(500.0, 400.0, 12.0, 20.0);
-        assert!(!are_sane_corner_rects(bogus, valid, Point::new(510, 410)));
-        assert!(!are_sane_corner_rects(valid, bogus, Point::new(510, 410)));
+        assert!(!are_sane_corner_rects(
+            bogus,
+            valid,
+            Point::new(400, 410),
+            Point::new(510, 410)
+        ));
+        assert!(!are_sane_corner_rects(
+            valid,
+            bogus,
+            Point::new(400, 410),
+            Point::new(510, 410)
+        ));
+    }
+
+    #[test]
+    fn reversed_endpoints_from_backward_drag_normalize_to_top_left_above() {
+        let bottom_right = rect(600.0, 420.0, 14.0, 20.0);
+        let top_left = rect(100.0, 300.0, 14.0, 20.0);
+        let mouse_start = Point::new(610, 430);
+        let mouse_end = Point::new(100, 305);
+
+        assert!(are_sane_corner_rects(
+            bottom_right,
+            top_left,
+            mouse_start,
+            mouse_end
+        ));
+        let (st, sb, et, eb) = corners_from_endpoints(bottom_right, top_left);
+        assert_eq!(st, Point::new(100, 300));
+        assert_eq!(eb, Point::new(614, 440));
+
+        let sel = Selection {
+            text: "line1\nline2".into(),
+            pos_level: PosLevel::SelFull,
+            start_top: st,
+            start_bottom: sb,
+            end_top: et,
+            end_bottom: eb,
+            mouse_start,
+            mouse_end,
+            ..Default::default()
+        };
+        let anchor = sel.anchor_with(0, 1.0).unwrap();
+        assert_eq!(anchor.x, 100);
+        assert_eq!(anchor.place, Place::Above);
+    }
+
+    #[test]
+    fn drag_endpoint_far_from_release_cursor_is_rejected() {
+        let first = rect(100.0, 200.0, 12.0, 20.0);
+        let last = rect(600.0, 320.0, 12.0, 20.0);
+        // Forward drag released way far from `last` falls back to `MouseDual`.
+        assert!(!are_sane_corner_rects(
+            first,
+            last,
+            Point::new(100, 210),
+            Point::new(260, 210)
+        ));
     }
 }

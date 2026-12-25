@@ -599,6 +599,12 @@ pub(super) fn deliver(event: Message) {
     tracing::debug!(
         process = %s.process,
         method = ?s.method,
+        pos_level = ?s.pos_level,
+        place = place_str,
+        anchor_x,
+        y,
+        mouse_start = ?s.mouse_start,
+        mouse_end = ?s.mouse_end,
         deferred = s.deferred,
         chars = s.text.chars().count(),
         buttons = m.buttons.len(),

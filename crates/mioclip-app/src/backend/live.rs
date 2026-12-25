@@ -87,7 +87,7 @@ impl AppBackend for LiveBackend {
             if fg != Some(win::to_hwnd(m.source)) {
                 tracing::debug!(
                     source = m.source,
-                    fg = fg.map(|w| w.0).unwrap_or(0),
+                    fg = ?fg,
                     "poll dismissing bar: foreground window changed"
                 );
                 m.dismiss();
