@@ -525,13 +525,13 @@ pub(super) fn deliver(event: Message) {
     let bar_h = f64::from(m.prefs.bar_size.height_px() * m.prefs.ui_scale.factor());
     #[cfg(windows)]
     let to_logical_x = |x_px: i32| -> f64 {
-        anchor_screen.map_or_else(|| x_px as f64 / scale, |sc| sc.phys_x_to_logical(x_px))
+        anchor_screen.map_or(x_px as f64 / scale, |sc| sc.phys_x_to_logical(x_px))
     };
     #[cfg(not(windows))]
     let to_logical_x = |x_px: i32| -> f64 { x_px as f64 / scale };
     #[cfg(windows)]
     let to_logical_y = |y_px: i32| -> f64 {
-        anchor_screen.map_or_else(|| y_px as f64 / scale, |sc| sc.phys_y_to_logical(y_px))
+        anchor_screen.map_or(y_px as f64 / scale, |sc| sc.phys_y_to_logical(y_px))
     };
     #[cfg(not(windows))]
     let to_logical_y = |y_px: i32| -> f64 { y_px as f64 / scale };

@@ -266,35 +266,6 @@ pub fn apple_token_picker(
         .child(scroll().max_h(move || px(max_list_h.get())).child(content))
 }
 
-#[cfg(test)]
-mod token_tests {
-    use super::insert_token_at_utf16;
-
-    #[test]
-    fn insert_token_handles_append_caret_selection_cjk_and_emoji() {
-        assert_eq!(
-            insert_token_at_utf16("hello ", "{{date}}", None),
-            ("hello {{date}}".into(), 14)
-        );
-        // CJK chars are 1 UTF-16 code unit each.
-        assert_eq!(
-            insert_token_at_utf16("汇报：完成", "{{time}}", Some((3, 3))),
-            ("汇报：{{time}}完成".into(), 11)
-        );
-        // Replace selection range.
-        assert_eq!(
-            insert_token_at_utf16("hi foo!", "{{clipboard:trim}}", Some((3, 6))),
-            ("hi {{clipboard:trim}}!".into(), 21)
-        );
-        // Emoji is 2 UTF-16 code units; offset inside surrogate pair snaps safely.
-        let (out, caret) = insert_token_at_utf16("😀abc", "{{date}}", Some((2, 2)));
-        assert_eq!(out, "😀{{date}}abc");
-        assert_eq!(caret, 10);
-        let (out_mid, _) = insert_token_at_utf16("😀abc", "{{x}}", Some((1, 1)));
-        assert_eq!(out_mid, "{{x}}😀abc");
-    }
-}
-
 pub fn format_number_value(v: f64, integer: bool) -> String {
     if !v.is_finite() {
         return "0".to_owned();
@@ -1548,4 +1519,33 @@ pub fn modal_dialog<E: IntoElement + 'static>(
                     )
             })
     })
+}
+
+#[cfg(test)]
+mod token_tests {
+    use super::insert_token_at_utf16;
+
+    #[test]
+    fn insert_token_handles_append_caret_selection_cjk_and_emoji() {
+        assert_eq!(
+            insert_token_at_utf16("hello ", "{{date}}", None),
+            ("hello {{date}}".into(), 14)
+        );
+        // CJK chars are 1 UTF-16 code unit each.
+        assert_eq!(
+            insert_token_at_utf16("汇报：完成", "{{time}}", Some((3, 3))),
+            ("汇报：{{time}}完成".into(), 11)
+        );
+        // Replace selection range.
+        assert_eq!(
+            insert_token_at_utf16("hi foo!", "{{clipboard:trim}}", Some((3, 6))),
+            ("hi {{clipboard:trim}}!".into(), 21)
+        );
+        // Emoji is 2 UTF-16 code units; offset inside surrogate pair snaps safely.
+        let (out, caret) = insert_token_at_utf16("😀abc", "{{date}}", Some((2, 2)));
+        assert_eq!(out, "😀{{date}}abc");
+        assert_eq!(caret, 10);
+        let (out_mid, _) = insert_token_at_utf16("😀abc", "{{x}}", Some((1, 1)));
+        assert_eq!(out_mid, "{{x}}😀abc");
+    }
 }

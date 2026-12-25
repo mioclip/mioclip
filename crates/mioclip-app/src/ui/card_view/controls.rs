@@ -249,7 +249,7 @@ pub(crate) fn render_control_node(
                         disabled, common, ..
                     }) = ns_watch.try_get()
                         && (disabled || !common.hidden.is_visible())
-                        && open.get_untracked()
+                        && untracked(|| open.try_get()).unwrap_or(false)
                     {
                         let _ = open.try_set(false);
                     }

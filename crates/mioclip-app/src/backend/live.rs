@@ -5,7 +5,6 @@ use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowThreadProces
 
 use super::*;
 
-#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
 #[allow(dead_code)]
 pub(super) fn macos_choose_file_script(filters: &str) -> String {
     let exts: Vec<String> = parse_filter_extensions(filters)
