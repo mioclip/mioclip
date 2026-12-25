@@ -257,6 +257,14 @@ impl Selection {
         let p = ABOVE_BIAS;
         match self.pos_level {
             PosLevel::SelFull => {
+                // A clearly downward drag should stay Below even when a tall multi-block
+                // selection pushes `cut_y` slightly below `mouse_end.y`.
+                if self.mouse_start != Point::default()
+                    && self.mouse_end != Point::default()
+                    && self.mouse_end.y > self.mouse_start.y + (line_h / 2).max(6)
+                {
+                    return Place::Below;
+                }
                 let sel_top = self.start_top.y.min(self.end_top.y);
                 let sel_bottom = self.start_bottom.y.max(self.end_bottom.y);
                 let sel_height = (sel_bottom - sel_top).max(line_h);
@@ -315,11 +323,20 @@ impl Selection {
                     );
                     let end_mid =
                         Point::new(self.end_bottom.x, (self.end_top.y + self.end_bottom.y) / 2);
-                    if end_mid.distance_sq(self.mouse_end) <= start_mid.distance_sq(self.mouse_end)
+                    let endpoint_x = if end_mid.distance_sq(self.mouse_end)
+                        <= start_mid.distance_sq(self.mouse_end)
                     {
                         self.end_bottom.x
                     } else {
                         self.start_top.x
+                    };
+                    // If AX snapped the endpoint to a distant block edge (e.g. cross-block
+                    // `<h2>` -> `<p>` selections), keep `x` anchored at the release cursor
+                    // while preserving AX's vertical avoid band.
+                    if (endpoint_x - self.mouse_end.x).abs() > (80.0 * scale).round() as i32 {
+                        self.mouse_end.x
+                    } else {
+                        endpoint_x
                     }
                 } else if self.dragged_forward_with(line_h) {
                     self.end_bottom.x
@@ -739,5 +756,45 @@ mod tests {
         s.mouse_end = Point::new(100, 325);
 
         assert_eq!(s.anchor(0).unwrap().x, 100);
+    }
+
+    #[test]
+    fn downward_multiline_cross_block_drag_stays_below_near_cursor() {
+        // Mirrors GitHub `<h2>All workflows</h2>` -> `<p>Showing runs from all workflows</p>`
+        // where AX endpoint snapped to the left block edge (`x = 200`) far from cursor (`x = 430`).
+        let s = Selection {
+            text: "All workflows\nShowing runs from all workflows".into(),
+            pos_level: PosLevel::SelFull,
+            start_top: Point::new(200, 200),
+            start_bottom: Point::new(200, 235),
+            end_top: Point::new(200, 270),
+            end_bottom: Point::new(200, 290),
+            mouse_start: Point::new(225, 215),
+            mouse_end: Point::new(430, 238),
+            ..Default::default()
+        };
+        let a = s.anchor_with(0, 1.0).unwrap();
+        assert_eq!(a.place, Place::Below);
+        assert_eq!(a.x, 430);
+        assert_eq!(a.avoid_bottom, 298);
+    }
+
+    #[test]
+    fn upward_multiline_drag_still_places_above_near_top_left_cursor() {
+        let s = Selection {
+            text: "All workflows\nShowing runs from all workflows".into(),
+            pos_level: PosLevel::SelFull,
+            start_top: Point::new(200, 200),
+            start_bottom: Point::new(200, 235),
+            end_top: Point::new(450, 270),
+            end_bottom: Point::new(450, 290),
+            mouse_start: Point::new(450, 280),
+            mouse_end: Point::new(205, 210),
+            ..Default::default()
+        };
+        let a = s.anchor_with(0, 1.0).unwrap();
+        assert_eq!(a.place, Place::Above);
+        assert_eq!(a.x, 200);
+        assert_eq!(a.avoid_top, 192);
     }
 }

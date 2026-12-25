@@ -842,9 +842,20 @@ fn ax_marker_range_corners(
         .filter(|r| is_sane_endpoint_rect(*r, false))
         .or(start_caret)?;
 
-    let last = ax_copy_param_attr(el, "AXPreviousTextMarkerForTextMarker", end_m.as_ptr())
-        .and_then(|prev_m| ax_bounds_for_marker_range(el, prev_m.as_ptr(), end_m.as_ptr()))
+    let prev_m = ax_copy_param_attr(el, "AXPreviousTextMarkerForTextMarker", end_m.as_ptr());
+    let last = prev_m
+        .as_ref()
+        .and_then(|pm| ax_bounds_for_marker_range(el, pm.as_ptr(), end_m.as_ptr()))
         .filter(|r| is_sane_endpoint_rect(*r, false))
+        .or_else(|| {
+            // At a cross-block / trailing-newline boundary (`<h2>` -> `<p>`), stepping back
+            // one marker from `end_m` can hit a degenerate zero-width newline. Step back
+            // one more marker to sample the actual last visible character.
+            let pm = prev_m.as_ref()?;
+            let prev2_m = ax_copy_param_attr(el, "AXPreviousTextMarkerForTextMarker", pm.as_ptr())?;
+            ax_bounds_for_marker_range(el, prev2_m.as_ptr(), pm.as_ptr())
+                .filter(|r| is_sane_endpoint_rect(*r, false))
+        })
         .or(end_caret)?;
 
     are_sane_corner_rects(first, last, mouse_start, mouse_end)
