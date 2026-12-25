@@ -1586,6 +1586,12 @@ pub fn storage_dir() -> Option<PathBuf> {
     local_dir().map(|dir| dir.join("storage"))
 }
 
+/// Directory for per-extension syncable JSON state (`mioclip.storage.sync`),
+/// included in backups and cloud sync.
+pub fn sync_storage_dir() -> Option<PathBuf> {
+    config_dir().map(|dir| dir.join("sync_storage"))
+}
+
 /// Directory for per-extension machine-local user/cache files (`mioclip.context.dataDir`).
 pub fn extension_data_dir() -> Option<PathBuf> {
     local_dir().map(|dir| dir.join("data"))

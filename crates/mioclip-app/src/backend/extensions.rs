@@ -280,6 +280,7 @@ pub fn describe_item(
         default_icon,
         description: ext.and_then(|e| e.description.clone()),
         fields,
+        has_settings_ui: ext.is_some_and(|e| e.settings_ui),
         app_filter,
     }
 }

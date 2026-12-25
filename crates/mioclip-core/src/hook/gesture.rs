@@ -1157,7 +1157,9 @@ mod tests {
     fn wheel_drag_renews_up_to_thirty_seconds_and_rejects_idle_or_over_cap() {
         let mut d = detector();
         d.on_event(ev(MouseEventKind::LeftDown, 100, 100, 1_000));
-        for t in [4_000_u32, 7_000, 10_000, 13_000, 16_000, 19_000, 22_000, 25_000] {
+        for t in [
+            4_000_u32, 7_000, 10_000, 13_000, 16_000, 19_000, 22_000, 25_000,
+        ] {
             d.on_event(ev(MouseEventKind::Wheel, 100, 100, t));
         }
         assert_eq!(

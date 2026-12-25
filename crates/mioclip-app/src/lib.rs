@@ -72,6 +72,18 @@ pub fn ensure_app_initialized() {
 /// Live application entrypoint component.
 #[component]
 pub fn App() -> impl IntoElement {
+    match nsh_core::storage::Storage::get_item("__mioclip_test_scene").as_deref() {
+        Some("ui_engine") => {
+            return crate::ui::test_scenes::ui_engine_test_window().into_element();
+        }
+        Some("ui_showcase") => {
+            return crate::ui::test_scenes::ui_engine_showcase_window().into_element();
+        }
+        Some("ui_multitranslate") => {
+            return crate::ui::test_scenes::multi_translate_showcase_window().into_element();
+        }
+        _ => {}
+    }
     ensure_app_initialized();
     mioclip_shell(ShellConfig {
         backend: Rc::new(LiveBackend),
@@ -80,6 +92,7 @@ pub fn App() -> impl IntoElement {
         headless_mode: false,
         check_ext_updates_on_startup: true,
     })
+    .into_element()
 }
 
 /// Builds the full UI shell with an injected backend and update driver (for integration testing).
@@ -378,6 +391,7 @@ pub fn PopClipParityOverlayFixture(_props: EmptyProps, _cx: Scope<NoEvent>) -> i
                                 image_size: None,
                                 bubble_id: 0,
                                 window: Default::default(),
+                                card: None,
                                 work_area: Some([0.0, 0.0, 1920.0, 1080.0]),
                             }));
                         })
@@ -403,6 +417,7 @@ pub fn PopClipParityOverlayFixture(_props: EmptyProps, _cx: Scope<NoEvent>) -> i
                                 image_size: None,
                                 bubble_id: 0,
                                 window: Default::default(),
+                                card: None,
                                 work_area: Some([0.0, 0.0, 1920.0, 1080.0]),
                             }));
                         })
@@ -428,6 +443,7 @@ pub fn PopClipParityOverlayFixture(_props: EmptyProps, _cx: Scope<NoEvent>) -> i
                                 image_size: None,
                                 bubble_id: 0,
                                 window: Default::default(),
+                                card: None,
                                 work_area: Some([0.0, 0.0, 1920.0, 1080.0]),
                             }));
                         })
@@ -456,6 +472,7 @@ pub fn PopClipParityOverlayFixture(_props: EmptyProps, _cx: Scope<NoEvent>) -> i
                                     show_pin: Some(true),
                                     ..Default::default()
                                 },
+                                card: None,
                                 work_area: Some([0.0, 0.0, 1920.0, 1080.0]),
                             }));
                         })

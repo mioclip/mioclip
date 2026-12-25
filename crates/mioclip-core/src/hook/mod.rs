@@ -381,6 +381,31 @@ mod windows_impl {
                     foreground_hwnd,
                     foreground_rect,
                 )
+            } else if matches!(kind, MouseEventKind::Wheel | MouseEventKind::OtherDown)
+                && BAR_ACTIVE.load(Ordering::Relaxed)
+            {
+                // Resolve the window under the cursor while the overlay/card is active so
+                // wheel scrolling and right-clicks inside the bubble are not dismissed.
+                let mut hwnd = unsafe { WindowFromPoint(info.pt) };
+                let root_hwnd = if !hwnd.is_invalid() && !hwnd.0.is_null() {
+                    let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
+                    if root.is_invalid() || root.0.is_null() {
+                        hwnd.0 as isize
+                    } else {
+                        root.0 as isize
+                    }
+                } else {
+                    hwnd = HWND::default();
+                    0
+                };
+                (
+                    0,
+                    hwnd.0 as isize,
+                    root_hwnd,
+                    Rect::default(),
+                    0,
+                    Rect::default(),
+                )
             } else {
                 (0, 0, 0, Rect::default(), 0, Rect::default())
             };

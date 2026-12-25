@@ -148,14 +148,22 @@ MioClip 内置极速轻量 QuickJS 引擎，亚毫秒级冷启动，支持现代
 | `mioclip.options.<id>` | `string \| boolean \| number` | 获取用户在设置界面配置的对应选项值（`list` 为 JSON 数组字符串） |
 | `mioclip.item` | `object \| null` | 通过 `from option` 展开的动态列表动作点击时注入当前条目对象（字段已按 schema 归一化为原生类型） |
 | `mioclip.fs` | `object` | 跨平台 UTF-8 文本文件 API（上限 `2 MiB`，支持 `~` 与环境变量展开、原子写入）：`exists(path)`、`readText(path)`、`writeText(path, content)`、`appendText(path, content)` |
-| `mioclip.storage` | `object` | 按扩展隔离的本机 KV 缓存（存于 `local/storage/`，上限 256 键 / `256 KiB`）：`get(key)`、`set(key, val, { ttl? })`、`remove(key)`、`clear()` |
+| `mioclip.storage` | `object` | 按扩展隔离的本机 KV 缓存（存于 `local/storage/`，上限 256 键 / `256 KiB`，支持嵌套 JSON 对象/数组与可选 TTL）：`get(key?)`（不传返回全部对象）、`set(key, val, { ttl? })` / `set(obj, { ttl? })`、`remove(key)`、`clear()`、`keys()` |
+| `mioclip.storage.sync` | `object` | 按扩展隔离的**可同步 JSON 存储**（存于 `sync_storage/`，上限 256 键 / `256 KiB`，不支持 TTL，随本地备份与 WebDAV/S3 云同步自动同步；敏感密钥请继续使用 `Config.yaml` `type: secret`）：`get(key?)`、`set(key, val)` / `set(obj)`、`remove(key)`、`clear()`、`keys()` |
 | `mioclip.readClipboard()` | `function(): string` | 读取系统剪贴板当前纯文本内容 |
 | `mioclip.copy(text)` | `function(text: string)` | 将文本写入系统剪贴板 |
 | `mioclip.paste(text?)` | `function(text?: string)` | 写入剪贴板并模拟粘贴快捷键输出到焦点光标处 |
 | `mioclip.openUrl(url)` | `function(url: string)` | 调用系统默认浏览器打开指定 URL |
 | `mioclip.pressKey(combo)` | `function(combo: string)` | 模拟硬件按键（如 `mioclip.pressKey("ctrl c")`） |
-| `mioclip.showText(text, opts?)` | `function(text: string, opts?)` | 弹出结果气泡（自动支持 Markdown、滚动；`opts` 支持 `style: "large"`, `preview`, `detach`, `alwaysOnTop`, `pinned`, `showCopy` 默认 `true`, `showPin` 瞬态默认 `false`） |
-| `mioclip.showImage(src, opts?)` | `function(src: string, opts?)` | 展示安全校验后的 SVG、data URI 或本地图片（同样支持 `detach` / `alwaysOnTop` / `pinned` / `showCopy` / `showPin`） |
+| `mioclip.showText(text, opts?)` | `function(text: string, opts?)` | 弹出结果气泡（自动支持 Markdown、滚动；`opts` 支持 `style: "large"`, `preview`, `window: { movable?, closeOnBlur?, alwaysOnTop?, rememberPosition?, showCopy?, showPin?, showSettings? }`） |
+| `mioclip.showImage(src, opts?)` | `function(src: string, opts?)` | 展示安全校验后的 SVG、data URI、本地路径或远程 `https://` 图片（同样支持 `opts.window`） |
+| `mioclip.showUI(doc)` | `function(doc: ResultCardDoc)` | 弹出声明式结构化原生 UI 弹窗（18 个原语含 `progress`、`canvas`/`rect`、`style`、复用 `actions`、`shortcuts`、多事件交互、`hidden` 三态、通用窗口选项含 `resizable`），详见 [RESULT_CARDS.md](./RESULT_CARDS.md) |
+| `mioclip.patchUI(idOrOps, patchOrOpts?)` | `function(id, patch) \| function(ops[], opts?)` | 按 `id` 原地局部刷新（含 `hidden` 三态、`appendChildren`/`prependChildren`/`insertAt`/`remove`/`replace`/`children`、`value: null` 清除），或提交原子批量事务（默认 `mode: "atomic"`，可选 `"bestEffort"`） |
+| `mioclip.setUIState(value, opts?)` | `function(value, { merge?: boolean })` | 更新当前视图根 `state`（默认浅合并，`null` 视为空对象 `{}`，上限 `256 KiB`） |
+| `mioclip.toast(msg, tone?, durationMs?)` | `function(msg, tone?, ms?)` | 弹出原生非阻塞轻提示（`info`/`success`/`warning`/`error`，`800..=10000ms`） |
+| `mioclip.pushUI(doc)` / `mioclip.popUI()` | `function(doc) / function()` | 压入/弹出 `ViewStack` 子页面（上限 4 层，顶栏自动显示 `←` 返回且 `Esc` 优先退栈） |
+| `mioclip.fetchAll(reqs, onEach?)` | `function(reqs[], onEach?)` | 并发发起最多 8 路 HTTP 请求，先到先回调（适合多引擎翻译） |
+| `mioclip.ui` | `object` | 声明式 UI 节点快捷构造器（`row`、`col`、`canvas`、`scroll`、`group`、`tabs`、`listItem`、`text`、`markdown`、`icon`、`image`、`divider`、`spacer`、`button`、`select`、`toggle`、`input`） |
 | `mioclip.showSuccess(text?)` | `function(text?: string)` | 标记成功并展示可选提示文本 |
 | `mioclip.showFailure(text?)` | `function(text?: string)` | 中止动作并将失败原因返回/记录到日志 |
 | `mioclip.run(cmd, args?, opts?)` | `function` | 同步执行本地命令，返回 `{ stdout, stderr, code }` |

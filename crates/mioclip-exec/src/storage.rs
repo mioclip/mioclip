@@ -133,6 +133,32 @@ pub fn get(dir: &Path, ext_id: &str, key: &str) -> Result<Value, String> {
     Ok(map.get(key).map(|e| e.v.clone()).unwrap_or(Value::Null))
 }
 
+/// Returns all live stored entries for `ext_id` as a JSON object map.
+pub fn get_all(dir: &Path, ext_id: &str) -> Result<serde_json::Map<String, Value>, String> {
+    let path = storage_file(dir, ext_id);
+    let now = now_unix_secs();
+    let (map, pruned) = load_map(&path, now);
+    if pruned {
+        let _ = save_map(&path, &map);
+    }
+    let mut out = serde_json::Map::with_capacity(map.len());
+    for (k, entry) in map {
+        out.insert(k, entry.v);
+    }
+    Ok(out)
+}
+
+/// Returns all live stored keys for `ext_id` in sorted order.
+pub fn keys(dir: &Path, ext_id: &str) -> Result<Vec<String>, String> {
+    let path = storage_file(dir, ext_id);
+    let now = now_unix_secs();
+    let (map, pruned) = load_map(&path, now);
+    if pruned {
+        let _ = save_map(&path, &map);
+    }
+    Ok(map.into_keys().collect())
+}
+
 /// Stores `value` under `key` with an optional relative TTL in seconds.
 pub fn set(
     dir: &Path,
@@ -154,6 +180,35 @@ pub fn set(
         map.insert(key.to_string(), StoredEntry { v: value, exp });
     }
     save_map(&path, &map)
+}
+
+/// Atomically stores multiple key-value entries in a single write.
+pub fn set_many(
+    dir: &Path,
+    ext_id: &str,
+    entries: &serde_json::Map<String, Value>,
+    ttl_secs: Option<u64>,
+) -> Result<(), String> {
+    for k in entries.keys() {
+        if k.is_empty() {
+            return Err("storage key must not be empty".into());
+        }
+    }
+    let path = storage_file(dir, ext_id);
+    let now = now_unix_secs();
+    let (mut map, pruned) = load_map(&path, now);
+    let exp = ttl_secs.map(|s| now.saturating_add(s));
+    for (k, v) in entries {
+        if ttl_secs == Some(0) {
+            map.remove(k);
+        } else {
+            map.insert(k.clone(), StoredEntry { v: v.clone(), exp });
+        }
+    }
+    if !entries.is_empty() || pruned {
+        save_map(&path, &map)?;
+    }
+    Ok(())
 }
 
 /// Removes `key`, returning `true` if a live entry was removed.
@@ -238,6 +293,29 @@ mod tests {
             .unwrap();
         }
         assert!(set(&dir, "ext.cap", "overflow", serde_json::json!(1), None).is_err());
+
+        // Batch set_many, get_all, and keys with nested JSON structures
+        let mut batch = serde_json::Map::new();
+        batch.insert(
+            "prefs".into(),
+            serde_json::json!({ "lang": "zh-CN", "engines": ["google", "youdao"] }),
+        );
+        batch.insert(
+            "vocab".into(),
+            serde_json::json!([{ "word": "ephemeral", "tags": ["GRE"] }]),
+        );
+        set_many(&dir, "ext.batch", &batch, None).unwrap();
+        assert_eq!(
+            keys(&dir, "ext.batch").unwrap(),
+            vec!["prefs".to_string(), "vocab".to_string()]
+        );
+        let all = get_all(&dir, "ext.batch").unwrap();
+        assert_eq!(all.get("prefs"), batch.get("prefs"));
+        assert_eq!(all.get("vocab"), batch.get("vocab"));
+
+        let mut bad_batch = serde_json::Map::new();
+        bad_batch.insert("".into(), serde_json::json!(1));
+        assert!(set_many(&dir, "ext.batch", &bad_batch, None).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

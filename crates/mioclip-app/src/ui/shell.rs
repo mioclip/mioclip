@@ -33,8 +33,8 @@ use crate::{
             ExitVariant, ResultBubbleState, SelectionBarController, aabb_distance_dip,
             collapse_overflow_actions, compute_overlay_layout_scaled, confirm_label_for,
             find_menu_action, loading_label_for, loading_pill_window_bounds, overlay_visual_aabb,
-            pinned_result_bubble, result_bubble_size_for, selection_bar_overlay,
-            work_area_max_bar_width,
+            pinned_card_session, pinned_result_bubble, result_bubble_size_for,
+            selection_bar_overlay_with_session, work_area_max_bar_width,
         },
         diagnostic_log_modal::{DiagnosticLogController, diagnostic_log_modal},
         extensions::{ExtensionListParams, extensions_page},
@@ -98,6 +98,7 @@ pub(crate) enum ToolbarEvent {
     Hide,
     Show(ActionBarState),
     Result(Box<ResultBubbleState>),
+    UiEnvelope(Box<mioclip_exec::ui::UiEnvelope>),
     InstallSnippet(String),
     OpenSettings(String),
 }
@@ -157,7 +158,8 @@ pub(crate) fn parse_toolbar_event(raw: &str) -> ToolbarEvent {
                     .zip(res.image_height)
                     .map(|(w, h)| (w as f32, h as f32)),
                 bubble_id: res.bubble_id,
-                window: res.window.normalized(),
+                window: res.window,
+                card: res.card,
                 work_area: res.work_area,
             }));
         }
@@ -184,6 +186,28 @@ pub(crate) fn result_bubble_frame_scaled(
     result_bubble_frame_scaled_for(state, bar_size, ui_scale, false)
 }
 
+pub(crate) fn clamp_bubble_origin(
+    mut win_x: f32,
+    mut win_y: f32,
+    total_w: f32,
+    total_h: f32,
+    work_area: Option<[f32; 4]>,
+) -> (f32, f32) {
+    if let Some([wl, wt, wr, wb]) = work_area {
+        let min_win_x = wl + 4.0 - BAR_PAD_X;
+        let max_win_x = wr - 4.0 - total_w + BAR_PAD_X;
+        if max_win_x >= min_win_x {
+            win_x = win_x.clamp(min_win_x, max_win_x);
+        }
+        let min_win_y = wt + 4.0 - BAR_PAD_TOP;
+        let max_win_y = wb - 4.0 - total_h + BAR_PAD_BOTTOM;
+        if max_win_y >= min_win_y {
+            win_y = win_y.clamp(min_win_y, max_win_y);
+        }
+    }
+    (win_x, win_y)
+}
+
 pub(crate) fn result_bubble_frame_scaled_for(
     state: &ResultBubbleState,
     bar_size: u8,
@@ -208,25 +232,14 @@ pub(crate) fn result_bubble_frame_scaled_for(
         );
     }
     let bar_h = BarMetrics::for_size_scaled(bar_size, ui_scale).bar_h;
-    let mut win_x = (state.x - (total_w as f64 / 2.0)).round() as f32;
+    let win_x = (state.x - (total_w as f64 / 2.0)).round() as f32;
     let anchor_y = if state.place == BarPlace::Above {
         state.y - (card_h - bar_h) as f64
     } else {
         state.y
     };
-    let mut win_y = (anchor_y - BAR_PAD_TOP as f64).round() as f32;
-    if let Some([wl, wt, wr, wb]) = state.work_area {
-        let min_win_x = wl + 4.0 - BAR_PAD_X;
-        let max_win_x = wr - 4.0 - total_w + BAR_PAD_X;
-        if max_win_x >= min_win_x {
-            win_x = win_x.clamp(min_win_x, max_win_x);
-        }
-        let min_win_y = wt + 4.0 - BAR_PAD_TOP;
-        let max_win_y = wb - 4.0 - total_h + BAR_PAD_BOTTOM;
-        if max_win_y >= min_win_y {
-            win_y = win_y.clamp(min_win_y, max_win_y);
-        }
-    }
+    let win_y = (anchor_y - BAR_PAD_TOP as f64).round() as f32;
+    let (win_x, win_y) = clamp_bubble_origin(win_x, win_y, total_w, total_h, state.work_area);
     (win_x, win_y, total_w, total_h)
 }
 
@@ -417,6 +430,11 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
 
     let bar_state = signal(ActionBarState::default());
     let result_state = signal(None::<ResultBubbleState>);
+    let active_card_session = crate::ui::card_view::CardSessionHandle::new(
+        mioclip_exec::ui::WindowId(0),
+        mioclip_exec::card::ResultCardDoc::default(),
+    );
+    let active_card_bubble_id: Stored<u64> = stored(0);
     let last_result = signal(None::<ResultBubbleState>);
     const MAX_DETACHED_WINDOWS: usize = 8;
     struct DetachedBubbleEntry {
@@ -424,7 +442,9 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
         bubble_id: u64,
         win: WindowRef,
         state_sig: Signal<ResultBubbleState>,
+        card_session: Option<crate::ui::card_view::CardSessionHandle>,
         always_on_top: Signal<bool>,
+        auto_dismiss: bool,
     }
     let pinned_seq: Stored<u64> = stored(0);
     let pinned_windows: Stored<Vec<DetachedBubbleEntry>> = stored(Vec::new());
@@ -1105,85 +1125,172 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
             }
         });
 
-        // Detach a result bubble into its own independent movable window (optionally always on top).
-        let open_detached_bubble: Rc<dyn Fn(ResultBubbleState, bool)> = {
+        // Detach a result bubble into its own independent movable window (optionally always on top
+        // or auto-dismissed on blur/Esc when `auto_dismiss` is true).
+        let open_detached_bubble: Rc<dyn Fn(ResultBubbleState, bool, bool)> = {
             let b_pin = backend.clone();
             let close_imm = close_selection_bar_immediate.clone();
+            let show_pin_settings = Rc::clone(&show_main);
             let owner_pin = owner;
-            Rc::new(move |res: ResultBubbleState, initial_on_top: bool| {
-                // If this streaming bubble_id already owns a detached window, update it in place.
-                if res.bubble_id != 0 {
-                    let existing = pinned_windows
-                        .try_with(|wins| {
-                            wins.iter()
-                                .find(|e| e.bubble_id == res.bubble_id)
-                                .map(|e| (e.state_sig, e.always_on_top, e.win.clone()))
-                        })
-                        .flatten();
-                    if let Some((st_sig, _top_sig, _wr)) = existing {
-                        let _ = st_sig.try_set(res);
-                        return;
-                    }
-                }
-
-                // Enforce safety cap on detached windows by recycling the oldest one.
-                let evicted: Vec<WindowRef> = pinned_windows
-                    .try_with(|wins| {
-                        let mut out = Vec::new();
-                        while wins.len() >= MAX_DETACHED_WINDOWS {
-                            out.push(wins.remove(0).win);
+            Rc::new(
+                move |res: ResultBubbleState, initial_on_top: bool, auto_dismiss: bool| {
+                    // If this streaming bubble_id already owns a detached window, update it in place.
+                    if res.bubble_id != 0 {
+                        let existing = pinned_windows
+                            .try_with(|wins| {
+                                wins.iter().find(|e| e.bubble_id == res.bubble_id).map(|e| {
+                                    (
+                                        e.state_sig,
+                                        e.card_session.clone(),
+                                        e.always_on_top,
+                                        e.win.clone(),
+                                    )
+                                })
+                            })
+                            .flatten();
+                        if let Some((st_sig, sess_opt, top_sig, wr)) = existing {
+                            if let (Some(sess), Some(new_card)) = (sess_opt, res.card.clone()) {
+                                sess.replace_top_doc(new_card);
+                            }
+                            let _ = st_sig.try_set(res);
+                            if !top_sig.get_untracked() {
+                                wr.focus();
+                            }
+                            return;
                         }
-                        out
-                    })
-                    .unwrap_or_default();
-                for old_win in evicted {
-                    old_win.close();
-                }
+                    }
 
-                let pin_id = pinned_seq
-                    .try_with(|s| {
-                        *s += 1;
-                        *s
-                    })
-                    .unwrap_or(1);
-                let bubble_id_for_entry = res.bubble_id;
-                let (cur_bar_size, cur_ui_scale) = snapshot.with_untracked(|s| {
-                    (
-                        s.bar_size,
-                        mioclip_runtime::settings::UiScale::factor_for_u8(s.ui_scale),
-                    )
-                });
-                let (wx, wy, tw, th) =
-                    result_bubble_frame_scaled_for(&res, cur_bar_size, cur_ui_scale, true);
-                let (cw, ch) = result_bubble_size_for(&res, true);
+                    // Only keep one unpinned transient movable popup open at a time.
+                    if auto_dismiss {
+                        let stale: Vec<WindowRef> = pinned_windows
+                            .try_with(|wins| {
+                                let mut out = Vec::new();
+                                let mut i = 0;
+                                while i < wins.len() {
+                                    if wins[i].auto_dismiss
+                                        && !wins[i].always_on_top.get_untracked()
+                                    {
+                                        out.push(wins.remove(i).win);
+                                    } else {
+                                        i += 1;
+                                    }
+                                }
+                                out
+                            })
+                            .unwrap_or_default();
+                        for old_win in stale {
+                            old_win.close();
+                        }
+                    }
 
-                // Close the transient selection bar immediately so new selections stay unobstructed.
-                close_imm();
-                b_pin.dismiss();
+                    // Enforce safety cap on detached windows by recycling the oldest one.
+                    let evicted: Vec<WindowRef> = pinned_windows
+                        .try_with(|wins| {
+                            let mut out = Vec::new();
+                            while wins.len() >= MAX_DETACHED_WINDOWS {
+                                out.push(wins.remove(0).win);
+                            }
+                            out
+                        })
+                        .unwrap_or_default();
+                    for old_win in evicted {
+                        old_win.close();
+                    }
 
-                let mut pin_attrs = WindowAttributes::for_kind(WindowKind::Panel);
-                pin_attrs.transparent = Some(true);
-                pin_attrs.shadow = Some(false);
-                pin_attrs.frame = Some(WindowFrameStyle::None);
-                pin_attrs.backdrop = Some(Backdrop::None);
-                pin_attrs.level = Some(if initial_on_top {
-                    WindowLevel::Floating
-                } else {
-                    WindowLevel::Normal
-                });
-                pin_attrs.taskbar = Some(!initial_on_top);
-                pin_attrs.activate = Some(false);
-                pin_attrs.focusable = Some(true);
-                pin_attrs.movable = Some(true);
-                pin_attrs.resizable = Some(false);
+                    let pin_id = pinned_seq
+                        .try_with(|s| {
+                            *s += 1;
+                            *s
+                        })
+                        .unwrap_or(1);
+                    let bubble_id_for_entry = res.bubble_id;
+                    let (cur_bar_size, cur_ui_scale) = snapshot.with_untracked(|s| {
+                        (
+                            s.bar_size,
+                            mioclip_runtime::settings::UiScale::factor_for_u8(s.ui_scale),
+                        )
+                    });
+                    let is_resizable = res.window.is_resizable();
+                    let (mut wx, mut wy, mut tw, mut th) =
+                        result_bubble_frame_scaled_for(&res, cur_bar_size, cur_ui_scale, true);
+                    let remember_pos_key = res.window.remember_position_key().map(str::to_owned);
+                    if let Some(pos_key) = remember_pos_key.as_deref()
+                        && let Some(saved) =
+                            b_pin.remembered_window_bounds(bubble_id_for_entry, pos_key)
+                    {
+                        if is_resizable {
+                            let min_w =
+                                res.window.min_width.unwrap_or(300) as f32 + BAR_PAD_X * 2.0;
+                            let min_h = res.window.min_height.unwrap_or(200) as f32
+                                + BAR_PAD_TOP
+                                + BAR_PAD_BOTTOM;
+                            if let Some(sw) = saved.w {
+                                tw = sw.max(min_w).clamp(min_w, 1280.0);
+                            }
+                            if let Some(sh) = saved.h {
+                                th = sh.max(min_h).clamp(min_h, 1080.0);
+                            }
+                        }
+                        (wx, wy) = clamp_bubble_origin(
+                            (saved.x - BAR_PAD_X).round(),
+                            (saved.y - BAR_PAD_TOP).round(),
+                            tw,
+                            th,
+                            res.work_area,
+                        );
+                    }
+                    let (cw, ch) = result_bubble_size_for(&res, true);
 
-                let state_sig_entry = owner_pin.run(|| signal(res.clone()));
-                let always_on_top_sig = owner_pin.run(|| signal(initial_on_top));
+                    // Close the transient selection bar immediately so new selections stay unobstructed.
+                    close_imm();
+                    b_pin.dismiss_bar_keep_stream(bubble_id_for_entry);
 
-                let b_copy = b_pin.clone();
-                let b_paste = b_pin.clone();
-                let trim_pin_close = schedule_idle_trim.clone();
-                let opened = owner_pin.run(|| {
+                    let mut pin_attrs = WindowAttributes::for_kind(WindowKind::Panel);
+                    pin_attrs.transparent = Some(true);
+                    pin_attrs.shadow = Some(false);
+                    pin_attrs.frame = Some(WindowFrameStyle::None);
+                    pin_attrs.backdrop = Some(Backdrop::None);
+                    // Open detached windows at Floating first so OS foreground-lock never spawns a
+                    // non-topmost window behind the active app; non-pinned detached windows drop back
+                    // to Normal right after initial presentation, while transient movable popups stay
+                    // floating and auto-close on blur / Esc.
+                    pin_attrs.level = Some(WindowLevel::Floating);
+                    pin_attrs.taskbar = Some(!initial_on_top && !auto_dismiss);
+                    pin_attrs.activate = Some(!initial_on_top);
+                    pin_attrs.close_on_blur = Some(auto_dismiss);
+                    // Card sessions handle Escape via the 7-level priority chain (Confirm -> ViewStack pop -> close).
+                    pin_attrs.close_on_escape = Some(auto_dismiss && res.card.is_none());
+                    pin_attrs.focusable = Some(true);
+                    pin_attrs.movable = Some(res.window.movable.unwrap_or(true));
+                    pin_attrs.resizable = Some(is_resizable);
+                    if is_resizable {
+                        let min_w = res.window.min_width.unwrap_or(300) as f32 + BAR_PAD_X * 2.0;
+                        let min_h = res.window.min_height.unwrap_or(200) as f32
+                            + BAR_PAD_TOP
+                            + BAR_PAD_BOTTOM;
+                        pin_attrs.min_size = Some(Some(size(px(min_w), px(min_h))));
+                    }
+
+                    let state_sig_entry = owner_pin.run(|| signal(res.clone()));
+                    let card_session_entry = res.card.clone().map(|card_init| {
+                        owner_pin.run(|| {
+                            crate::ui::card_view::CardSessionHandle::new(
+                                mioclip_exec::ui::WindowId(bubble_id_for_entry),
+                                card_init,
+                            )
+                        })
+                    });
+                    let card_session_for_content = card_session_entry.clone();
+                    let always_on_top_sig = owner_pin.run(|| signal(initial_on_top));
+
+                    let b_copy = b_pin.clone();
+                    let b_paste = b_pin.clone();
+                    let b_close_stream = b_pin.clone();
+                    let b_save_pos = b_pin.clone();
+                    let remember_pos_key_c = remember_pos_key.clone();
+                    let show_pin_st = Rc::clone(&show_pin_settings);
+                    let trim_pin_close = schedule_idle_trim.clone();
+                    let opened = owner_pin.run(|| {
                     open_window(
                         app_window()
                             .id(format!("pinned-result-{pin_id}"))
@@ -1194,6 +1301,9 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
                             .attributes(pin_attrs)
                             .on_open_change(move |ev| {
                                 if !ev.open {
+                                    if bubble_id_for_entry != 0 {
+                                        b_close_stream.cancel_card_stream(bubble_id_for_entry);
+                                    }
                                     let became_empty = pinned_windows
                                         .try_with(|wins| {
                                             wins.retain(|e| e.pin_id != pin_id);
@@ -1206,6 +1316,21 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
                                 }
                             })
                             .content(move || {
+                                if let Some(pos_key) = remember_pos_key_c.clone() {
+                                    let b_sp_bounds = b_save_pos.clone();
+                                    current_window().on_bounds_change(move |bounds| {
+                                        b_sp_bounds.save_remembered_window_bounds(
+                                            bubble_id_for_entry,
+                                            &pos_key,
+                                            crate::backend::RememberedWindowBounds {
+                                                x: bounds.origin.x.0 + BAR_PAD_X,
+                                                y: bounds.origin.y.0 + BAR_PAD_TOP,
+                                                w: is_resizable.then_some(bounds.size.width.0),
+                                                h: is_resizable.then_some(bounds.size.height.0),
+                                            },
+                                        );
+                                    });
+                                }
                                 let feedback = signal(None::<SharedString>);
                                 let fb_gen = stored(0_u64);
                                 let flash = move |msg: SharedString| {
@@ -1247,12 +1372,21 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
                                         .flatten();
                                     if let Some(w) = wr {
                                         let mut attrs = WindowAttributes::default();
-                                        attrs.level = Some(if next {
-                                            WindowLevel::Floating
+                                        if auto_dismiss {
+                                            attrs.level = Some(WindowLevel::Floating);
+                                            attrs.taskbar = Some(false);
+                                            attrs.close_on_blur = Some(!next);
+                                            attrs.close_on_escape = Some(!next);
                                         } else {
-                                            WindowLevel::Normal
-                                        });
-                                        attrs.taskbar = Some(!next);
+                                            attrs.level = Some(if next {
+                                                WindowLevel::Floating
+                                            } else {
+                                                WindowLevel::Normal
+                                            });
+                                            attrs.taskbar = Some(!next);
+                                            attrs.close_on_blur = Some(false);
+                                            attrs.close_on_escape = Some(false);
+                                        }
                                         w.set(attrs);
                                     }
                                     flash(t_owned(if next { "已置顶" } else { "已取消置顶" }));
@@ -1260,26 +1394,95 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
 
                                 let b_cp = b_copy.clone();
                                 let b_ps = b_paste.clone();
-                                let inner_el: AnyElement = dynamic(move || {
-                                    let cur_res = state_sig_entry.get();
-                                    let b_cp_d = b_cp.clone();
-                                    let b_ps_d = b_ps.clone();
-                                    pinned_result_bubble(
-                                        cur_res,
+                                let b_ev = b_copy.clone();
+                                let b_sp = b_copy.clone();
+                                let b_au = b_copy.clone();
+                                let b_ur = b_copy.clone();
+                                let b_st = b_copy.clone();
+                                let show_st = Rc::clone(&show_pin_st);
+                                let bubble_id_pin = bubble_id_for_entry;
+                                let inner_el: AnyElement = if let Some(pinned_session) = card_session_for_content.clone() {
+                                    let b_card_cp = b_cp.clone();
+                                    let b_card_ps = b_ps.clone();
+                                    let sess_for_ev = pinned_session.clone();
+                                    let sess_for_ev_v = pinned_session.clone();
+                                    let b_ev_v = b_ev.clone();
+                                    let card_cbs = crate::ui::card_view::CardCallbacks {
+                                        on_copy: Rc::new(move |txt| {
+                                            if b_card_cp.copy_text(&txt) {
+                                                flash(t_owned("已复制"));
+                                            }
+                                        }),
+                                        on_paste: Rc::new(move |txt| {
+                                            if b_card_ps.paste_text(&txt) {
+                                                flash(t_owned("已粘贴"));
+                                            }
+                                        }),
+                                        on_speak: Rc::new(move |txt, lang| {
+                                            let _ = b_sp.speak_text(&txt, lang.as_deref());
+                                        }),
+                                        on_audio: Rc::new(move |url| {
+                                            let _ = b_au.play_audio_url(&url);
+                                        }),
+                                        on_open_url: Rc::new(move |url| {
+                                            let _ = b_ur.open_external_url(&url);
+                                        }),
+                                        on_open_settings: Rc::new(move || {
+                                            if let Some(ext_id) = b_st.card_extension_id(bubble_id_pin) {
+                                                tab.set(1);
+                                                show_st();
+                                                open_ext_settings.set(Some(ext_id));
+                                            }
+                                        }),
+                                        on_detach: Rc::new(|| {}),
+                                        on_pin: Rc::new(toggle_top),
+                                        on_close: Rc::new(close_self),
+                                        on_event: Rc::new(move |_ev| {
+                                            let _ = &sess_for_ev;
+                                            let _ = &b_ev;
+                                        }),
+                                        on_event_for_view: Rc::new(move |vid, view_gen, source_key, ev| {
+                                            let rx = b_ev_v.dispatch_card_event(
+                                                bubble_id_pin,
+                                                vid,
+                                                view_gen,
+                                                source_key,
+                                                ev,
+                                            );
+                                            let s_rx = sess_for_ev_v.clone();
+                                            spawn(async move {
+                                                while let Ok(msg) = rx.recv().await {
+                                                    match msg {
+                                                        crate::backend::CardStreamEvent::Envelope(env) => {
+                                                            s_rx.apply_envelope(*env);
+                                                        }
+                                                        crate::backend::CardStreamEvent::Error(err) => {
+                                                            flash(SharedString::from(err));
+                                                        }
+                                                        crate::backend::CardStreamEvent::Done => break,
+                                                    }
+                                                }
+                                            });
+                                        }),
+                                    };
+                                    pinned_card_session(
+                                        state_sig_entry.get_untracked(),
                                         feedback,
                                         always_on_top_sig,
                                         toggle_top,
+                                        pinned_session,
+                                        card_cbs,
                                         move |payload| {
                                             let ok = match payload {
                                                 crate::ui::action_bar::ResultCopyPayload::Text(txt) => {
-                                                    b_cp_d.copy_text(&txt)
+                                                    b_cp.copy_text(&txt)
                                                 }
                                                 crate::ui::action_bar::ResultCopyPayload::Image {
                                                     svg,
                                                     data_uri,
                                                     file_path,
                                                     size,
-                                                } => b_cp_d.copy_image(
+                                                } => b_cp.copy_image(
                                                     svg.as_deref(),
                                                     data_uri.as_deref(),
                                                     file_path.as_deref(),
@@ -1291,15 +1494,55 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
                                             }
                                         },
                                         move |txt| {
-                                            if b_ps_d.paste_text(&txt) {
+                                            if b_ps.paste_text(&txt) {
                                                 flash(t_owned("已粘贴"));
                                             }
                                         },
                                         close_self,
                                     )
                                     .into_element()
-                                })
-                                .into_element();
+                                } else {
+                                    dynamic(move || {
+                                        let cur_res = state_sig_entry.get();
+                                        let b_cp_d = b_cp.clone();
+                                        let b_ps_d = b_ps.clone();
+                                        pinned_result_bubble(
+                                            cur_res,
+                                            feedback,
+                                            always_on_top_sig,
+                                            toggle_top,
+                                            move |payload| {
+                                                let ok = match payload {
+                                                    crate::ui::action_bar::ResultCopyPayload::Text(txt) => {
+                                                        b_cp_d.copy_text(&txt)
+                                                    }
+                                                    crate::ui::action_bar::ResultCopyPayload::Image {
+                                                        svg,
+                                                        data_uri,
+                                                        file_path,
+                                                        size,
+                                                    } => b_cp_d.copy_image(
+                                                        svg.as_deref(),
+                                                        data_uri.as_deref(),
+                                                        file_path.as_deref(),
+                                                        size,
+                                                    ),
+                                                };
+                                                if ok {
+                                                    flash(t_owned("已复制"));
+                                                }
+                                            },
+                                            move |txt| {
+                                                if b_ps_d.paste_text(&txt) {
+                                                    flash(t_owned("已粘贴"));
+                                                }
+                                            },
+                                            close_self,
+                                        )
+                                        .into_element()
+                                    })
+                                    .into_element()
+                                };
                                 let inner: AnyElement = if (cur_ui_scale - 1.0).abs() < 0.001 {
                                     inner_el
                                 } else {
@@ -1328,22 +1571,41 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
                             }),
                     )
                 });
-                if let Some(wr) = opened {
-                    let _ = pinned_windows.try_with(|wins| {
-                        wins.push(DetachedBubbleEntry {
-                            pin_id,
-                            bubble_id: bubble_id_for_entry,
-                            win: wr,
-                            state_sig: state_sig_entry,
-                            always_on_top: always_on_top_sig,
+                    if let Some(wr) = opened {
+                        if !initial_on_top {
+                            wr.focus();
+                            if !auto_dismiss {
+                                let wr_norm = wr.clone();
+                                owner_pin.run(|| {
+                                    spawn(async move {
+                                        timer(Duration::from_millis(60)).await;
+                                        if !always_on_top_sig.get_untracked() {
+                                            let mut attrs = WindowAttributes::default();
+                                            attrs.level = Some(WindowLevel::Normal);
+                                            wr_norm.set(attrs);
+                                        }
+                                    });
+                                });
+                            }
+                        }
+                        let _ = pinned_windows.try_with(|wins| {
+                            wins.push(DetachedBubbleEntry {
+                                pin_id,
+                                bubble_id: bubble_id_for_entry,
+                                win: wr,
+                                state_sig: state_sig_entry,
+                                card_session: card_session_entry,
+                                always_on_top: always_on_top_sig,
+                                auto_dismiss,
+                            });
                         });
-                    });
-                }
-            })
+                    }
+                },
+            )
         };
         let pin_result_bubble: Rc<dyn Fn(ResultBubbleState)> = {
             let open_det = Rc::clone(&open_detached_bubble);
-            Rc::new(move |res: ResultBubbleState| open_det(res, true))
+            Rc::new(move |res: ResultBubbleState| open_det(res, true, false))
         };
 
         // Selection bar native event pump + dynamic overlay window lifecycle
@@ -1454,6 +1716,26 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
                             overlay_visual_aabb(&layout),
                         )
                     }
+                    ToolbarEvent::UiEnvelope(env) => {
+                        let bubble_id = env.window_id.0;
+                        let cur_id = active_card_bubble_id.try_with(|v| *v).unwrap_or(0);
+                        if cur_id == bubble_id && bubble_id != 0 {
+                            active_card_session.apply_envelope((*env).clone());
+                        }
+                        if bubble_id != 0 {
+                            let target_sess = pinned_windows
+                                .try_with(|wins| {
+                                    wins.iter()
+                                        .find(|e| e.bubble_id == bubble_id)
+                                        .and_then(|e| e.card_session.clone())
+                                })
+                                .flatten();
+                            if let Some(sess) = target_sess {
+                                sess.apply_envelope(*env);
+                            }
+                        }
+                        return;
+                    }
                     ToolbarEvent::Result(res_box) => {
                         let res = *res_box;
                         let _ = exiting_confirm_rev.try_with(|r| *r = None);
@@ -1463,7 +1745,8 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
                             && (!res.text.trim().is_empty()
                                 || res.image_svg.is_some()
                                 || res.image_data_uri.is_some()
-                                || res.image_file_path.is_some())
+                                || res.image_file_path.is_some()
+                                || res.card.is_some())
                         {
                             let _ = last_result.try_set(Some(res.clone()));
                         }
@@ -1471,9 +1754,22 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
                             && pinned_windows
                                 .try_with(|wins| wins.iter().any(|e| e.bubble_id == res.bubble_id))
                                 .unwrap_or(false);
-                        if res.ok && (res.window.should_detach() || owned_by_detached) {
-                            detach_fn(res.clone(), res.window.is_always_on_top());
+                        if res.ok && (res.window.uses_panel_window() || owned_by_detached) {
+                            detach_fn(
+                                res.clone(),
+                                res.window.is_always_on_top(),
+                                res.window.is_close_on_blur(),
+                            );
                             return;
+                        }
+                        if let Some(card_doc) = &res.card {
+                            let _ = active_card_bubble_id.try_with(|v| *v = res.bubble_id);
+                            active_card_session.reset_for_window(
+                                mioclip_exec::ui::WindowId(res.bubble_id),
+                                card_doc.clone(),
+                            );
+                        } else {
+                            let _ = active_card_bubble_id.try_with(|v| *v = 0);
                         }
                         let already_showing_result =
                             result_state.with_untracked(|cur| cur.is_some());
@@ -1577,7 +1873,11 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
                     let ref_in = ref_act.clone();
                     let owner_act = owner;
                     let pin_for_win = Rc::clone(&pin_fn);
+                    let detach_for_win = Rc::clone(&detach_fn);
+                    let show_ov_for_win = Rc::clone(&show_main_ev);
+                    let dismiss_ov_for_win = Rc::clone(&dismiss_fn);
 
+                    let active_sess_win = active_card_session.clone();
                     let opened = owner.run(|| {
                         open_window(
                             app_window()
@@ -1619,9 +1919,119 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
                                     let ctrl_res_dim = ctrl_done.clone();
                                     let stop_res_dim = stop_in.clone();
                                     let pin_cb = Rc::clone(&pin_for_win);
-                                    selection_bar_overlay(
+                                    let detach_ov = Rc::clone(&detach_for_win);
+                                    let pin_ov = Rc::clone(&pin_cb);
+                                    let b_ov_close = b_click.clone();
+                                    let close_ov = close_in.clone();
+                                    let stop_ov = stop_in.clone();
+                                    let b_ov_cp = b_click.clone();
+                                    let b_ov_ps = b_click.clone();
+                                    let b_ov_sp = b_click.clone();
+                                    let b_ov_au = b_click.clone();
+                                    let b_ov_ur = b_click.clone();
+                                    let b_ov_st = b_click.clone();
+                                    let b_ov_ev = b_click.clone();
+                                    let show_ov_st = Rc::clone(&show_ov_for_win);
+                                    let close_ov_st = close_in.clone();
+                                    let dismiss_ov_st = Rc::clone(&dismiss_ov_for_win);
+                                    let active_sess_det = active_sess_win.clone();
+                                    let active_sess_pin = active_sess_win.clone();
+                                    let active_sess_ev = active_sess_win.clone();
+                                    let active_sess_ov = active_sess_win.clone();
+                                    let b_ov_ev_v = b_ov_ev.clone();
+                                    let ov_card_cbs = crate::ui::card_view::CardCallbacks {
+                                        on_copy: Rc::new(move |txt| {
+                                            let _ = b_ov_cp.copy_text(&txt);
+                                        }),
+                                        on_paste: Rc::new(move |txt| {
+                                            let _ = b_ov_ps.paste_text(&txt);
+                                        }),
+                                        on_speak: Rc::new(move |txt, lang| {
+                                            let _ = b_ov_sp.speak_text(&txt, lang.as_deref());
+                                        }),
+                                        on_audio: Rc::new(move |url| {
+                                            let _ = b_ov_au.play_audio_url(&url);
+                                        }),
+                                        on_open_url: Rc::new(move |url| {
+                                            let _ = b_ov_ur.open_external_url(&url);
+                                        }),
+                                        on_open_settings: Rc::new(move || {
+                                            let bid = result_state
+                                                .get_untracked()
+                                                .map(|r| r.bubble_id)
+                                                .unwrap_or(0);
+                                            if bid != 0
+                                                && let Some(ext_id) = b_ov_st.card_extension_id(bid)
+                                            {
+                                                close_ov_st();
+                                                dismiss_ov_st();
+                                                tab.set(1);
+                                                show_ov_st();
+                                                open_ext_settings.set(Some(ext_id));
+                                            }
+                                        }),
+                                        on_detach: Rc::new(move || {
+                                            if let Some(mut snap) = result_state.get_untracked() {
+                                                snap.card = Some(active_sess_det.top_doc_snapshot());
+                                                detach_ov(snap, false, false);
+                                            }
+                                        }),
+                                        on_pin: Rc::new(move || {
+                                            if let Some(mut snap) = result_state.get_untracked() {
+                                                snap.card = Some(active_sess_pin.top_doc_snapshot());
+                                                pin_ov(snap);
+                                            }
+                                        }),
+                                        on_close: Rc::new(move || {
+                                            b_ov_close.dismiss();
+                                            stop_ov();
+                                            close_ov();
+                                        }),
+                                        on_event: Rc::new(|_| {}),
+                                        on_event_for_view: Rc::new({
+                                            let b_ev_v = b_ov_ev_v.clone();
+                                            let sess_v = active_sess_ev.clone();
+                                            move |vid, view_gen, source_key, ev| {
+                                                let bid = result_state
+                                                    .get_untracked()
+                                                    .map(|r| r.bubble_id)
+                                                    .unwrap_or(0);
+                                                if bid == 0 {
+                                                    return;
+                                                }
+                                                let rx = b_ev_v.dispatch_card_event(
+                                                    bid,
+                                                    vid,
+                                                    view_gen,
+                                                    source_key,
+                                                    ev,
+                                                );
+                                                let s_rx = sess_v.clone();
+                                                spawn(async move {
+                                                    while let Ok(msg) = rx.recv().await {
+                                                        let cur_bid = active_card_bubble_id
+                                                            .try_with(|v| *v)
+                                                            .unwrap_or(0);
+                                                        if cur_bid != bid {
+                                                            break;
+                                                        }
+                                                        match msg {
+                                                            crate::backend::CardStreamEvent::Envelope(env) => {
+                                                                s_rx.apply_envelope(*env);
+                                                            }
+                                                            crate::backend::CardStreamEvent::Error(_) => {}
+                                                            crate::backend::CardStreamEvent::Done => break,
+                                                        }
+                                                    }
+                                                });
+                                            }
+                                        }),
+                                    };
+                                    selection_bar_overlay_with_session(
                                         bar_state,
                                         result_state,
+                                        Some(active_sess_ov),
+                                        Some(ov_card_cbs),
                                         open_path,
                                         loading_pill_active,
                                         ctrl_content.clone(),
@@ -2130,14 +2540,21 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
 
         let b_pump = backend.clone();
         let handle_pump = handle_toolbar_event.clone();
+        let apply_env_pump = Rc::clone(&apply_toolbar_event);
         spawn(async move {
             let initial = b_pump.poll();
             if !initial.is_empty() {
                 handle_pump(initial);
             }
+            while let Some(env) = b_pump.take_next_ui_envelope() {
+                apply_env_pump(ToolbarEvent::UiEnvelope(Box::new(env)));
+            }
             while let Ok(raw) = b_pump.wait_event().await {
                 if !raw.is_empty() {
                     handle_pump(raw);
+                }
+                while let Some(env) = b_pump.take_next_ui_envelope() {
+                    apply_env_pump(ToolbarEvent::UiEnvelope(Box::new(env)));
                 }
             }
             drop(handle_pump);
@@ -2824,5 +3241,18 @@ mod tests {
             parse_toolbar_event(raw_settings),
             ToolbarEvent::OpenSettings("com.demo.ext".into())
         );
+    }
+
+    #[test]
+    fn clamp_bubble_origin_keeps_window_inside_work_area() {
+        let wa = Some([0.0, 0.0, 1920.0, 1080.0]);
+        let (ix, iy) =
+            clamp_bubble_origin(400.0 - BAR_PAD_X, 300.0 - BAR_PAD_TOP, 440.0, 320.0, wa);
+        assert_eq!((ix + BAR_PAD_X).round(), 400.0);
+        assert_eq!((iy + BAR_PAD_TOP).round(), 300.0);
+
+        let (ox, oy) = clamp_bubble_origin(5000.0, -500.0, 440.0, 320.0, wa);
+        assert!(ox + 440.0 - BAR_PAD_X <= 1920.0);
+        assert!(oy + BAR_PAD_TOP >= 0.0);
     }
 }

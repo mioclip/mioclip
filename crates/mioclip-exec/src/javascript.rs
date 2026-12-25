@@ -402,6 +402,7 @@ pub(super) struct JsOutcome {
     pub show_preview: bool,
     pub show_window: crate::BubbleWindowOpts,
     pub show_image: Option<crate::ImagePayload>,
+    pub show_card: Option<crate::card::ResultCardDoc>,
     pub show_settings: bool,
     pub failure_status: bool,
 }
@@ -411,8 +412,78 @@ fn parse_window_opts(raw: &str) -> crate::BubbleWindowOpts {
         return crate::BubbleWindowOpts::default();
     }
     serde_json::from_str::<crate::BubbleWindowOpts>(raw)
-        .map(crate::BubbleWindowOpts::normalized)
+        .map(crate::BubbleWindowOpts::sanitized)
         .unwrap_or_default()
+}
+
+/// Runs a non-module JS script with a declarative UI event injected at `mioclip.input.uiEvent`.
+pub fn run_card_event(
+    source: &ScriptSource,
+    base: Option<&Path>,
+    identifier: Option<&str>,
+    event: &crate::card::CardEventPayload,
+    inv: &Invocation<'_>,
+) -> Result<crate::Effect, ExecError> {
+    let raw_script = match source {
+        ScriptSource::Inline(code) => code.clone(),
+        ScriptSource::File(file_name) => {
+            let Some(base_dir) = base else {
+                return Err(ExecError::MissingBase);
+            };
+            let file_path = Path::new(file_name);
+            if file_path.is_absolute()
+                || file_path
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                return Err(ExecError::InvalidScriptPath(file_name.clone()));
+            }
+            let path = base_dir.join(file_name);
+            if !path.is_file() {
+                return Err(ExecError::MissingScript {
+                    name: file_name.clone(),
+                });
+            }
+            std::fs::read_to_string(&path).map_err(|e| ExecError::Io(e.to_string()))?
+        }
+    };
+    let ev_json = serde_json::to_string(event).unwrap_or_else(|_| "null".into());
+    let wrapped = format!(
+        "globalThis.mioclip.input.uiEvent = {ev_json};\nglobalThis.popclip.input.uiEvent = globalThis.mioclip.input.uiEvent;\n{raw_script}"
+    );
+    let outcome = run_outcome(&ScriptSource::Inline(wrapped), base, identifier, inv)?;
+    if outcome.show_settings {
+        return Ok(crate::Effect::ShowSettings);
+    }
+    if outcome.failure_status {
+        return Ok(crate::Effect::ShowStatus { ok: false });
+    }
+    if let Some(doc) = outcome.show_card {
+        return Ok(crate::Effect::ShowCard(Box::new(doc)));
+    }
+    if let Some(img) = outcome.show_image {
+        return Ok(crate::Effect::ShowImage {
+            svg: img.svg,
+            data_uri: img.data_uri,
+            file_path: img.file_path,
+            caption: img.caption,
+            width: img.width,
+            height: img.height,
+            window: img.window,
+        });
+    }
+    if outcome.explicit_show {
+        return Ok(outcome
+            .text
+            .map_or(crate::Effect::None, |text| crate::Effect::ShowResult {
+                text,
+                pastable: outcome.show_preview && inv.can_paste,
+                large: outcome.show_large,
+                preview: outcome.show_preview,
+                window: outcome.show_window,
+            }));
+    }
+    Ok(crate::Effect::None)
 }
 
 fn clean_path_candidate(raw: &str) -> &str {
@@ -800,6 +871,8 @@ pub(super) fn run_outcome(
     let show_window: Rc<RefCell<crate::BubbleWindowOpts>> =
         Rc::new(RefCell::new(crate::BubbleWindowOpts::default()));
     let show_image: Rc<RefCell<Option<crate::ImagePayload>>> = Rc::new(RefCell::new(None));
+    let offline_ui_model: Rc<RefCell<Option<crate::ui::UiModel>>> = Rc::new(RefCell::new(None));
+    let live_ui_emitted: Rc<RefCell<bool>> = Rc::new(RefCell::new(false));
     let show_settings: Rc<RefCell<bool>> = Rc::new(RefCell::new(false));
     let explicit_failure: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
 
@@ -1373,6 +1446,135 @@ pub(super) fn run_outcome(
             .set("__mioclip_native_fetch_stream", fetch_stream_fn)
             .map_err(|e| ExecError::JavaScript(e.to_string()))?;
 
+        // 7a2. Native concurrent fetchAll (max 8 concurrent HTTP requests)
+        let fetch_all_fn = Function::new(
+            ctx.clone(),
+            move |reqs_json: String, on_result: Function| -> String {
+                #[derive(serde::Deserialize)]
+                struct BatchReq {
+                    url: String,
+                    #[serde(default)]
+                    method: Option<String>,
+                    #[serde(default)]
+                    headers: Option<std::collections::HashMap<String, String>>,
+                    #[serde(default)]
+                    body: Option<String>,
+                    #[serde(default)]
+                    timeout: Option<u64>,
+                }
+                let reqs: Vec<BatchReq> = match serde_json::from_str(&reqs_json) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return serde_json::json!([{ "ok": false, "status": 0, "statusText": "", "body": "", "error": e.to_string() }]).to_string();
+                    }
+                };
+                if reqs.is_empty() {
+                    return "[]".into();
+                }
+                let capped = reqs.into_iter().take(8).collect::<Vec<_>>();
+                let total = capped.len();
+                let (tx, rx) = std::sync::mpsc::channel::<(usize, serde_json::Value)>();
+                let mut handles = Vec::with_capacity(total);
+                for (idx, req) in capped.into_iter().enumerate() {
+                    let tx_i = tx.clone();
+                    handles.push(std::thread::spawn(move || {
+                        let timeout_ms = req.timeout.unwrap_or(15_000).clamp(500, 30_000);
+                        let agent = ureq::Agent::config_builder()
+                            .timeout_global(Some(std::time::Duration::from_millis(timeout_ms)))
+                            .http_status_as_error(false)
+                            .build()
+                            .new_agent();
+                        let method = req
+                            .method
+                            .as_deref()
+                            .unwrap_or("GET")
+                            .to_ascii_uppercase();
+                        let headers = req.headers.unwrap_or_default();
+                        let body = req.body;
+                        let resp_val = match method.as_str() {
+                            "POST" | "PUT" | "PATCH" => {
+                                let mut b = match method.as_str() {
+                                    "PUT" => agent.put(&req.url),
+                                    "PATCH" => agent.patch(&req.url),
+                                    _ => agent.post(&req.url),
+                                };
+                                for (k, v) in &headers {
+                                    b = b.header(k.as_str(), v.as_str());
+                                }
+                                match b.send(body.as_deref().unwrap_or("")) {
+                                    Ok(mut r) => {
+                                        let status = r.status().as_u16();
+                                        let ok = (200..300).contains(&status);
+                                        let text = r.body_mut().read_to_string().unwrap_or_default();
+                                        serde_json::json!({ "status": status, "statusText": "", "ok": ok, "body": text })
+                                    }
+                                    Err(e) => {
+                                        serde_json::json!({ "status": 0, "statusText": "", "ok": false, "body": "", "error": e.to_string() })
+                                    }
+                                }
+                            }
+                            "DELETE" => {
+                                let mut b = agent.delete(&req.url);
+                                for (k, v) in &headers {
+                                    b = b.header(k.as_str(), v.as_str());
+                                }
+                                match b.call() {
+                                    Ok(mut r) => {
+                                        let status = r.status().as_u16();
+                                        let ok = (200..300).contains(&status);
+                                        let text = r.body_mut().read_to_string().unwrap_or_default();
+                                        serde_json::json!({ "status": status, "statusText": "", "ok": ok, "body": text })
+                                    }
+                                    Err(e) => {
+                                        serde_json::json!({ "status": 0, "statusText": "", "ok": false, "body": "", "error": e.to_string() })
+                                    }
+                                }
+                            }
+                            _ => {
+                                let mut b = agent.get(&req.url);
+                                for (k, v) in &headers {
+                                    b = b.header(k.as_str(), v.as_str());
+                                }
+                                match b.call() {
+                                    Ok(mut r) => {
+                                        let status = r.status().as_u16();
+                                        let ok = (200..300).contains(&status);
+                                        let text = r.body_mut().read_to_string().unwrap_or_default();
+                                        serde_json::json!({ "status": status, "statusText": "", "ok": ok, "body": text })
+                                    }
+                                    Err(e) => {
+                                        serde_json::json!({ "status": 0, "statusText": "", "ok": false, "body": "", "error": e.to_string() })
+                                    }
+                                }
+                            }
+                        };
+                        let _ = tx_i.send((idx, resp_val));
+                    }));
+                }
+                drop(tx);
+                let mut ordered = vec![serde_json::Value::Null; total];
+                for _ in 0..total {
+                    if crate::is_cancelled() {
+                        break;
+                    }
+                    let Ok((idx, val)) = rx.recv() else {
+                        break;
+                    };
+                    let val_str = val.to_string();
+                    ordered[idx] = val;
+                    let _ = on_result.call::<_, rquickjs::Value>((idx as i32, val_str));
+                }
+                for h in handles {
+                    let _ = h.join();
+                }
+                serde_json::Value::Array(ordered).to_string()
+            },
+        )
+        .map_err(|e| ExecError::JavaScript(e.to_string()))?;
+        globals
+            .set("__mioclip_native_fetch_all", fetch_all_fn)
+            .map_err(|e| ExecError::JavaScript(e.to_string()))?;
+
         // 7b. Native fs (minimal cross-platform UTF-8 text I/O)
         let fs_exists_fn = Function::new(ctx.clone(), |path: String| -> String {
             match crate::fs_ops::exists(&path) {
@@ -1416,9 +1618,11 @@ pub(super) fn run_outcome(
             .set("__mioclip_native_fs_append_text", fs_append_fn)
             .map_err(|e| ExecError::JavaScript(e.to_string()))?;
 
-        // 7c. Native storage (per-extension local KV cache with optional TTL)
+        // 7c. Native storage (per-extension local KV cache with optional TTL + syncable JSON store)
         type MemStorageMap = std::collections::BTreeMap<String, (serde_json::Value, Option<u64>)>;
-        let mem_storage: Rc<RefCell<MemStorageMap>> =
+        let mem_local: Rc<RefCell<MemStorageMap>> =
+            Rc::new(RefCell::new(std::collections::BTreeMap::new()));
+        let mem_sync: Rc<RefCell<MemStorageMap>> =
             Rc::new(RefCell::new(std::collections::BTreeMap::new()));
         let now_secs = || {
             std::time::SystemTime::now()
@@ -1426,15 +1630,35 @@ pub(super) fn run_outcome(
                 .unwrap_or_default()
                 .as_secs()
         };
-        let mem_get = Rc::clone(&mem_storage);
-        let st_get_fn = Function::new(ctx.clone(), move |key: String| -> String {
-            let res = if let Some((dir, ext_id)) = crate::current_storage_target() {
+        let storage_target = |scope: &str| {
+            if scope == "sync" {
+                crate::current_sync_storage_target()
+            } else {
+                crate::current_storage_target()
+            }
+        };
+        let mem_for = |scope: &str,
+                       local: &Rc<RefCell<MemStorageMap>>,
+                       sync: &Rc<RefCell<MemStorageMap>>| {
+            if scope == "sync" {
+                Rc::clone(sync)
+            } else {
+                Rc::clone(local)
+            }
+        };
+        let (ml_get, ms_get) = (Rc::clone(&mem_local), Rc::clone(&mem_sync));
+        let st_get_fn = Function::new(ctx.clone(), move |scope: String, key: String| -> String {
+            let res = if let Some((dir, ext_id)) = storage_target(&scope) {
                 crate::storage::get(&dir, &ext_id, &key)
             } else {
-                let mut map = mem_get.borrow_mut();
+                let target_mem = mem_for(&scope, &ml_get, &ms_get);
+                let mut map = target_mem.borrow_mut();
                 let now = now_secs();
                 map.retain(|_, (_, exp)| exp.is_none_or(|e| e > now));
-                Ok(map.get(&key).map(|(v, _)| v.clone()).unwrap_or(serde_json::Value::Null))
+                Ok(map
+                    .get(&key)
+                    .map(|(v, _)| v.clone())
+                    .unwrap_or(serde_json::Value::Null))
             };
             match res {
                 Ok(v) => serde_json::json!({ "ok": true, "value": v }).to_string(),
@@ -1442,23 +1666,48 @@ pub(super) fn run_outcome(
             }
         })
         .map_err(|e| ExecError::JavaScript(e.to_string()))?;
-        let mem_set = Rc::clone(&mem_storage);
+        let (ml_all, ms_all) = (Rc::clone(&mem_local), Rc::clone(&mem_sync));
+        let st_get_all_fn = Function::new(ctx.clone(), move |scope: String| -> String {
+            let res = if let Some((dir, ext_id)) = storage_target(&scope) {
+                crate::storage::get_all(&dir, &ext_id).map(serde_json::Value::Object)
+            } else {
+                let target_mem = mem_for(&scope, &ml_all, &ms_all);
+                let mut map = target_mem.borrow_mut();
+                let now = now_secs();
+                map.retain(|_, (_, exp)| exp.is_none_or(|e| e > now));
+                let mut obj = serde_json::Map::with_capacity(map.len());
+                for (k, (v, _)) in map.iter() {
+                    obj.insert(k.clone(), v.clone());
+                }
+                Ok(serde_json::Value::Object(obj))
+            };
+            match res {
+                Ok(v) => serde_json::json!({ "ok": true, "value": v }).to_string(),
+                Err(e) => serde_json::json!({ "ok": false, "error": e }).to_string(),
+            }
+        })
+        .map_err(|e| ExecError::JavaScript(e.to_string()))?;
+        let (ml_set, ms_set) = (Rc::clone(&mem_local), Rc::clone(&mem_sync));
         let st_set_fn = Function::new(
             ctx.clone(),
-            move |key: String, value_json: String, ttl_secs: f64| -> String {
+            move |scope: String, key: String, value_json: String, ttl_secs: f64| -> String {
                 let val: serde_json::Value = match serde_json::from_str(&value_json) {
                     Ok(v) => v,
-                    Err(e) => return serde_json::json!({ "ok": false, "error": e.to_string() }).to_string(),
+                    Err(e) => {
+                        return serde_json::json!({ "ok": false, "error": e.to_string() })
+                            .to_string();
+                    }
                 };
-                let ttl = if ttl_secs.is_finite() && ttl_secs >= 0.0 {
+                let ttl = if scope != "sync" && ttl_secs.is_finite() && ttl_secs >= 0.0 {
                     Some(ttl_secs.floor() as u64)
                 } else {
                     None
                 };
-                let res = if let Some((dir, ext_id)) = crate::current_storage_target() {
+                let res = if let Some((dir, ext_id)) = storage_target(&scope) {
                     crate::storage::set(&dir, &ext_id, &key, val, ttl)
                 } else {
-                    let mut map = mem_set.borrow_mut();
+                    let target_mem = mem_for(&scope, &ml_set, &ms_set);
+                    let mut map = target_mem.borrow_mut();
                     if ttl == Some(0) {
                         map.remove(&key);
                     } else {
@@ -1473,12 +1722,59 @@ pub(super) fn run_outcome(
             },
         )
         .map_err(|e| ExecError::JavaScript(e.to_string()))?;
-        let mem_rm = Rc::clone(&mem_storage);
-        let st_rm_fn = Function::new(ctx.clone(), move |key: String| -> String {
-            let res = if let Some((dir, ext_id)) = crate::current_storage_target() {
+        let (ml_sm, ms_sm) = (Rc::clone(&mem_local), Rc::clone(&mem_sync));
+        let st_set_many_fn = Function::new(
+            ctx.clone(),
+            move |scope: String, entries_json: String, ttl_secs: f64| -> String {
+                let entries: serde_json::Map<String, serde_json::Value> =
+                    match serde_json::from_str(&entries_json) {
+                        Ok(serde_json::Value::Object(m)) => m,
+                        Ok(_) => {
+                            return serde_json::json!({
+                                "ok": false,
+                                "error": "storage.set object argument must be a plain JSON object"
+                            })
+                            .to_string();
+                        }
+                        Err(e) => {
+                            return serde_json::json!({ "ok": false, "error": e.to_string() })
+                                .to_string();
+                        }
+                    };
+                let ttl = if scope != "sync" && ttl_secs.is_finite() && ttl_secs >= 0.0 {
+                    Some(ttl_secs.floor() as u64)
+                } else {
+                    None
+                };
+                let res = if let Some((dir, ext_id)) = storage_target(&scope) {
+                    crate::storage::set_many(&dir, &ext_id, &entries, ttl)
+                } else {
+                    let target_mem = mem_for(&scope, &ml_sm, &ms_sm);
+                    let mut map = target_mem.borrow_mut();
+                    let exp = ttl.map(|s| now_secs().saturating_add(s));
+                    for (k, v) in entries {
+                        if ttl == Some(0) {
+                            map.remove(&k);
+                        } else {
+                            map.insert(k, (v, exp));
+                        }
+                    }
+                    Ok(())
+                };
+                match res {
+                    Ok(()) => serde_json::json!({ "ok": true }).to_string(),
+                    Err(e) => serde_json::json!({ "ok": false, "error": e }).to_string(),
+                }
+            },
+        )
+        .map_err(|e| ExecError::JavaScript(e.to_string()))?;
+        let (ml_rm, ms_rm) = (Rc::clone(&mem_local), Rc::clone(&mem_sync));
+        let st_rm_fn = Function::new(ctx.clone(), move |scope: String, key: String| -> String {
+            let res = if let Some((dir, ext_id)) = storage_target(&scope) {
                 crate::storage::remove(&dir, &ext_id, &key)
             } else {
-                Ok(mem_rm.borrow_mut().remove(&key).is_some())
+                let target_mem = mem_for(&scope, &ml_rm, &ms_rm);
+                Ok(target_mem.borrow_mut().remove(&key).is_some())
             };
             match res {
                 Ok(v) => serde_json::json!({ "ok": true, "value": v }).to_string(),
@@ -1486,12 +1782,13 @@ pub(super) fn run_outcome(
             }
         })
         .map_err(|e| ExecError::JavaScript(e.to_string()))?;
-        let mem_clr = Rc::clone(&mem_storage);
-        let st_clr_fn = Function::new(ctx.clone(), move || -> String {
-            let res = if let Some((dir, ext_id)) = crate::current_storage_target() {
+        let (ml_clr, ms_clr) = (Rc::clone(&mem_local), Rc::clone(&mem_sync));
+        let st_clr_fn = Function::new(ctx.clone(), move |scope: String| -> String {
+            let res = if let Some((dir, ext_id)) = storage_target(&scope) {
                 crate::storage::clear(&dir, &ext_id)
             } else {
-                mem_clr.borrow_mut().clear();
+                let target_mem = mem_for(&scope, &ml_clr, &ms_clr);
+                target_mem.borrow_mut().clear();
                 Ok(())
             };
             match res {
@@ -1500,17 +1797,43 @@ pub(super) fn run_outcome(
             }
         })
         .map_err(|e| ExecError::JavaScript(e.to_string()))?;
+        let (ml_keys, ms_keys) = (Rc::clone(&mem_local), Rc::clone(&mem_sync));
+        let st_keys_fn = Function::new(ctx.clone(), move |scope: String| -> String {
+            let res = if let Some((dir, ext_id)) = storage_target(&scope) {
+                crate::storage::keys(&dir, &ext_id)
+            } else {
+                let target_mem = mem_for(&scope, &ml_keys, &ms_keys);
+                let mut map = target_mem.borrow_mut();
+                let now = now_secs();
+                map.retain(|_, (_, exp)| exp.is_none_or(|e| e > now));
+                Ok(map.keys().cloned().collect())
+            };
+            match res {
+                Ok(v) => serde_json::json!({ "ok": true, "value": v }).to_string(),
+                Err(e) => serde_json::json!({ "ok": false, "error": e }).to_string(),
+            }
+        })
+        .map_err(|e| ExecError::JavaScript(e.to_string()))?;
         globals
             .set("__mioclip_native_storage_get", st_get_fn)
             .map_err(|e| ExecError::JavaScript(e.to_string()))?;
         globals
+            .set("__mioclip_native_storage_get_all", st_get_all_fn)
+            .map_err(|e| ExecError::JavaScript(e.to_string()))?;
+        globals
             .set("__mioclip_native_storage_set", st_set_fn)
+            .map_err(|e| ExecError::JavaScript(e.to_string()))?;
+        globals
+            .set("__mioclip_native_storage_set_many", st_set_many_fn)
             .map_err(|e| ExecError::JavaScript(e.to_string()))?;
         globals
             .set("__mioclip_native_storage_remove", st_rm_fn)
             .map_err(|e| ExecError::JavaScript(e.to_string()))?;
         globals
             .set("__mioclip_native_storage_clear", st_clr_fn)
+            .map_err(|e| ExecError::JavaScript(e.to_string()))?;
+        globals
+            .set("__mioclip_native_storage_keys", st_keys_fn)
             .map_err(|e| ExecError::JavaScript(e.to_string()))?;
 
         // 8. Native showText and showFailure recorders
@@ -1534,7 +1857,7 @@ pub(super) fn run_outcome(
                     *explicit_show_slot.borrow_mut() = true;
                     *large_slot.borrow_mut() = large;
                     *preview_slot.borrow_mut() = preview;
-                    *win_slot.borrow_mut() = window;
+                    *win_slot.borrow_mut() = window.clone();
                     crate::emit_live_show(
                         text.clone(),
                         preview && can_paste,
@@ -1608,6 +1931,171 @@ pub(super) fn run_outcome(
         .map_err(|e| ExecError::JavaScript(e.to_string()))?;
         globals
             .set("__mioclip_native_show_image", show_image_fn)
+            .map_err(|e| ExecError::JavaScript(e.to_string()))?;
+
+        let dispatch_ui: Rc<dyn Fn(crate::ui::UiUpdate, bool) -> bool> = {
+            let model_slot = Rc::clone(&offline_ui_model);
+            let live_flag = Rc::clone(&live_ui_emitted);
+            Rc::new(move |update, ignore_missing_single| {
+                if crate::has_live_card() {
+                    *live_flag.borrow_mut() = true;
+                    crate::emit_live_card(update, ignore_missing_single);
+                    return true;
+                }
+                match update {
+                    crate::ui::UiUpdate::Replace { doc } => match crate::ui::UiModel::from_doc(*doc) {
+                        Ok(model) => {
+                            *model_slot.borrow_mut() = Some(model);
+                            true
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, "mioclip.showUI rejected UI document");
+                            false
+                        }
+                    },
+                    other => {
+                        let mut guard = model_slot.borrow_mut();
+                        let Some(model) = guard.as_mut() else {
+                            return false;
+                        };
+                        match model.apply_update(other, ignore_missing_single) {
+                            Ok(_) => true,
+                            Err(e) => {
+                                tracing::warn!(error = %e, "mioclip UI update rejected");
+                                false
+                            }
+                        }
+                    }
+                }
+            })
+        };
+
+        let dispatch_show = Rc::clone(&dispatch_ui);
+        let show_card_fn = Function::new(ctx.clone(), move |json_str: String| -> bool {
+            match crate::ui::parse_card_doc_json(&json_str) {
+                Ok(doc) => dispatch_show(crate::ui::UiUpdate::replace(doc), false),
+                Err(e) => {
+                    tracing::warn!(error = %e, "mioclip.showUI rejected UI document");
+                    false
+                }
+            }
+        })
+        .map_err(|e| ExecError::JavaScript(e.to_string()))?;
+        globals
+            .set("__mioclip_native_show_ui", show_card_fn)
+            .map_err(|e| ExecError::JavaScript(e.to_string()))?;
+
+        let dispatch_patch = Rc::clone(&dispatch_ui);
+        let patch_card_fn =
+            Function::new(ctx.clone(), move |id: String, patch_json: String| -> bool {
+                match crate::ui::normalize_single_patch_json(&id, &patch_json) {
+                    Ok(ops) if ops.is_empty() => true,
+                    Ok(ops) => dispatch_patch(
+                        crate::ui::UiUpdate::batch(ops, crate::ui::BatchMode::Atomic),
+                        true,
+                    ),
+                    Err(e) => {
+                        tracing::warn!(id = %id, error = %e, "mioclip.patchUI rejected patch");
+                        false
+                    }
+                }
+            })
+            .map_err(|e| ExecError::JavaScript(e.to_string()))?;
+        globals
+            .set("__mioclip_native_patch_ui", patch_card_fn)
+            .map_err(|e| ExecError::JavaScript(e.to_string()))?;
+
+        let dispatch_batch = Rc::clone(&dispatch_ui);
+        let patch_batch_fn = Function::new(
+            ctx.clone(),
+            move |ops_json: String, opts_json: String| -> bool {
+                let opts = (!opts_json.trim().is_empty()).then_some(opts_json.as_str());
+                match crate::ui::normalize_batch_json(&ops_json, opts) {
+                    Ok(upd) => dispatch_batch(upd, false),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "mioclip.patchUI batch rejected");
+                        false
+                    }
+                }
+            },
+        )
+        .map_err(|e| ExecError::JavaScript(e.to_string()))?;
+        globals
+            .set("__mioclip_native_patch_ui_batch", patch_batch_fn)
+            .map_err(|e| ExecError::JavaScript(e.to_string()))?;
+
+        let dispatch_state = Rc::clone(&dispatch_ui);
+        let set_state_fn = Function::new(
+            ctx.clone(),
+            move |val_json: String, merge: bool| -> bool {
+                if val_json.len() > crate::ui::MAX_UPDATE_JSON_BYTES {
+                    tracing::warn!("mioclip.setUIState rejected oversized payload");
+                    return false;
+                }
+                let Ok(value) = serde_json::from_str::<serde_json::Value>(&val_json) else {
+                    tracing::warn!("mioclip.setUIState invalid JSON");
+                    return false;
+                };
+                dispatch_state(
+                    crate::ui::UiUpdate::single_op(crate::ui::UiOp::SetState { value, merge }),
+                    false,
+                )
+            },
+        )
+        .map_err(|e| ExecError::JavaScript(e.to_string()))?;
+        globals
+            .set("__mioclip_native_set_ui_state", set_state_fn)
+            .map_err(|e| ExecError::JavaScript(e.to_string()))?;
+
+        let dispatch_toast = Rc::clone(&dispatch_ui);
+        let toast_fn = Function::new(
+            ctx.clone(),
+            move |message: String, tone: String, duration_ms: f64| -> bool {
+                let tone_opt = (!tone.trim().is_empty()).then_some(tone);
+                let dur_opt = (duration_ms.is_finite() && duration_ms > 0.0)
+                    .then_some(duration_ms.round().clamp(800.0, 10_000.0) as u32);
+                dispatch_toast(
+                    crate::ui::UiUpdate::single_op(crate::ui::UiOp::Toast {
+                        message,
+                        tone: tone_opt,
+                        duration_ms: dur_opt,
+                    }),
+                    false,
+                )
+            },
+        )
+        .map_err(|e| ExecError::JavaScript(e.to_string()))?;
+        globals
+            .set("__mioclip_native_toast", toast_fn)
+            .map_err(|e| ExecError::JavaScript(e.to_string()))?;
+
+        let dispatch_push = Rc::clone(&dispatch_ui);
+        let push_ui_fn = Function::new(ctx.clone(), move |json_str: String| -> bool {
+            match crate::ui::parse_card_doc_json(&json_str) {
+                Ok(doc) => dispatch_push(
+                    crate::ui::UiUpdate::single_op(crate::ui::UiOp::PushView {
+                        doc: Box::new(doc),
+                    }),
+                    false,
+                ),
+                Err(e) => {
+                    tracing::warn!(error = %e, "mioclip.pushUI rejected UI document");
+                    false
+                }
+            }
+        })
+        .map_err(|e| ExecError::JavaScript(e.to_string()))?;
+        globals
+            .set("__mioclip_native_push_ui", push_ui_fn)
+            .map_err(|e| ExecError::JavaScript(e.to_string()))?;
+
+        let dispatch_pop = Rc::clone(&dispatch_ui);
+        let pop_ui_fn = Function::new(ctx.clone(), move || -> bool {
+            dispatch_pop(crate::ui::UiUpdate::single_op(crate::ui::UiOp::PopView), false)
+        })
+        .map_err(|e| ExecError::JavaScript(e.to_string()))?;
+        globals
+            .set("__mioclip_native_pop_ui", pop_ui_fn)
             .map_err(|e| ExecError::JavaScript(e.to_string()))?;
 
         let settings_slot = Rc::clone(&show_settings);
@@ -1787,15 +2275,62 @@ pub(super) fn run_outcome(
     globalThis.print = function() {{
         __mioclip_native_log("info", formatLogArgs(arguments));
     }};
+    globalThis.__mioclip_make_storage = function(scope, allowTtl) {{
+        return {{
+            get: function(key) {{
+                var raw = (arguments.length === 0 || key === undefined || key === null)
+                    ? __mioclip_native_storage_get_all(scope)
+                    : __mioclip_native_storage_get(scope, String(key));
+                var res = JSON.parse(raw);
+                if (!res.ok) throw new Error(res.error || "storage.get failed");
+                return res.value;
+            }},
+            set: function(keyOrObj, value, opts) {{
+                if (keyOrObj && typeof keyOrObj === "object" && !Array.isArray(keyOrObj)) {{
+                    var batchTtl = (allowTtl && value && typeof value === "object" && typeof value.ttl === "number")
+                        ? value.ttl : -1;
+                    var batchRes = JSON.parse(__mioclip_native_storage_set_many(scope, JSON.stringify(keyOrObj), batchTtl));
+                    if (!batchRes.ok) throw new Error(batchRes.error || "storage.set failed");
+                    return true;
+                }}
+                var ttl = (allowTtl && opts && typeof opts === "object" && typeof opts.ttl === "number")
+                    ? opts.ttl : -1;
+                var encoded = typeof value === "undefined" ? "null" : JSON.stringify(value);
+                var res = JSON.parse(__mioclip_native_storage_set(scope, String(keyOrObj), encoded, ttl));
+                if (!res.ok) throw new Error(res.error || "storage.set failed");
+                return true;
+            }},
+            remove: function(key) {{
+                var res = JSON.parse(__mioclip_native_storage_remove(scope, String(key)));
+                if (!res.ok) throw new Error(res.error || "storage.remove failed");
+                return !!res.value;
+            }},
+            clear: function() {{
+                var res = JSON.parse(__mioclip_native_storage_clear(scope));
+                if (!res.ok) throw new Error(res.error || "storage.clear failed");
+                return true;
+            }},
+            keys: function() {{
+                var res = JSON.parse(__mioclip_native_storage_keys(scope));
+                if (!res.ok) throw new Error(res.error || "storage.keys failed");
+                return res.value;
+            }}
+        }};
+    }};
     globalThis.__mioclip_window_opts = function(o) {{
-        if (!o || typeof o !== "object") return "";
+        if (!o || typeof o !== "object" || !o.window || typeof o.window !== "object") return "";
+        var src = o.window;
         var w = {{}};
         var any = false;
-        if (typeof o.detach === "boolean") {{ w.detach = o.detach; any = true; }}
-        if (typeof o.alwaysOnTop === "boolean") {{ w.alwaysOnTop = o.alwaysOnTop; any = true; }}
-        if (typeof o.pinned === "boolean") {{ w.pinned = o.pinned; any = true; }}
-        if (typeof o.showCopy === "boolean") {{ w.showCopy = o.showCopy; any = true; }}
-        if (typeof o.showPin === "boolean") {{ w.showPin = o.showPin; any = true; }}
+        if (typeof src.movable === "boolean") {{ w.movable = src.movable; any = true; }}
+        if (typeof src.closeOnBlur === "boolean") {{ w.closeOnBlur = src.closeOnBlur; any = true; }}
+        if (typeof src.alwaysOnTop === "boolean") {{ w.alwaysOnTop = src.alwaysOnTop; any = true; }}
+        if (typeof src.rememberPosition === "boolean" || typeof src.rememberPosition === "string") {{
+            w.rememberPosition = src.rememberPosition; any = true;
+        }}
+        if (typeof src.showCopy === "boolean") {{ w.showCopy = src.showCopy; any = true; }}
+        if (typeof src.showPin === "boolean") {{ w.showPin = src.showPin; any = true; }}
+        if (typeof src.showSettings === "boolean") {{ w.showSettings = src.showSettings; any = true; }}
         return any ? JSON.stringify(w) : "";
     }};
 }})();
@@ -1867,6 +2402,95 @@ globalThis.mioclip = {{
         var h = (o && typeof o.height === "number") ? o.height : 0;
         return !!__mioclip_native_show_image(String(src || ""), caption, w, h, __mioclip_window_opts(o));
     }},
+    showUI: function(doc) {{
+        if (!doc || typeof doc !== "object") return false;
+        return !!__mioclip_native_show_ui(JSON.stringify(doc));
+    }},
+    patchUI: function(idOrOps, patchOrOpts) {{
+        if (Array.isArray(idOrOps)) {{
+            var optsStr = (patchOrOpts && typeof patchOrOpts === "object") ? JSON.stringify(patchOrOpts) : "";
+            return !!__mioclip_native_patch_ui_batch(JSON.stringify(idOrOps), optsStr);
+        }}
+        if (!idOrOps || !patchOrOpts || typeof patchOrOpts !== "object") return false;
+        return !!__mioclip_native_patch_ui(String(idOrOps), JSON.stringify(patchOrOpts));
+    }},
+    setUIState: function(value, opts) {{
+        var merge = !(opts && typeof opts === "object" && opts.merge === false);
+        return !!__mioclip_native_set_ui_state(JSON.stringify(value === undefined ? null : value), merge);
+    }},
+    toast: function(message, tone, durationMs) {{
+        return !!__mioclip_native_toast(String(message == null ? "" : message), tone ? String(tone) : "", Number(durationMs) || 0);
+    }},
+    pushUI: function(doc) {{
+        if (!doc || typeof doc !== "object") return false;
+        return !!__mioclip_native_push_ui(JSON.stringify(doc));
+    }},
+    popUI: function() {{
+        return !!__mioclip_native_pop_ui();
+    }},
+    ui: {{
+        row: function(children, opts) {{ return Object.assign({{ type: "row", children: children || [] }}, opts || {{}}); }},
+        col: function(children, opts) {{ return Object.assign({{ type: "col", children: children || [] }}, opts || {{}}); }},
+        canvas: function(children, opts) {{ return Object.assign({{ type: "canvas", children: children || [] }}, opts || {{}}); }},
+        scroll: function(children, opts) {{ return Object.assign({{ type: "scroll", children: children || [] }}, opts || {{}}); }},
+        group: function(id, title, a, b) {{
+            if (Array.isArray(a)) return {{ type: "group", id: String(id), title: String(title || ""), children: a }};
+            return Object.assign({{ type: "group", id: String(id), title: String(title || ""), children: b || [] }}, a || {{}});
+        }},
+        tabs: function(id, value, tabs, opts) {{
+            return Object.assign({{ type: "tabs", id: String(id), value: String(value == null ? "" : value), tabs: tabs || [] }}, opts || {{}});
+        }},
+        listItem: function(opts) {{
+            if (typeof opts === "string") return {{ type: "listItem", title: opts }};
+            return Object.assign({{ type: "listItem" }}, opts || {{}});
+        }},
+        text: function(text, opts) {{ return Object.assign({{ type: "text", text: String(text == null ? "" : text) }}, opts || {{}}); }},
+        markdown: function(text, opts) {{ return Object.assign({{ type: "markdown", text: String(text == null ? "" : text) }}, opts || {{}}); }},
+        icon: function(name, opts) {{ return Object.assign({{ type: "icon", name: String(name || "") }}, opts || {{}}); }},
+        image: function(src, opts) {{ return Object.assign({{ type: "image", src: String(src || "") }}, opts || {{}}); }},
+        progress: function(a, b) {{
+            if (typeof a === "number") return Object.assign({{ type: "progress", value: a }}, b || {{}});
+            return Object.assign({{ type: "progress" }}, a || {{}});
+        }},
+        divider: function(opts) {{ return Object.assign({{ type: "divider" }}, opts || {{}}); }},
+        spacer: function(size, opts) {{
+            if (size && typeof size === "object") return Object.assign({{ type: "spacer" }}, size);
+            return Object.assign(typeof size === "number" ? {{ type: "spacer", size: size }} : {{ type: "spacer" }}, opts || {{}});
+        }},
+        button: function(opts) {{ return Object.assign({{ type: "button" }}, opts || {{}}); }},
+        select: function(id, value, options, opts) {{ return Object.assign({{ type: "select", id: String(id), value: String(value == null ? "" : value), options: options || [] }}, opts || {{}}); }},
+        toggle: function(id, checked, opts) {{ return Object.assign({{ type: "toggle", id: String(id), checked: !!checked }}, opts || {{}}); }},
+        input: function(id, value, opts) {{ return Object.assign({{ type: "input", id: String(id), value: String(value == null ? "" : value) }}, opts || {{}}); }}
+    }},
+    fetchAll: function(reqs, onEach) {{
+        var raw = __mioclip_native_fetch_all(JSON.stringify(reqs || []), function(idx, itemRaw) {{
+            if (typeof onEach === "function") {{
+                var r = JSON.parse(itemRaw);
+                onEach(idx, {{
+                    status: r.status,
+                    statusText: r.statusText,
+                    ok: r.ok,
+                    data: r.body,
+                    error: r.error,
+                    text: function() {{ return r.body; }},
+                    json: function() {{ return JSON.parse(r.body); }}
+                }});
+            }}
+        }});
+        var arr = JSON.parse(raw);
+        return arr.map(function(r) {{
+            if (!r) return null;
+            return {{
+                status: r.status,
+                statusText: r.statusText,
+                ok: r.ok,
+                data: r.body,
+                error: r.error,
+                text: function() {{ return r.body; }},
+                json: function() {{ return JSON.parse(r.body); }}
+            }};
+        }});
+    }},
     sleep: function(ms) {{
         __mioclip_native_sleep(Number(ms) || 0);
     }},
@@ -1921,30 +2545,9 @@ globalThis.mioclip = {{
             return true;
         }}
     }},
-    storage: {{
-        get: function(key) {{
-            var res = JSON.parse(__mioclip_native_storage_get(String(key)));
-            if (!res.ok) throw new Error(res.error || "storage.get failed");
-            return res.value;
-        }},
-        set: function(key, value, opts) {{
-            var ttl = (opts && typeof opts === "object" && typeof opts.ttl === "number") ? opts.ttl : -1;
-            var encoded = typeof value === "undefined" ? "null" : JSON.stringify(value);
-            var res = JSON.parse(__mioclip_native_storage_set(String(key), encoded, ttl));
-            if (!res.ok) throw new Error(res.error || "storage.set failed");
-            return true;
-        }},
-        remove: function(key) {{
-            var res = JSON.parse(__mioclip_native_storage_remove(String(key)));
-            if (!res.ok) throw new Error(res.error || "storage.remove failed");
-            return !!res.value;
-        }},
-        clear: function() {{
-            var res = JSON.parse(__mioclip_native_storage_clear());
-            if (!res.ok) throw new Error(res.error || "storage.clear failed");
-            return true;
-        }}
-    }},
+    storage: Object.assign(__mioclip_make_storage("local", true), {{
+        sync: __mioclip_make_storage("sync", false)
+    }}),
     fetch: function(url, opts) {{
         var rawRes;
         if (opts && typeof opts === "object" && typeof opts.onChunk === "function") {{
@@ -2017,7 +2620,15 @@ globalThis.popclip = {{
     showSuccess: globalThis.mioclip.showSuccess,
     showFailure: globalThis.mioclip.showFailure,
     showSettings: globalThis.mioclip.showSettings,
-    showImage: globalThis.mioclip.showImage
+    showImage: globalThis.mioclip.showImage,
+    showUI: globalThis.mioclip.showUI,
+    patchUI: globalThis.mioclip.patchUI,
+    setUIState: globalThis.mioclip.setUIState,
+    toast: globalThis.mioclip.toast,
+    pushUI: globalThis.mioclip.pushUI,
+    popUI: globalThis.mioclip.popUI,
+    fetchAll: globalThis.mioclip.fetchAll,
+    ui: globalThis.mioclip.ui
 }};
 
 // PopClip global pasteboard object
@@ -2252,8 +2863,15 @@ globalThis.sleep = function(ms) {{
             explicit_show: *explicit_show.borrow(),
             show_large: *show_large.borrow(),
             show_preview: *show_preview.borrow(),
-            show_window: *show_window.borrow(),
+            show_window: show_window.borrow().clone(),
             show_image: show_image.borrow().clone(),
+            // Single-authority commit (RFC §5.4): when live updates were emitted on the
+            // active channel, do NOT emit a duplicate final Effect::ShowCard snapshot.
+            show_card: if *live_ui_emitted.borrow() {
+                None
+            } else {
+                offline_ui_model.borrow().as_ref().map(crate::ui::UiModel::to_doc)
+            },
             show_settings: *show_settings.borrow(),
             failure_status,
         })
@@ -3202,6 +3820,73 @@ return JSON.stringify({ states, readyState: xhr.readyState, hasGlobal: typeof XM
     }
 
     #[test]
+    fn javascript_storage_sync_nested_json_and_isolation() {
+        let root = std::env::temp_dir().join(format!("mioclip_js_sync_st_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let local_dir = root.join("local-storage");
+        let sync_dir = root.join("sync-storage");
+        let options = HashMap::new();
+        let inv = test_inv("test", "test", &options);
+
+        let write_code = ScriptSource::Inline(
+            r#"
+            mioclip.storage.set("tok", { access: "local-only" });
+            mioclip.storage.sync.set({
+                prefs: { defaultTarget: "zh-CN", nested: { enabled: true } },
+                vocab: [{ word: "ephemeral", tags: ["GRE"] }]
+            });
+            popclip.storage.sync.set("extra", [1, 2, 3]);
+            return "ok";
+            "#
+            .into(),
+        );
+        let r1 = crate::with_extension_scope(
+            Some(local_dir.clone()),
+            Some(sync_dir.clone()),
+            None,
+            "com.demo.sync".into(),
+            || run(&write_code, None, Some("com.demo.sync"), &inv).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(r1, "ok");
+
+        let read_code = ScriptSource::Inline(
+            r#"
+            const localTok = mioclip.storage.get("tok");
+            const syncTok = mioclip.storage.sync.get("tok");
+            const allSync = mioclip.storage.sync.get();
+            const keys = mioclip.storage.sync.keys();
+            const removed = mioclip.storage.sync.remove("extra");
+            const afterKeys = popclip.storage.sync.keys();
+            mioclip.storage.sync.clear();
+            const emptyAll = mioclip.storage.sync.get();
+            return JSON.stringify({ localTok, syncTok, allSync, keys, removed, afterKeys, emptyAll });
+            "#
+            .into(),
+        );
+        let r2 = crate::with_extension_scope(
+            Some(local_dir),
+            Some(sync_dir),
+            None,
+            "com.demo.sync".into(),
+            || run(&read_code, None, Some("com.demo.sync"), &inv).unwrap(),
+        )
+        .unwrap();
+        let v: serde_json::Value = serde_json::from_str(&r2).unwrap();
+        assert_eq!(v["localTok"]["access"], "local-only");
+        assert!(v["syncTok"].is_null());
+        assert_eq!(v["allSync"]["prefs"]["defaultTarget"], "zh-CN");
+        assert_eq!(v["allSync"]["vocab"][0]["word"], "ephemeral");
+        assert_eq!(v["allSync"]["extra"], serde_json::json!([1, 2, 3]));
+        assert_eq!(v["keys"], serde_json::json!(["extra", "prefs", "vocab"]));
+        assert_eq!(v["removed"], true);
+        assert_eq!(v["afterKeys"], serde_json::json!(["prefs", "vocab"]));
+        assert_eq!(v["emptyAll"], serde_json::json!({}));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn javascript_extension_dir_and_lazy_data_dir() {
         let root = std::env::temp_dir().join(format!("mioclip_js_dirs_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -3214,6 +3899,7 @@ return JSON.stringify({ states, readyState: xhr.readyState, hasGlobal: typeof XM
         // 1. Not reading dataDir must NOT create it on disk.
         let idle_code = ScriptSource::Inline("return mioclip.context.extensionDir;".into());
         let ext_dir_out = crate::with_extension_scope(
+            None,
             None,
             Some(data_root.clone()),
             "com.example.demo".into(),
@@ -3231,8 +3917,12 @@ return JSON.stringify({ states, readyState: xhr.readyState, hasGlobal: typeof XM
             return JSON.stringify({ d, d2, exists: mioclip.fs.exists(d + "/cache.txt") });"#
                 .into(),
         );
-        let out =
-            crate::with_extension_scope(None, Some(data_root), "com.example.demo".into(), || {
+        let out = crate::with_extension_scope(
+            None,
+            None,
+            Some(data_root),
+            "com.example.demo".into(),
+            || {
                 run(
                     &access_code,
                     Some(&ext_base),
@@ -3240,8 +3930,9 @@ return JSON.stringify({ states, readyState: xhr.readyState, hasGlobal: typeof XM
                     &inv,
                 )
                 .unwrap()
-            })
-            .unwrap();
+            },
+        )
+        .unwrap();
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(v["d"], expected_data_dir.to_string_lossy().into_owned());
         assert_eq!(v["d2"], v["d"]);
@@ -3488,13 +4179,105 @@ return JSON.stringify({ states, readyState: xhr.readyState, hasGlobal: typeof XM
     }
 
     #[test]
-    fn show_text_and_image_forward_window_opts() {
+    fn show_card_patch_card_and_concurrent_fetch_all_work() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 512];
+                let n = stream.read(&mut buf).unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = if req.contains("/b") { "beta" } else { "alpha" };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let script = format!(
+            r#"
+const ui = mioclip.ui;
+mioclip.showUI({{
+  title: "Multi",
+  frameless: true,
+  header: ui.row([
+    ui.select("to", "zh-CN", [{{ label: "中文", value: "zh-CN" }}]),
+    ui.toggle("speak", true)
+  ]),
+  blocks: [
+    ui.group("a", "A", {{ status: "loading" }}, []),
+    ui.group("b", "B", {{ status: "loading" }}, []),
+    ui.tabs("mode", "dict", [
+      {{ id: "dict", label: "Dict", children: [ui.listItem({{ id: "li1", title: "Hello", subtitle: "Sub", trailing: "1x", copy: "Hello" }})] }},
+      {{ id: "ai", label: "AI", children: [ui.spacer({{ id: "sp", hidden: true }})] }}
+    ])
+  ]
+}});
+const seen = [];
+const all = mioclip.fetchAll([
+  {{ url: "http://{addr}/a" }},
+  {{ url: "http://{addr}/b" }}
+], (idx, res) => {{
+  seen.push(idx + ":" + res.text());
+  mioclip.patchUI(idx === 0 ? "a" : "b", {{
+    status: "ok",
+    children: [ui.markdown("**" + res.text() + "**")]
+  }});
+}});
+return seen.length + "|" + all.map(r => r.text()).join(",");
+"#
+        );
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let ev_cb = std::sync::Arc::clone(&events);
+        let opts = HashMap::new();
+        let inv = test_inv("hello", "hello", &opts);
+        let out = crate::with_live_card(
+            std::sync::Arc::new(move |u, _ign| ev_cb.lock().unwrap().push(u)),
+            || run_outcome(&ScriptSource::Inline(script), None, None, &inv).expect("card script"),
+        );
+        server.join().unwrap();
+        assert_eq!(out.text.as_deref(), Some("2|alpha,beta"));
+        // Single-authority commit: when live channel is active, no duplicate Effect::ShowCard snapshot.
+        assert!(out.show_card.is_none());
+        let evs = events.lock().unwrap();
+        assert_eq!(evs.len(), 3); // 1 replace + 2 atomic mixed patches
+        assert!(matches!(evs[0], crate::ui::UiUpdate::Replace { .. }));
+        assert!(matches!(evs[1], crate::ui::UiUpdate::Batch { .. }));
+        assert!(matches!(evs[2], crate::ui::UiUpdate::Batch { .. }));
+        // Verify offline run populates show_card via the same pure-Rust UiModel.
+        let offline = run_outcome(
+            &ScriptSource::Inline(
+                r#"
+const ui = mioclip.ui;
+mioclip.showUI({ title: "Offline", frameless: true, blocks: [ui.group("a", "A", { status: "loading" }, []), ui.tabs("mode", "dict", [{ id: "dict", label: "Dict", children: [] }])] });
+mioclip.patchUI("a", { status: "ok", children: [ui.markdown("**ok**")] });
+"#
+                .into(),
+            ),
+            None,
+            None,
+            &inv,
+        )
+        .expect("offline card script");
+        let doc = offline.show_card.expect("offline show_card doc");
+        assert!(doc.frameless);
+        assert_eq!(doc.blocks.len(), 2);
+        assert!(matches!(doc.blocks[0], crate::card::CardNode::Group { .. }));
+        assert!(matches!(doc.blocks[1], crate::card::CardNode::Tabs { .. }));
+    }
+
+    #[test]
+    fn show_text_image_and_card_forward_window_opts() {
         let opts = HashMap::new();
         let inv = test_inv("hello", "hello", &opts);
 
         let txt = run_outcome(
             &ScriptSource::Inline(
-                r#"mioclip.showText("detached note", { preview: true, detach: true, showCopy: false });"#.into(),
+                r#"mioclip.showText("detached note", { preview: true, window: { closeOnBlur: false, showCopy: false } });"#.into(),
             ),
             None,
             None,
@@ -3502,13 +4285,14 @@ return JSON.stringify({ states, readyState: xhr.readyState, hasGlobal: typeof XM
         )
         .unwrap();
         assert!(txt.explicit_show && txt.show_preview);
-        assert!(txt.show_window.should_detach());
+        assert!(txt.show_window.is_movable());
+        assert!(!txt.show_window.is_close_on_blur());
         assert!(!txt.show_window.is_always_on_top());
         assert_eq!(txt.show_window.show_copy, Some(false));
 
         let img = run_outcome(
             &ScriptSource::Inline(
-                r#"mioclip.showImage('<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"></svg>', { pinned: true, showPin: false });"#.into(),
+                r#"mioclip.showImage('<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"></svg>', { window: { alwaysOnTop: true, showPin: false } });"#.into(),
             ),
             None,
             None,
@@ -3516,9 +4300,48 @@ return JSON.stringify({ states, readyState: xhr.readyState, hasGlobal: typeof XM
         )
         .unwrap();
         let img_payload = img.show_image.expect("image payload");
-        assert!(img_payload.window.should_detach());
+        assert!(img_payload.window.is_movable());
+        assert!(!img_payload.window.is_close_on_blur());
         assert!(img_payload.window.is_always_on_top());
         assert_eq!(img_payload.window.show_pin, Some(false));
+
+        let card = run_outcome(
+            &ScriptSource::Inline(
+                r#"mioclip.showUI({ window: { movable: true, closeOnBlur: false, alwaysOnTop: false, showCopy: false }, blocks: [] });"#.into(),
+            ),
+            None,
+            None,
+            &inv,
+        )
+        .unwrap();
+        let doc = card.show_card.expect("card doc");
+        assert!(doc.window.is_movable());
+        assert!(!doc.window.is_close_on_blur());
+        assert!(!doc.window.is_always_on_top());
+        assert_eq!(doc.window.show_copy, Some(false));
+
+        let rem_txt = run_outcome(
+            &ScriptSource::Inline(
+                r#"mioclip.showText("remembered", { preview: true, window: { rememberPosition: "main" } });"#.into(),
+            ),
+            None,
+            None,
+            &inv,
+        )
+        .unwrap();
+        assert_eq!(rem_txt.show_window.remember_position_key(), Some("main"));
+
+        let img_rem = run_outcome(
+            &ScriptSource::Inline(
+                r#"mioclip.showImage('<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"></svg>', { window: { rememberPosition: true } });"#.into(),
+            ),
+            None,
+            None,
+            &inv,
+        )
+        .unwrap();
+        let img_p = img_rem.show_image.expect("remembered image");
+        assert_eq!(img_p.window.remember_position_key(), Some("default"));
     }
 
     #[test]
@@ -3738,6 +4561,73 @@ return JSON.stringify({ states, readyState: xhr.readyState, hasGlobal: typeof XM
         if let Some(parent) = log_path.parent() {
             let _ = std::fs::remove_dir_all(parent);
         }
+    }
+
+    #[test]
+    fn ui_engine_v2_js_apis_batch_state_toast_progress_and_view_stack() {
+        let opts = HashMap::new();
+        let inv = test_inv("hello", "hello", &opts);
+        let script = r#"
+const ui = mioclip.ui;
+mioclip.showUI({
+  title: "Engine V2",
+  state: { turn: 0 },
+  blocks: [
+    ui.col([], { id: "chat" }),
+    ui.input("prompt", "hi"),
+    ui.progress(0.25, { id: "prog", label: "25%" })
+  ]
+});
+// Atomic failure rolls back prompt + turn.
+const failAccepted = mioclip.patchUI([
+  { op: "patchNode", id: "prompt", patch: { value: "" } },
+  { op: "setState", value: { turn: 1 }, merge: true },
+  { op: "patchNode", id: "missing", patch: { text: "boom" } }
+]);
+// BestEffort skips missing op and commits valid ones.
+const beAccepted = mioclip.patchUI([
+  { op: "appendChildren", id: "chat", children: [ui.text("msg1", { id: "m1" })] },
+  { op: "patchNode", id: "missing", patch: { text: "skip" } },
+  { op: "patchNode", id: "prog", patch: { value: null } }
+], { mode: "bestEffort" });
+const stOk = mioclip.setUIState({ turn: 2, tag: "ok" });
+const toastOk = mioclip.toast("已保存", "success", 1200);
+const pushOk = mioclip.pushUI({ title: "Detail", blocks: [ui.text("subpage")] });
+const popOk = mioclip.popUI();
+return [failAccepted, beAccepted, stOk, toastOk, pushOk, popOk].join(",");
+"#;
+        // Offline mode: executes directly through pure-Rust UiModel.
+        let offline = run_outcome(&ScriptSource::Inline(script.into()), None, None, &inv).unwrap();
+        assert_eq!(
+            offline.text.as_deref(),
+            Some("false,true,true,true,true,true")
+        );
+        let doc = offline.show_card.expect("offline show_card");
+        assert_eq!(doc.state["turn"], 2);
+        assert_eq!(doc.state["tag"], "ok");
+        // Prompt was NOT cleared by the failed atomic batch!
+        let crate::ui::CardNode::Input { value, .. } = &doc.blocks[1] else {
+            panic!("expected input");
+        };
+        assert_eq!(value, "hi");
+        // Progress value was cleared to None (indeterminate) by bestEffort patch.
+        let crate::ui::CardNode::Progress { value: pv, .. } = &doc.blocks[2] else {
+            panic!("expected progress");
+        };
+        assert_eq!(*pv, None);
+
+        // Online live mode: emits strictly via live channel with NO duplicate show_card snapshot.
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_cb = std::sync::Arc::clone(&seen);
+        let live = crate::with_live_card(
+            std::sync::Arc::new(move |u, _ign| seen_cb.lock().unwrap().push(u)),
+            || run_outcome(&ScriptSource::Inline(script.into()), None, None, &inv).unwrap(),
+        );
+        assert!(live.show_card.is_none());
+        let evs = seen.lock().unwrap();
+        assert_eq!(evs.len(), 7); // showUI + 2 batches + setState + toast + pushUI + popUI
+        assert!(matches!(evs[0], crate::ui::UiUpdate::Replace { .. }));
+        assert!(matches!(evs[4], crate::ui::UiUpdate::Batch { .. }));
     }
 }
 

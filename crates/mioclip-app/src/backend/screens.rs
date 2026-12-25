@@ -240,14 +240,14 @@ impl ScreenLayout {
                     return true.into();
                 }
                 let (mut dpi_x, mut dpi_y) = (96_u32, 96_u32);
-                let scale =
-                    if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y).is_ok()
-                        && dpi_x > 0
-                    {
-                        dpi_x.max(96) as f32 / 96.0
-                    } else {
-                        1.0
-                    };
+                let scale = if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y)
+                    .is_ok()
+                    && dpi_x > 0
+                {
+                    dpi_x.max(96) as f32 / 96.0
+                } else {
+                    1.0
+                };
                 let work = info.rcWork;
                 let out = &mut *(data.0 as *mut Vec<MonitorInput>);
                 out.push(MonitorInput {
@@ -310,8 +310,8 @@ mod tests {
     fn nsh_to_phys(screen: &LaidOutScreen, logical_x: f64, logical_y: f64) -> (i32, i32) {
         let px = screen.native.left
             + ((logical_x as f32 - screen.origin_x) * screen.scale).round() as i32;
-        let py =
-            screen.native.top + ((logical_y as f32 - screen.origin_y) * screen.scale).round() as i32;
+        let py = screen.native.top
+            + ((logical_y as f32 - screen.origin_y) * screen.scale).round() as i32;
         (px, py)
     }
 
@@ -329,10 +329,8 @@ mod tests {
     fn issue_9_secondary_150_below_primary_100_has_zero_drift() {
         let mut secondary = mon(rect(0, 1440, 2560, 3040), 1.5, false);
         secondary.work.bottom -= 72;
-        let layout = ScreenLayout::from_monitors(vec![
-            secondary,
-            mon(rect(0, 0, 2560, 1440), 1.0, true),
-        ]);
+        let layout =
+            ScreenLayout::from_monitors(vec![secondary, mon(rect(0, 0, 2560, 1440), 1.0, true)]);
 
         let sec = layout.screen_for_point((500, 2000)).unwrap();
         assert!(!sec.primary);
@@ -383,8 +381,7 @@ mod tests {
                 mon(rect(3840, 0, 5760, 1080), 1.0, false),
                 mon(rect(3840, 1080, 5760, 2160), 1.0, false),
             ];
-            let layout =
-                ScreenLayout::from_monitors(order.into_iter().map(|i| all[i]).collect());
+            let layout = ScreenLayout::from_monitors(order.into_iter().map(|i| all[i]).collect());
             assert_disjoint(&layout);
 
             let upper = layout.screen_for_point((4200, 300)).unwrap();

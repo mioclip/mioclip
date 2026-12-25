@@ -421,6 +421,9 @@ if (typeof __target.keyCombo === "string" && __target.keyCombo.trim()) {{
     if outcome.failure_status {
         return Ok(Effect::ShowStatus { ok: false });
     }
+    if let Some(doc) = outcome.show_card {
+        return Ok(Effect::ShowCard(Box::new(doc)));
+    }
     if let Some(img) = outcome.show_image {
         return Ok(Effect::ShowImage {
             svg: img.svg,
@@ -449,6 +452,168 @@ if (typeof __target.keyCombo === "string" && __target.keyCombo.trim()) {{
     }
 }
 
+/// Statelessly dispatches a declarative UI event (`onUIAction` or fallback `code`)
+/// to a PopClip JS module without keeping a persistent JS VM alive.
+pub fn execute_module_card_event(
+    source: &ScriptSource,
+    base: Option<&Path>,
+    event: &crate::card::CardEventPayload,
+    secret_options: Option<&std::collections::HashSet<String>>,
+    inv: &Invocation<'_>,
+) -> Result<Effect, ExecError> {
+    let transformed = prepare_module_source(source, base)?;
+    let module_json = serde_json::to_string(&transformed).unwrap_or_else(|_| "\"\"".into());
+    let event_json = serde_json::to_string(event).unwrap_or_else(|_| "{}".into());
+    let secret_keys: Vec<&str> = secret_options
+        .map(|s| s.iter().map(String::as_str).collect())
+        .unwrap_or_default();
+    let secret_keys_json = serde_json::to_string(&secret_keys).unwrap_or_else(|_| "[]".into());
+
+    let wrapper = format!(
+        r#"
+var module = {{ exports: {{}} }};
+var exports = module.exports;
+globalThis.defineExtension = function(def) {{ module.exports = def; return def; }};
+{MODULE_HELPERS_JS}
+eval({module_json});
+var __def = (module.exports && module.exports.default) ? module.exports.default : module.exports;
+var __ev = {event_json};
+var __secretKeys = {secret_keys_json};
+var __mioclip_pop_options = Object.assign({{}}, mioclip.options);
+for (var __sk = 0; __sk < __secretKeys.length; __sk++) {{
+    delete __mioclip_pop_options[__secretKeys[__sk]];
+}}
+mioclip.input.uiEvent = __ev;
+popclip.input.uiEvent = __ev;
+if (__def && typeof __def.onUIAction === "function") {{
+    return await __def.onUIAction(__ev, mioclip.options, mioclip.context);
+}}
+var __curList = __mioclip_normalize_actions(__def, mioclip.input, __mioclip_pop_options, mioclip.context);
+var __first = __curList[0];
+if (typeof __first === "function") {{
+    return await __first(mioclip.input, mioclip.options, mioclip.context);
+}}
+if (__first && typeof __first.code === "function") {{
+    return await __first.code(mioclip.input, mioclip.options, mioclip.context);
+}}
+"#
+    );
+
+    let outcome = javascript::run_outcome(&ScriptSource::Inline(wrapper), base, None, inv)?;
+    if outcome.show_settings {
+        return Ok(Effect::ShowSettings);
+    }
+    if outcome.failure_status {
+        return Ok(Effect::ShowStatus { ok: false });
+    }
+    if let Some(doc) = outcome.show_card {
+        return Ok(Effect::ShowCard(Box::new(doc)));
+    }
+    if let Some(img) = outcome.show_image {
+        return Ok(Effect::ShowImage {
+            svg: img.svg,
+            data_uri: img.data_uri,
+            file_path: img.file_path,
+            caption: img.caption,
+            width: img.width,
+            height: img.height,
+            window: img.window,
+        });
+    }
+    if outcome.explicit_show {
+        return Ok(outcome
+            .text
+            .map_or(Effect::None, |text| Effect::ShowResult {
+                text,
+                pastable: outcome.show_preview && inv.can_paste,
+                large: outcome.show_large,
+                preview: outcome.show_preview,
+                window: outcome.show_window,
+            }));
+    }
+    Ok(Effect::None)
+}
+
+/// Statelessly opens an extension's custom settings UI (`exports.settingsUI`)
+/// or dispatches a settings UI event (`exports.onSettingsAction` / `exports.onUIAction`).
+pub fn execute_module_settings_ui(
+    source: &ScriptSource,
+    base: Option<&Path>,
+    event: Option<&crate::card::CardEventPayload>,
+    secret_options: Option<&std::collections::HashSet<String>>,
+    inv: &Invocation<'_>,
+) -> Result<Effect, ExecError> {
+    let transformed = prepare_module_source(source, base)?;
+    let module_json = serde_json::to_string(&transformed).unwrap_or_else(|_| "\"\"".into());
+    let event_json = event
+        .map(|ev| serde_json::to_string(ev).unwrap_or_else(|_| "null".into()))
+        .unwrap_or_else(|| "null".into());
+    let secret_keys: Vec<&str> = secret_options
+        .map(|s| s.iter().map(String::as_str).collect())
+        .unwrap_or_default();
+    let secret_keys_json = serde_json::to_string(&secret_keys).unwrap_or_else(|_| "[]".into());
+
+    let wrapper = format!(
+        r#"
+var module = {{ exports: {{}} }};
+var exports = module.exports;
+globalThis.defineExtension = function(def) {{ module.exports = def; return def; }};
+{MODULE_HELPERS_JS}
+eval({module_json});
+var __def = (module.exports && module.exports.default) ? module.exports.default : module.exports;
+var __ev = {event_json};
+var __secretKeys = {secret_keys_json};
+var __mioclip_pop_options = Object.assign({{}}, mioclip.options);
+for (var __sk = 0; __sk < __secretKeys.length; __sk++) {{
+    delete __mioclip_pop_options[__secretKeys[__sk]];
+}}
+var __shown = false;
+var __patched = false;
+var __origShow = mioclip.showUI;
+var __origPatch = mioclip.patchUI;
+mioclip.showUI = function(d) {{
+    __shown = true;
+    return __origShow(d);
+}};
+mioclip.patchUI = function() {{
+    __patched = true;
+    return __origPatch.apply(mioclip, arguments);
+}};
+if (__ev === null) {{
+    if (!__def || typeof __def.settingsUI !== "function") {{
+        return null;
+    }}
+    var __ret = await __def.settingsUI(mioclip.options, mioclip.context);
+    if (!__shown && __ret && typeof __ret === "object" && (__ret.blocks || __ret.header || __ret.footer)) {{
+        __origShow(__ret);
+    }}
+}} else {{
+    mioclip.input.uiEvent = __ev;
+    popclip.input.uiEvent = __ev;
+    var __handler = (__def && typeof __def.onSettingsAction === "function")
+        ? __def.onSettingsAction
+        : ((__def && typeof __def.onUIAction === "function") ? __def.onUIAction : null);
+    if (!__handler) {{
+        return null;
+    }}
+    var __evRet = await __handler(__ev, mioclip.options, mioclip.context);
+    if (!__shown && !__patched && __evRet && typeof __evRet === "object" && (__evRet.blocks || __evRet.header || __evRet.footer)) {{
+        __origShow(__evRet);
+    }}
+}}
+"#
+    );
+
+    let outcome = javascript::run_outcome(&ScriptSource::Inline(wrapper), base, None, inv)?;
+    if outcome.failure_status {
+        return Ok(Effect::ShowStatus { ok: false });
+    }
+    if let Some(doc) = outcome.show_card {
+        return Ok(Effect::ShowCard(Box::new(doc)));
+    }
+    Ok(Effect::None)
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -456,7 +621,7 @@ mod tests {
     use mioclip_ext::keycombo::Modifiers;
     use mioclip_ext::model::ScriptSource;
 
-    use super::{execute_module_action, populate_module};
+    use super::{execute_module_action, execute_module_card_event, populate_module};
     use crate::{Effect, Invocation};
 
     fn test_inv<'a>(text: &'a str, options: &'a HashMap<String, String>) -> Invocation<'a> {
@@ -478,6 +643,30 @@ mod tests {
             paste_shortcut: Default::default(),
             paste_settle_ms: None,
         }
+    }
+
+    fn installed_extension_main_js(pkg_dir: &str) -> Option<std::path::PathBuf> {
+        let base = std::env::var_os("LOCALAPPDATA")
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME").map(|h| {
+                    let p = std::path::PathBuf::from(h);
+                    #[cfg(target_os = "macos")]
+                    {
+                        p.join("Library/Application Support")
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        p.join(".local/share")
+                    }
+                })
+            })?;
+        let path = base
+            .join("com.unifan.mioclip")
+            .join("extensions")
+            .join(pkg_dir)
+            .join("main.js");
+        path.is_file().then_some(path)
     }
 
     #[test]
@@ -571,5 +760,349 @@ exports.actions = (input) => [{
         let res = populate_module(&src, None, &inv, 50);
         assert!(res.is_err());
         assert!(start.elapsed().as_millis() < 1500);
+    }
+
+    #[test]
+    fn module_card_event_invokes_on_card_action_with_values_and_state() {
+        let src = ScriptSource::Inline(
+            r#"
+exports.actions = () => [{ title: "Card", code: () => {} }];
+exports.onUIAction = (ev, opts) => {
+    mioclip.patchUI("deepl", {
+        status: "ok",
+        children: [mioclip.ui.text(ev.action + ":" + ev.values.to + ":" + ev.state.seed + ":" + opts.key)]
+    });
+    mioclip.showUI({
+        blocks: [mioclip.ui.text(ev.event + "|" + ev.text)]
+    });
+};
+"#
+            .into(),
+        );
+        let mut opts = HashMap::new();
+        opts.insert("key".into(), "K".into());
+        let inv = test_inv("hello", &opts);
+        let mut values = HashMap::new();
+        values.insert("to".into(), serde_json::json!("en"));
+        let ev = crate::card::CardEventPayload {
+            event: "press".into(),
+            component: "button".into(),
+            id: "retry".into(),
+            action: Some("retry".into()),
+            payload: Some(serde_json::json!("deepl")),
+            value: None,
+            values,
+            state: serde_json::json!({ "seed": 7 }),
+            text: "hello".into(),
+        };
+        let updates = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let u_cb = std::sync::Arc::clone(&updates);
+        let eff = crate::with_live_card(
+            std::sync::Arc::new(move |u, _ign| u_cb.lock().unwrap().push(u)),
+            || execute_module_card_event(&src, None, &ev, None, &inv).unwrap(),
+        );
+        assert!(matches!(eff, Effect::None));
+        let list = updates.lock().unwrap();
+        assert_eq!(list.len(), 2);
+        match &list[0] {
+            crate::ui::UiUpdate::Batch { ops, .. } => {
+                assert_eq!(ops.len(), 2);
+                match &ops[0] {
+                    crate::ui::UiOp::PatchNode { id, patch } => {
+                        assert_eq!(id, "deepl");
+                        assert_eq!(patch.status.as_option().map(String::as_str), Some("ok"));
+                    }
+                    other => panic!("expected PatchNode, got {other:?}"),
+                }
+                match &ops[1] {
+                    crate::ui::UiOp::ReplaceChildren { id, children } => {
+                        assert_eq!(id, "deepl");
+                        assert_eq!(
+                            children[0],
+                            serde_json::from_value(serde_json::json!({
+                                "type": "text",
+                                "text": "retry:en:7:K"
+                            }))
+                            .unwrap()
+                        );
+                    }
+                    other => panic!("expected ReplaceChildren, got {other:?}"),
+                }
+            }
+            other => panic!("expected batch, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn execute_module_settings_ui_returns_doc_and_handles_events() {
+        use super::execute_module_settings_ui;
+        let opts = HashMap::new();
+        let inv = test_inv("", &opts);
+        let src = ScriptSource::Inline(
+            r#"
+exports.settingsUI = function() {
+    var cur = mioclip.storage.sync.get("flag");
+    return {
+        title: "Custom Settings",
+        blocks: [
+            mioclip.ui.toggle("t1", !!cur, { label: "Enable Feature", on: { toggle: { action: "flip" } } })
+        ]
+    };
+};
+exports.onSettingsAction = function(ev) {
+    if (ev.action === "flip") {
+        mioclip.storage.sync.set("flag", !!ev.value);
+        mioclip.toast("Saved flag");
+    }
+};
+"#
+            .to_owned(),
+        );
+        let ext_id = "com.test.settings-ui".to_owned();
+        let tmp =
+            std::env::temp_dir().join(format!("mioclip-exec-settings-ui-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let local_dir = tmp.join("local");
+        let sync_dir = tmp.join("sync");
+        let data_dir = tmp.join("data");
+
+        let eff = crate::with_extension_scope(
+            Some(local_dir.clone()),
+            Some(sync_dir.clone()),
+            Some(data_dir.clone()),
+            ext_id.clone(),
+            || execute_module_settings_ui(&src, None, None, None, &inv).unwrap(),
+        );
+        match eff {
+            Effect::ShowCard(doc) => {
+                assert_eq!(doc.title.as_deref(), Some("Custom Settings"));
+                assert_eq!(doc.blocks.len(), 1);
+            }
+            other => panic!("expected ShowCard, got {other:?}"),
+        }
+
+        let ev = crate::card::CardEventPayload {
+            event: "toggle".to_owned(),
+            component: "toggle".to_owned(),
+            id: "t1".to_owned(),
+            action: Some("flip".to_owned()),
+            payload: None,
+            value: Some(serde_json::json!(true)),
+            values: HashMap::new(),
+            state: serde_json::json!({}),
+            text: String::new(),
+        };
+        let updates = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let u_cb = std::sync::Arc::clone(&updates);
+        let eff2 = crate::with_extension_scope(
+            Some(local_dir.clone()),
+            Some(sync_dir.clone()),
+            Some(data_dir),
+            ext_id.clone(),
+            || {
+                crate::with_live_card(
+                    std::sync::Arc::new(move |u, _ign| u_cb.lock().unwrap().push(u)),
+                    || execute_module_settings_ui(&src, None, Some(&ev), None, &inv).unwrap(),
+                )
+            },
+        );
+        assert!(matches!(eff2, Effect::None));
+        let stored = crate::storage::get(&sync_dir, &ext_id, "flag").unwrap();
+        assert_eq!(stored, serde_json::json!(true));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let list = updates.lock().unwrap();
+        assert!(matches!(
+            list.first(),
+            Some(crate::ui::UiUpdate::Batch { ops, .. })
+                if matches!(ops.first(), Some(crate::ui::UiOp::Toast { message, .. }) if message == "Saved flag")
+        ));
+    }
+
+    #[test]
+    fn multi_translate_extension_full_lifecycle_in_quickjs() {
+        use super::execute_module_settings_ui;
+        let Some(path) =
+            installed_extension_main_js("pkg-com.mioclip.extension.multi-translate.mioclipext")
+        else {
+            return;
+        };
+        let code = std::fs::read_to_string(&path).unwrap();
+        let src = ScriptSource::Inline(code);
+        let opts = HashMap::new();
+        let inv = test_inv("", &opts);
+        let ext_id = "com.mioclip.extension.multi-translate".to_owned();
+        let tmp =
+            std::env::temp_dir().join(format!("mioclip-exec-mt-lifecycle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let local_dir = tmp.join("local");
+        let sync_dir = tmp.join("sync");
+        let data_dir = tmp.join("data");
+
+        // 1. Open custom settings UI -> single-page reorderable engine list (no mt_tabs).
+        let eff = crate::with_extension_scope(
+            Some(local_dir.clone()),
+            Some(sync_dir.clone()),
+            Some(data_dir.clone()),
+            ext_id.clone(),
+            || execute_module_settings_ui(&src, None, None, None, &inv).unwrap(),
+        );
+        let doc = match eff {
+            Effect::ShowCard(doc) => doc,
+            other => panic!("expected ShowCard, got {other:?}"),
+        };
+        assert_eq!(doc.title.as_deref(), Some("多引擎翻译设置"));
+        assert!(
+            doc.blocks.iter().any(|b| matches!(
+                b,
+                crate::ui::CardNode::Col {
+                    common,
+                    reorderable: true,
+                    ..
+                } if common.id.as_deref() == Some("engine_list")
+            )),
+            "expected reorderable engine_list col"
+        );
+        assert!(
+            !doc.blocks
+                .iter()
+                .any(|b| matches!(b, crate::ui::CardNode::Tabs { .. })),
+            "expected no top-level tabs"
+        );
+
+        // 2. Toggle DeepL on, reorder engines via drag event, push DeepL config subpage, save & pop.
+        let ev_toggle = crate::card::CardEventPayload {
+            event: "toggle".to_owned(),
+            component: "toggle".to_owned(),
+            id: "tg_deepl".to_owned(),
+            action: Some("toggle_engine".to_owned()),
+            payload: Some(serde_json::json!("deepl")),
+            value: Some(serde_json::json!(true)),
+            values: HashMap::new(),
+            state: serde_json::json!({ "mode": "modal" }),
+            text: String::new(),
+        };
+        let ev_reorder = crate::card::CardEventPayload {
+            event: "reorder".to_owned(),
+            component: "col".to_owned(),
+            id: "engine_list".to_owned(),
+            action: Some("reorder_engines".to_owned()),
+            payload: None,
+            value: Some(serde_json::json!({
+                "itemId": "youdao",
+                "fromIndex": 5,
+                "toIndex": 4,
+                "order": ["microsoft", "google", "bilibili", "deepl", "youdao", "deeplx"]
+            })),
+            values: HashMap::new(),
+            state: serde_json::json!({ "mode": "modal" }),
+            text: String::new(),
+        };
+        let ev_open_cfg = crate::card::CardEventPayload {
+            event: "press".to_owned(),
+            component: "button".to_owned(),
+            id: "cfg_btn_deepl".to_owned(),
+            action: Some("open_engine_config".to_owned()),
+            payload: Some(serde_json::json!("deepl")),
+            value: None,
+            values: HashMap::new(),
+            state: serde_json::json!({ "mode": "modal" }),
+            text: String::new(),
+        };
+        let mut save_vals = HashMap::new();
+        save_vals.insert(
+            "inp_deepl_key".to_owned(),
+            serde_json::json!("secret-key-123:fx"),
+        );
+        save_vals.insert(
+            "inp_deepl_url".to_owned(),
+            serde_json::json!("https://api-free.deepl.com/v2/translate"),
+        );
+        let ev_save = crate::card::CardEventPayload {
+            event: "press".to_owned(),
+            component: "button".to_owned(),
+            id: "btn_save_engine_cfg".to_owned(),
+            action: Some("save_engine_config".to_owned()),
+            payload: Some(serde_json::json!("deepl")),
+            value: None,
+            values: save_vals,
+            state: serde_json::json!({ "mode": "modal", "engineId": "deepl" }),
+            text: String::new(),
+        };
+
+        let run_ev = |ev: &crate::card::CardEventPayload| {
+            let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let cap_cb = std::sync::Arc::clone(&captured);
+            crate::with_extension_scope(
+                Some(local_dir.clone()),
+                Some(sync_dir.clone()),
+                Some(data_dir.clone()),
+                ext_id.clone(),
+                || {
+                    crate::with_live_card(
+                        std::sync::Arc::new(move |upd, _| {
+                            cap_cb.lock().unwrap().push(upd);
+                        }),
+                        || {
+                            execute_module_settings_ui(&src, None, Some(ev), None, &inv).unwrap();
+                        },
+                    );
+                },
+            );
+            std::mem::take(&mut *captured.lock().unwrap())
+        };
+        run_ev(&ev_toggle);
+        run_ev(&ev_reorder);
+        let push_upds = run_ev(&ev_open_cfg);
+        assert!(
+            push_upds.iter().any(|u| matches!(
+                u,
+                crate::ui::UiUpdate::Batch { ops, .. }
+                    if ops.iter().any(|op| matches!(
+                        op,
+                        crate::ui::UiOp::PushView { doc }
+                            if doc.title.as_deref() == Some("DeepL 参数配置")
+                    ))
+            )),
+            "expected PushView for DeepL config subpage, got {push_upds:?}"
+        );
+        let save_upds = run_ev(&ev_save);
+        assert!(
+            save_upds.iter().any(|u| matches!(
+                u,
+                crate::ui::UiUpdate::Batch { ops, .. }
+                    if ops.iter().any(|op| matches!(op, crate::ui::UiOp::PopView))
+            )),
+            "expected PopView after saving engine config, got {save_upds:?}"
+        );
+
+        let prefs = crate::storage::get(&sync_dir, &ext_id, "mt_prefs").unwrap();
+        assert!(!prefs.is_null(), "mt_prefs saved in sync");
+        assert_eq!(prefs["enabled"]["deepl"], serde_json::json!(true));
+        assert_eq!(
+            prefs["order"],
+            serde_json::json!([
+                "microsoft",
+                "google",
+                "bilibili",
+                "deepl",
+                "youdao",
+                "deeplx"
+            ])
+        );
+        assert_eq!(
+            prefs["deeplUrl"],
+            serde_json::json!("https://api-free.deepl.com/v2/translate")
+        );
+        // Secret MUST stay strictly in local storage, never inside sync prefs!
+        assert!(prefs.get("deeplKey").is_none());
+        let secrets = crate::storage::get(&local_dir, &ext_id, "mt_secrets").unwrap();
+        assert!(!secrets.is_null(), "mt_secrets saved in local storage");
+        assert_eq!(secrets["deeplKey"], serde_json::json!("secret-key-123:fx"));
+        assert!(
+            crate::storage::get(&sync_dir, &ext_id, "mt_secrets")
+                .unwrap()
+                .is_null()
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

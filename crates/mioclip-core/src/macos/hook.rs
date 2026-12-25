@@ -337,6 +337,11 @@ fn snapshot(event_type: CGEventType, event: CGEventRef) -> Option<RawMouseEvent>
             fg_pid as isize,
             fg_rect,
         )
+    } else if matches!(kind, MouseEventKind::Wheel | MouseEventKind::OtherDown)
+        && BAR_ACTIVE.load(Ordering::Relaxed)
+    {
+        let (hit_hwnd, _, _, _) = crate::win::hit_test_and_fg_rects(point, 0);
+        (0, hit_hwnd, hit_hwnd, Rect::default(), 0, Rect::default())
     } else {
         (0, 0, 0, Rect::default(), 0, Rect::default())
     };

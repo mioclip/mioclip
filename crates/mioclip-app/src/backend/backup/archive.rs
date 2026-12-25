@@ -6,6 +6,7 @@
 //! - `secrets.json`: extension API keys (`local/secrets.json`), included ONLY when `includesSecrets` is true
 //! - `rule_subscriptions.json`: subscribed rules metadata (if present)
 //! - `rules/...`: locally imported rule packs (if present)
+//! - `sync_storage/...`: per-extension syncable JSON state (`mioclip.storage.sync`, if present)
 //! - `extensions/...`: installed extension directories
 //!
 //! Machine-local data under `local/` (`locals.json`, `cloud_sync.json`, `stats.json`,
@@ -266,6 +267,12 @@ pub fn create_backup_bytes(
         }
 
         add_dir_recursive(&mut zip, opts, &config_dir.join("rules"), "rules")?;
+        add_dir_recursive(
+            &mut zip,
+            opts,
+            &config_dir.join("sync_storage"),
+            "sync_storage",
+        )?;
         add_dir_recursive(&mut zip, opts, &ext_dir, "extensions")?;
         zip.finish().map_err(|e| format!("封装备份包失败: {e}"))?;
     }
@@ -407,20 +414,31 @@ pub fn restore_backup_bytes(
         .map(|f| read_bounded(f, MAX_ENTRY_BYTES, "rule_subscriptions.json"))
         .transpose()?;
 
-    // 4. Extract extensions/ and rules/ into sibling staging folders
+    // 4. Extract extensions/, rules/, and sync_storage/ into sibling staging folders
     let staging_ext = config_dir.join("extensions.restore.tmp");
     let backup_ext = config_dir.join("extensions.restore.prev");
     let target_ext = config_dir.join("extensions");
     let staging_rules = config_dir.join("rules.restore.tmp");
     let backup_rules = config_dir.join("rules.restore.prev");
     let target_rules = config_dir.join("rules");
-    for tmp in [&staging_ext, &backup_ext, &staging_rules, &backup_rules] {
+    let staging_sync_storage = config_dir.join("sync_storage.restore.tmp");
+    let backup_sync_storage = config_dir.join("sync_storage.restore.prev");
+    let target_sync_storage = config_dir.join("sync_storage");
+    for tmp in [
+        &staging_ext,
+        &backup_ext,
+        &staging_rules,
+        &backup_rules,
+        &staging_sync_storage,
+        &backup_sync_storage,
+    ] {
         if tmp.exists() {
             let _ = fs::remove_dir_all(tmp);
         }
     }
     let mut has_extensions_payload = false;
     let mut has_rules_payload = false;
+    let mut has_sync_storage_payload = false;
     for idx in 0..archive.len() {
         let entry = archive
             .by_index(idx)
@@ -436,6 +454,12 @@ pub fn restore_backup_bytes(
             ("extensions", &staging_ext, &mut has_extensions_payload)
         } else if name.starts_with("rules/") {
             ("rules", &staging_rules, &mut has_rules_payload)
+        } else if name.starts_with("sync_storage/") {
+            (
+                "sync_storage",
+                &staging_sync_storage,
+                &mut has_sync_storage_payload,
+            )
         } else {
             continue;
         };
@@ -505,6 +529,28 @@ pub fn restore_backup_bytes(
         }
     } else if target_rules.exists() {
         let _ = fs::remove_dir_all(&target_rules);
+    }
+
+    // 5c. Swap sync_storage/ atomically; remove existing sync_storage/ when backup contains none
+    if has_sync_storage_payload {
+        if target_sync_storage.exists() {
+            fs::rename(&target_sync_storage, &backup_sync_storage).map_err(|e| {
+                let _ = fs::remove_dir_all(&staging_sync_storage);
+                format!("备份现有同步存储目录失败: {e}")
+            })?;
+        }
+        if let Err(e) = fs::rename(&staging_sync_storage, &target_sync_storage) {
+            if backup_sync_storage.exists() {
+                let _ = fs::rename(&backup_sync_storage, &target_sync_storage);
+            }
+            let _ = fs::remove_dir_all(&staging_sync_storage);
+            return Err(format!("替换同步存储目录失败: {e}"));
+        }
+        if backup_sync_storage.exists() {
+            let _ = fs::remove_dir_all(&backup_sync_storage);
+        }
+    } else if target_sync_storage.exists() {
+        let _ = fs::remove_dir_all(&target_sync_storage);
     }
 
     // 6. Write settings.json (contains no secrets or machine-local fields)
@@ -744,6 +790,18 @@ mod tests {
         fs::write(dir.path().join("rule_subscriptions.json"), "[]").unwrap();
         fs::create_dir_all(dir.path().join("rules")).unwrap();
         fs::write(dir.path().join("rules/local-pack.json"), "{\"ok\":true}").unwrap();
+        fs::create_dir_all(dir.path().join("sync_storage")).unwrap();
+        fs::write(
+            dir.path().join("sync_storage/com.test.exta.json"),
+            r#"{"vocab":{"v":[{"word":"hello"}]}}"#,
+        )
+        .unwrap();
+        fs::create_dir_all(dir.path().join("local/storage")).unwrap();
+        fs::write(
+            dir.path().join("local/storage/com.test.exta.json"),
+            r#"{"tok":{"v":"keep-local"}}"#,
+        )
+        .unwrap();
 
         let other_os = if cfg!(target_os = "macos") {
             "windows"
@@ -783,6 +841,7 @@ mod tests {
         fs::create_dir_all(dir.path().join("local/rules_cache")).unwrap();
         fs::write(dir.path().join("local/rules_cache/stale-sub.json"), "{}").unwrap();
         let _ = fs::remove_file(dir.path().join("rules/local-pack.json"));
+        let _ = fs::remove_file(dir.path().join("sync_storage/com.test.exta.json"));
         let mutated_prefs = Settings {
             theme: 2,
             language: 1,
@@ -815,9 +874,15 @@ mod tests {
         assert!(ext_a.join("Config.yaml").is_file());
         assert!(!ext_b.exists());
         assert!(dir.path().join("rules/local-pack.json").is_file());
+        assert!(dir.path().join("sync_storage/com.test.exta.json").is_file());
+        assert!(
+            dir.path()
+                .join("local/storage/com.test.exta.json")
+                .is_file()
+        );
         assert!(!dir.path().join("local/rules_cache/stale-sub.json").exists());
 
-        // 4. Export & restore a 0-extension / 0-local-rule backup -> removes ExtA & rules/ cleanly
+        // 4. Export & restore a 0-extension / 0-local-rule backup -> removes ExtA, rules/, and sync_storage/ cleanly
         let empty_dir = tempfile::tempdir().unwrap();
         let (empty_zip, sum_empty) =
             create_backup_bytes(empty_dir.path(), &mutated_prefs, 0, false).unwrap();
@@ -826,5 +891,11 @@ mod tests {
         assert_eq!(rep_empty.extension_count, 0);
         assert!(!ext_a.exists());
         assert!(!dir.path().join("rules/local-pack.json").exists());
+        assert!(!dir.path().join("sync_storage/com.test.exta.json").exists());
+        assert!(
+            dir.path()
+                .join("local/storage/com.test.exta.json")
+                .is_file()
+        );
     }
 }

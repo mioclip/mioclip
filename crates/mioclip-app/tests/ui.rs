@@ -73,6 +73,8 @@ struct MockState {
     needs_ax_permission: bool,
     grant_ax_on_open: bool,
     ax_settings_opened: usize,
+    settings_ui_doc: Option<mioclip_exec::ui::ResultCardDoc>,
+    settings_ui_events: Vec<String>,
 }
 
 struct MockBackend {
@@ -142,6 +144,7 @@ fn sample_snapshot() -> AppSnapshot {
                 description: Some("复制所选文本到剪贴板".into()),
                 fields: vec![],
                 app_filter: None,
+                has_settings_ui: false,
             },
             ExtensionItem {
                 version: Some("1.2.0".into()),
@@ -243,6 +246,7 @@ fn sample_snapshot() -> AppSnapshot {
                     },
                 ],
                 app_filter: None,
+                has_settings_ui: false,
             },
             ExtensionItem {
                 version: Some("0.9.0".into()),
@@ -314,6 +318,7 @@ fn sample_snapshot() -> AppSnapshot {
                     ]),
                 }],
                 app_filter: None,
+                has_settings_ui: false,
             },
         ],
         preview: Some(vec![
@@ -506,6 +511,7 @@ impl AppBackend for MockBackend {
                         description: None,
                         fields: vec![],
                         app_filter: None,
+                        has_settings_ui: false,
                     });
                 } else {
                     st.snapshot.extensions.retain(|e| e.id != value);
@@ -535,6 +541,7 @@ impl AppBackend for MockBackend {
                         description: None,
                         fields: vec![],
                         app_filter: None,
+                        has_settings_ui: false,
                     },
                 );
                 if let Some(pid) = parent
@@ -840,6 +847,7 @@ impl AppBackend for MockBackend {
                 description: Some("AI assistant".into()),
                 fields: vec![],
                 app_filter: None,
+                has_settings_ui: false,
             });
         }
         Box::pin(async { Ok(()) })
@@ -1097,6 +1105,7 @@ impl AppBackend for MockBackend {
                 description: item.as_ref().map(|i| i.description_zh.clone()),
                 fields: Vec::new(),
                 app_filter: None,
+                has_settings_ui: false,
             });
             false
         };
@@ -1220,6 +1229,63 @@ impl AppBackend for MockBackend {
             _ => {}
         }
         Box::pin(async { Ok(()) })
+    }
+
+    fn open_extension_settings_ui(
+        &self,
+        _ext_id: &str,
+        session_id: u64,
+    ) -> async_channel::Receiver<mioclip_app::backend::CardStreamEvent> {
+        let (tx, rx) = async_channel::bounded(4);
+        let doc_opt = self.state.lock().unwrap().settings_ui_doc.clone();
+        if let Some(doc) = doc_opt {
+            let _ = tx.try_send(mioclip_app::backend::CardStreamEvent::Envelope(Box::new(
+                mioclip_exec::ui::UiEnvelope {
+                    window_id: mioclip_exec::ui::WindowId(session_id),
+                    view_id: mioclip_exec::ui::ViewId(1),
+                    generation: 1,
+                    execution_id: mioclip_exec::ui::ExecutionId(1),
+                    sequence: 1,
+                    update: mioclip_exec::ui::UiUpdate::Replace { doc: Box::new(doc) },
+                    single_entry_ignore_missing: false,
+                },
+            )));
+        }
+        let _ = tx.try_send(mioclip_app::backend::CardStreamEvent::Done);
+        rx
+    }
+
+    fn dispatch_extension_settings_event(
+        &self,
+        _ext_id: &str,
+        session_id: u64,
+        view_id: mioclip_exec::ui::ViewId,
+        generation: u64,
+        event: mioclip_exec::ui::CardEventPayload,
+    ) -> async_channel::Receiver<mioclip_app::backend::CardStreamEvent> {
+        self.state
+            .lock()
+            .unwrap()
+            .settings_ui_events
+            .push(event.action.unwrap_or_default());
+        let (tx, rx) = async_channel::bounded(4);
+        let _ = tx.try_send(mioclip_app::backend::CardStreamEvent::Envelope(Box::new(
+            mioclip_exec::ui::UiEnvelope {
+                window_id: mioclip_exec::ui::WindowId(session_id),
+                view_id,
+                generation,
+                execution_id: mioclip_exec::ui::ExecutionId(2),
+                sequence: 1,
+                update: mioclip_exec::ui::UiUpdate::single_op(mioclip_exec::ui::UiOp::Toast {
+                    message: "自定义设置已保存".into(),
+                    tone: Some("success".into()),
+                    duration_ms: Some(1500),
+                }),
+                single_entry_ignore_missing: false,
+            },
+        )));
+        let _ = tx.try_send(mioclip_app::backend::CardStreamEvent::Done);
+        rx
     }
 
     fn pick_save_backup_path(&self, default_name: String) -> LocalBoxFuture<'static, String> {
@@ -2133,6 +2199,7 @@ fn range_and_number_with_unit_controls_work() -> Result<(), String> {
                 },
             ],
             app_filter: None,
+            has_settings_ui: false,
         });
     }
     let mut app = start_app_with(
@@ -2487,6 +2554,7 @@ fn extensions_active_inactive_sections_collapse_toggle_and_version_error() -> Re
             description: None,
             fields: Vec::new(),
             app_filter: None,
+            has_settings_ui: false,
         });
     let mut app = start_app_with(
         Arc::clone(&state),
@@ -2575,6 +2643,7 @@ fn extensions_center_handles_large_list_search_and_folder_ops() -> Result<(), St
             description: None,
             fields: Vec::new(),
             app_filter: None,
+            has_settings_ui: false,
         }];
         for i in 1..=249_usize {
             let parent = if i <= 2 {
@@ -2600,6 +2669,7 @@ fn extensions_center_handles_large_list_search_and_folder_ops() -> Result<(), St
                 description: Some(format!("Synthetic item #{i}")),
                 fields: Vec::new(),
                 app_filter: None,
+                has_settings_ui: false,
             });
         }
         s.snapshot.extensions = exts;
@@ -2814,6 +2884,7 @@ mioclip.fetch({url_json}, {{
                     image_size: None,
                     bubble_id: 0,
                     window: Default::default(),
+                    card: None,
                     work_area: Some([0.0, 0.0, 1920.0, 1080.0]),
                 }));
             }
@@ -3256,6 +3327,7 @@ fn show_image_e2e_local_file_data_uri_svg_4096_limit_and_async_copy() -> Result<
             image_size: Some((320.0, 240.0)),
             bubble_id: 0,
             window: Default::default(),
+            card: None,
             work_area: Some([0.0, 0.0, 1920.0, 1080.0]),
         },
         ResultBubbleState {
@@ -3274,6 +3346,7 @@ fn show_image_e2e_local_file_data_uri_svg_4096_limit_and_async_copy() -> Result<
             image_size: Some((160.0, 160.0)),
             bubble_id: 0,
             window: Default::default(),
+            card: None,
             work_area: Some([0.0, 0.0, 1920.0, 1080.0]),
         },
         ResultBubbleState {
@@ -3292,6 +3365,7 @@ fn show_image_e2e_local_file_data_uri_svg_4096_limit_and_async_copy() -> Result<
             image_size: Some((200.0, 150.0)),
             bubble_id: 0,
             window: Default::default(),
+            card: None,
             work_area: Some([0.0, 0.0, 1920.0, 1080.0]),
         },
         ResultBubbleState {
@@ -3310,6 +3384,7 @@ fn show_image_e2e_local_file_data_uri_svg_4096_limit_and_async_copy() -> Result<
             image_size: Some((220.0, 220.0)),
             bubble_id: 0,
             window: Default::default(),
+            card: None,
             work_area: Some([0.0, 0.0, 1920.0, 1080.0]),
         },
     ];
@@ -3662,6 +3737,7 @@ fn push_installed_ext(state: &Arc<Mutex<MockState>>, id: &str, name: &str, versi
             description: None,
             fields: Vec::new(),
             app_filter: None,
+            has_settings_ui: false,
         });
 }
 
@@ -4038,6 +4114,14 @@ fn extension_app_filter_modal_and_row_badge() -> Result<(), String> {
     app.wait_for("id:expand-builtin.copy")?;
     app.press("id:expand-builtin.copy")?;
     app.wait_for("id:ext-settings-modal")?;
+    assert!(
+        app.screen().layout("id:ext-app-filter-input")?.is_none(),
+        "app filter should be collapsed out of main settings modal"
+    );
+    app.press("id:modal-more-btn")?;
+    app.wait_for("id:modal-app-filter")?;
+    app.press("id:modal-app-filter")?;
+    app.wait_for("id:ext-app-filter-view")?;
     app.wait_for("text:/生效应用/")?;
 
     // 1. Switching to "仅限以下" with 0 apps must NOT emit a no-op backend reload.
@@ -4087,6 +4171,8 @@ fn extension_app_filter_modal_and_row_badge() -> Result<(), String> {
     app.press("id:ext-app-filter-add")?;
     app.wait_for("id:ext-app-chip-code.exe")?;
     app.press("排除以下")?;
+    app.press("id:app-filter-back-btn")?;
+    app.wait_for("id:ext-settings-modal")?;
     app.press("id:settings-modal-close")?;
     app.wait_for_gone("id:ext-settings-modal", Duration::from_secs(1))?;
     app.wait_for("text:/排除 1 个应用/")?;
@@ -4111,6 +4197,10 @@ fn extension_app_filter_modal_and_row_badge() -> Result<(), String> {
     // 5. Reopening modal restores persisted filter state.
     app.press("id:expand-builtin.copy")?;
     app.wait_for("id:ext-settings-modal")?;
+    app.press("id:modal-more-btn")?;
+    app.wait_for("id:modal-app-filter")?;
+    app.press("id:modal-app-filter")?;
+    app.wait_for("id:ext-app-filter-view")?;
     app.wait_for("id:ext-app-chip-code.exe")?;
     Ok(())
 }
@@ -4148,6 +4238,8 @@ fn extension_source_viewer_back_open_folder_and_reload() -> Result<(), String> {
     let mut app = start_app_with(state.clone(), driver, 1);
     app.wait_for("id:expand-cloud.translate")?;
     app.press("id:expand-cloud.translate")?;
+    app.wait_for("id:modal-more-btn")?;
+    app.press("id:modal-more-btn")?;
     app.wait_for("id:modal-view-source")?;
     app.press("id:modal-view-source")?;
     app.wait_for("id:ext-source-viewer")?;
@@ -4282,10 +4374,742 @@ fn result_bubble_markdown_scroll_top_bar_and_pin_callback() -> Result<(), String
 }
 
 #[test]
-fn result_bubble_markdown_overflow_normal_and_tiny_work_area() -> Result<(), String> {
-    use mioclip_app::ui::action_bar::{BarPlace, ResultBubbleState, result_bubble};
+fn result_card_multi_event_select_toggle_canvas_svg_and_patch() -> Result<(), String> {
+    use mioclip_app::ui::action_bar::{BarPlace, ResultBubbleState, result_bubble_with_card};
+    use mioclip_app::ui::card_view::CardCallbacks;
+    use mioclip_exec::card::{CardEventPayload, CardNodePatch, ResultCardDoc};
     use nsh_core::prelude::*;
 
+    let raw_doc = serde_json::json!({
+        "title": "STranslate Demo",
+        "source": "hello",
+        "width": 440,
+        "maxHeight": 520,
+        "frameless": true,
+        "styles": {
+            "badge": { "bg": "#007AFF", "color": "#FFFFFF", "radius": 6, "padding": [2, 6], "fontSize": 11 }
+        },
+        "state": { "engineGroup": "default" },
+        "header": {
+            "type": "row",
+            "gap": "xs",
+            "children": [
+                {
+                    "type": "select",
+                    "id": "to",
+                    "value": "zh-CN",
+                    "options": [
+                        { "label": "中文", "value": "zh-CN" },
+                        { "label": "English", "value": "en" }
+                    ]
+                },
+                { "type": "toggle", "id": "auto_speak", "label": "朗读", "checked": true, "variant": "pill" },
+                { "type": "spacer" },
+                {
+                    "type": "button",
+                    "id": "multi",
+                    "icon": "<svg viewBox=\"0 0 24 24\"><path d=\"M5 12h14\"/></svg>",
+                    "label": "操作",
+                    "variant": "secondary",
+                    "copy": "hello-copied",
+                    "on": {
+                        "rightClick": { "action": "alt_copy", "payload": { "mode": "raw" } }
+                    }
+                }
+            ]
+        },
+        "blocks": [
+            {
+                "type": "group",
+                "id": "bilibili",
+                "title": "Bilibili",
+                "collapsible": true,
+                "children": [
+                    { "type": "markdown", "text": "**你好**" }
+                ]
+            },
+            {
+                "type": "group",
+                "id": "deepl",
+                "title": "DeepL",
+                "status": "error",
+                "collapsible": true,
+                "children": [
+                    { "type": "text", "text": "凭证无效", "tone": "danger" },
+                    { "type": "button", "id": "retry_deepl", "label": "重试", "action": "retry", "payload": "deepl", "variant": "secondary" }
+                ]
+            },
+            { "type": "divider" },
+            {
+                "type": "canvas",
+                "id": "overlay_demo",
+                "height": 34,
+                "children": [
+                    { "type": "text", "text": "PRO", "rect": { "x": 4, "y": 4 }, "style": "badge" }
+                ]
+            }
+        ]
+    });
+    let doc = serde_json::from_value::<ResultCardDoc>(raw_doc)
+        .unwrap()
+        .sanitize()
+        .expect("sanitize demo card");
+    let copied = Arc::new(Mutex::new(Vec::<String>::new()));
+    let events = Arc::new(Mutex::new(Vec::<CardEventPayload>::new()));
+    let copied_cb = Arc::clone(&copied);
+    let events_cb = Arc::clone(&events);
+
+    let fixture_id = register_test_fixture(move || {
+        mioclip_app::i18n::set_language(1);
+        let doc_sig = signal(doc.clone());
+        let state = ResultBubbleState {
+            x: 100.0,
+            y: 80.0,
+            rev: 1,
+            place: BarPlace::Below,
+            text: "hello".into(),
+            ok: true,
+            pastable: false,
+            large: false,
+            preview: true,
+            image_svg: None,
+            image_data_uri: None,
+            image_file_path: None,
+            image_size: None,
+            bubble_id: 42,
+            window: Default::default(),
+            card: Some(doc.clone()),
+            work_area: Some([0.0, 0.0, 1920.0, 1080.0]),
+        };
+        let cp = Arc::clone(&copied_cb);
+        let ev = Arc::clone(&events_cb);
+        let doc_for_patch = doc_sig;
+        let cbs = CardCallbacks {
+            on_copy: Rc::new(move |t| cp.lock().unwrap().push(t)),
+            on_paste: Rc::new(|_| {}),
+            on_speak: Rc::new(|_, _| {}),
+            on_audio: Rc::new(|_| {}),
+            on_open_url: Rc::new(|_| {}),
+            on_event: Rc::new(move |payload| {
+                let is_retry = payload.action.as_deref() == Some("retry");
+                ev.lock().unwrap().push(payload);
+                if is_retry {
+                    let patch: CardNodePatch = serde_json::from_value(serde_json::json!({
+                        "status": "ok",
+                        "children": [{ "type": "markdown", "text": "**DeepL OK**" }]
+                    }))
+                    .unwrap();
+                    if let Some(mut d) = untracked(|| doc_for_patch.try_get()) {
+                        let _ = d.apply_patch("deepl", patch);
+                        let _ = doc_for_patch.try_set(d);
+                    }
+                }
+            }),
+            ..Default::default()
+        };
+        view()
+            .p(px(16.0))
+            .w(px(640.0))
+            .h(px(600.0))
+            .child(result_bubble_with_card(
+                state,
+                Some(doc_sig),
+                Some(cbs),
+                |_| {},
+                |_| {},
+                |_| {},
+                || {},
+                None,
+            ))
+            .into_element()
+    });
+
+    let mut app = Headless::start(desktop_config(windowed_root_with::<TestHost>(move || {
+        TestHostProps { id: fixture_id }
+    })))
+    .expect("start card headless app");
+
+    app.wait_for("id:result-bubble")?;
+    app.wait_for("text:/Bilibili/")?;
+    app.wait_for("text:/凭证无效/")?;
+    app.wait_for("text:/PRO/")?;
+
+    // 1. Toggle updates values dict and emits change event with default select value preserved.
+    app.press("id:card-toggle-auto_speak")?;
+    app.wait(Duration::from_millis(30))?;
+    {
+        let evs = events.lock().unwrap();
+        let last = evs.last().expect("toggle event");
+        assert_eq!(last.event, "change");
+        assert_eq!(last.component, "toggle");
+        assert_eq!(last.value, Some(serde_json::json!(false)));
+        assert_eq!(last.values.get("to"), Some(&serde_json::json!("zh-CN")));
+        assert_eq!(
+            last.values.get("auto_speak"),
+            Some(&serde_json::json!(false))
+        );
+    }
+
+    // 2. Multi-event button: left click triggers built-in copy; right click triggers custom callback.
+    app.press("id:card-btn-multi")?;
+    app.wait(Duration::from_millis(20))?;
+    assert_eq!(
+        copied.lock().unwrap().as_slice(),
+        &["hello-copied".to_owned()]
+    );
+    app.right_click("id:card-btn-multi")?;
+    app.wait(Duration::from_millis(30))?;
+    {
+        let evs = events.lock().unwrap();
+        let last = evs.last().expect("rightClick event");
+        assert_eq!(last.event, "rightClick");
+        assert_eq!(last.action.as_deref(), Some("alt_copy"));
+        assert_eq!(last.payload, Some(serde_json::json!({ "mode": "raw" })));
+    }
+
+    // 3. Retry triggers live in-place patch on DeepL card while preserving Bilibili.
+    app.press("id:card-btn-retry_deepl")?;
+    app.wait_for("text:/DeepL OK/")?;
+    assert!(app.screen().shows("Bilibili"));
+
+    // 4. Collapsing Bilibili hides its body content.
+    assert!(app.screen().shows("你好"));
+    app.press("id:card-section-toggle-bilibili")?;
+    app.wait_for_gone("text:/你好/", Duration::from_secs(1))?;
+    Ok(())
+}
+
+#[test]
+fn result_card_input_types_max_length_shared_actions_and_debounce() -> Result<(), String> {
+    use mioclip_app::ui::action_bar::{BarPlace, ResultBubbleState, result_bubble_with_card};
+    use mioclip_app::ui::card_view::CardCallbacks;
+    use mioclip_exec::card::{CardEventPayload, ResultCardDoc};
+    use nsh_core::prelude::*;
+
+    let raw_doc = serde_json::json!({
+        "title": "Input Demo",
+        "width": 440,
+        "maxHeight": 320,
+        "actions": {
+            "doSearch": { "action": "search", "payload": { "from": "shared" } },
+            "copyQuery": { "copy": "{{values.query}}" }
+        },
+        "blocks": [
+            {
+                "type": "row",
+                "gap": "xs",
+                "children": [
+                    {
+                        "type": "input",
+                        "id": "query",
+                        "value": "",
+                        "placeholder": "关键词",
+                        "maxLength": 8,
+                        "on": {
+                            "submit": "doSearch",
+                            "change": { "action": "live", "debounceMs": 40 }
+                        }
+                    },
+                    {
+                        "type": "button",
+                        "id": "go",
+                        "label": "搜索",
+                        "variant": "primary",
+                        "on": { "press": "doSearch" }
+                    },
+                    {
+                        "type": "button",
+                        "id": "copy_q",
+                        "label": "复制",
+                        "variant": "secondary",
+                        "on": { "press": "copyQuery" }
+                    }
+                ]
+            },
+            {
+                "type": "input",
+                "id": "amount",
+                "value": "",
+                "placeholder": "数量",
+                "inputType": "integer",
+                "maxLength": 4
+            }
+        ]
+    });
+    let doc = serde_json::from_value::<ResultCardDoc>(raw_doc)
+        .unwrap()
+        .sanitize()
+        .expect("sanitize input card");
+    let copied = Arc::new(Mutex::new(Vec::<String>::new()));
+    let events = Arc::new(Mutex::new(Vec::<CardEventPayload>::new()));
+    let copied_cb = Arc::clone(&copied);
+    let events_cb = Arc::clone(&events);
+
+    let fixture_id = register_test_fixture(move || {
+        mioclip_app::i18n::set_language(1);
+        let doc_sig = signal(doc.clone());
+        let state = ResultBubbleState {
+            x: 100.0,
+            y: 80.0,
+            rev: 1,
+            place: BarPlace::Below,
+            text: "init".into(),
+            ok: true,
+            pastable: false,
+            large: false,
+            preview: true,
+            image_svg: None,
+            image_data_uri: None,
+            image_file_path: None,
+            image_size: None,
+            bubble_id: 99,
+            window: Default::default(),
+            card: Some(doc.clone()),
+            work_area: Some([0.0, 0.0, 1920.0, 1080.0]),
+        };
+        let cp = Arc::clone(&copied_cb);
+        let ev = Arc::clone(&events_cb);
+        let cbs = CardCallbacks {
+            on_copy: Rc::new(move |t| cp.lock().unwrap().push(t)),
+            on_paste: Rc::new(|_| {}),
+            on_speak: Rc::new(|_, _| {}),
+            on_audio: Rc::new(|_| {}),
+            on_open_url: Rc::new(|_| {}),
+            on_event: Rc::new(move |payload| ev.lock().unwrap().push(payload)),
+            ..Default::default()
+        };
+        view()
+            .p(px(16.0))
+            .w(px(640.0))
+            .h(px(480.0))
+            .child(result_bubble_with_card(
+                state,
+                Some(doc_sig),
+                Some(cbs),
+                |_| {},
+                |_| {},
+                |_| {},
+                || {},
+                None,
+            ))
+            .into_element()
+    });
+
+    let mut app = Headless::start(desktop_config(windowed_root_with::<TestHost>(move || {
+        TestHostProps { id: fixture_id }
+    })))
+    .expect("start input card headless app");
+
+    app.wait_for("id:card-input-query")?;
+
+    // 1. Typing over maxLength clamps to 8 chars and fires debounced change event.
+    app.type_text("id:card-input-query", "abcdefghijk")?;
+    app.wait(Duration::from_millis(90))?;
+    assert_eq!(
+        app.screen().input_field_text("id:card-input-query")?,
+        Some("abcdefgh")
+    );
+    {
+        let evs = events.lock().unwrap();
+        let chg = evs
+            .iter()
+            .find(|e| e.event == "change" && e.id == "query")
+            .expect("debounced change event");
+        assert_eq!(chg.action.as_deref(), Some("live"));
+        assert_eq!(chg.value, Some(serde_json::json!("abcdefgh")));
+    }
+
+    // 2. Integer input filters non-digits and enforces maxLength 4.
+    app.type_text("id:card-input-amount", "12ab")?;
+    app.wait(Duration::from_millis(20))?;
+    assert_eq!(
+        app.screen().input_field_text("id:card-input-amount")?,
+        Some("12")
+    );
+    app.type_text("id:card-input-amount", "3456")?;
+    app.wait(Duration::from_millis(20))?;
+    assert_eq!(
+        app.screen().input_field_text("id:card-input-amount")?,
+        Some("1234")
+    );
+
+    // 3. Shared named action with {{values.query}} interpolation copies live value without JS.
+    app.press("id:card-btn-copy_q")?;
+    app.wait(Duration::from_millis(20))?;
+    assert_eq!(copied.lock().unwrap().as_slice(), &["abcdefgh".to_owned()]);
+
+    // 4. Button press and input Enter submit both resolve the exact same named action "doSearch".
+    app.press("id:card-btn-go")?;
+    app.submit("id:card-input-query")?;
+    app.wait(Duration::from_millis(30))?;
+    let evs = events.lock().unwrap();
+    let searches: Vec<_> = evs
+        .iter()
+        .filter(|e| e.action.as_deref() == Some("search"))
+        .collect();
+    assert_eq!(searches.len(), 2);
+    assert_eq!(searches[0].event, "press");
+    assert_eq!(searches[1].event, "submit");
+    for s in searches {
+        assert_eq!(s.payload, Some(serde_json::json!({ "from": "shared" })));
+        assert_eq!(s.values.get("query"), Some(&serde_json::json!("abcdefgh")));
+        assert_eq!(s.values.get("amount"), Some(&serde_json::json!("1234")));
+    }
+    Ok(())
+}
+
+#[test]
+fn audit_result_bubble_layout_overflow_and_light_dark_contrast() -> Result<(), String> {
+    use mioclip_app::ui::action_bar::{BarPlace, ResultBubbleState, result_bubble_with_card};
+    use mioclip_app::ui::card_view::CardCallbacks;
+    use mioclip_app::ui::theme::apply_appearance;
+    use mioclip_exec::card::ResultCardDoc;
+    use nsh_core::prelude::*;
+
+    fn rgba_luminance(rgba: u32) -> f32 {
+        let r = ((rgba >> 24) & 0xFF) as f32 / 255.0;
+        let g = ((rgba >> 16) & 0xFF) as f32 / 255.0;
+        let b = ((rgba >> 8) & 0xFF) as f32 / 255.0;
+        let lin = |c: f32| {
+            if c <= 0.03928 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
+    }
+
+    fn contrast_ratio(c1: u32, c2: u32) -> f32 {
+        let l1 = rgba_luminance(c1);
+        let l2 = rgba_luminance(c2);
+        let (hi, lo) = if l1 > l2 { (l1, l2) } else { (l2, l1) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    let long_unwrapped = "https://example.com/".to_owned() + &"a".repeat(180);
+    let raw_doc = serde_json::json!({
+        "title": "STranslate Audit",
+        "source": "hello world",
+        "width": 440,
+        "maxHeight": 520,
+        "frameless": true,
+        "styles": {
+            "badge": { "bg": "#007AFF", "color": "#FFFFFF", "radius": 6, "padding": [2, 6], "fontSize": 11 }
+        },
+        "header": {
+            "type": "row",
+            "id": "hdr_row",
+            "gap": "xs",
+            "wrap": true,
+            "children": [
+                {
+                    "type": "select",
+                    "id": "from",
+                    "value": "auto",
+                    "options": [
+                        { "label": "自动检测", "value": "auto" },
+                        { "label": "English", "value": "en" }
+                    ]
+                },
+                { "type": "text", "id": "arrow", "text": "→", "tone": "muted" },
+                {
+                    "type": "select",
+                    "id": "to",
+                    "value": "zh-CN",
+                    "options": [
+                        { "label": "中文(简体)", "value": "zh-CN" },
+                        { "label": "日本語", "value": "ja" }
+                    ]
+                },
+                { "type": "toggle", "id": "auto_speak", "label": "朗读", "checked": true, "variant": "pill" },
+                { "type": "button", "id": "hdr_speak", "icon": "volume-2", "variant": "ghost" },
+                { "type": "button", "id": "hdr_copy", "icon": "copy", "variant": "ghost" }
+            ]
+        },
+        "blocks": [
+            {
+                "type": "group",
+                "id": "bilibili",
+                "title": "Bilibili",
+                "collapsible": true,
+                "children": [
+                    { "type": "text", "id": "bili_txt", "text": "你好世界" }
+                ]
+            },
+            {
+                "type": "group",
+                "id": "deepl",
+                "title": "DeepL",
+                "status": "error",
+                "collapsible": true,
+                "children": [
+                    { "type": "text", "text": "凭证无效", "tone": "danger" },
+                    {
+                        "type": "row",
+                        "gap": "xs",
+                        "children": [
+                            { "type": "button", "id": "btn_primary", "label": "主要", "variant": "primary" },
+                            { "type": "button", "id": "btn_secondary", "label": "次要", "variant": "secondary" },
+                            { "type": "button", "id": "btn_danger", "label": "危险", "variant": "danger" }
+                        ]
+                    }
+                ]
+            },
+            {
+                "type": "group",
+                "id": "youdao",
+                "title": "Youdao",
+                "collapsible": true,
+                "children": [
+                    { "type": "text", "id": "youdao_long", "text": long_unwrapped }
+                ]
+            },
+            { "type": "divider" },
+            {
+                "type": "canvas",
+                "id": "canvas_badge",
+                "height": 34,
+                "children": [
+                    { "type": "text", "id": "badge_pro", "text": "PRO", "rect": { "x": 4, "y": 4 }, "style": "badge" }
+                ]
+            },
+            {
+                "type": "col",
+                "id": "input_col",
+                "gap": "xs",
+                "children": [
+                    { "type": "text", "text": "备注" },
+                    { "type": "input", "id": "col_input", "value": "", "placeholder": "输入备注..." }
+                ]
+            }
+        ]
+    });
+    let doc = serde_json::from_value::<ResultCardDoc>(raw_doc)
+        .unwrap()
+        .sanitize()
+        .expect("sanitize audit card");
+
+    let mut issues = Vec::<String>::new();
+
+    for (mode_name, appearance) in [("light", 2u8), ("dark", 1u8)] {
+        let doc_mode = doc.clone();
+        let fixture_id = register_test_fixture(move || {
+            apply_appearance(0, appearance, "window", "blue");
+            let doc_sig = signal(doc_mode.clone());
+            let state = ResultBubbleState {
+                x: 100.0,
+                y: 80.0,
+                rev: 1,
+                place: BarPlace::Below,
+                text: "hello world".into(),
+                ok: true,
+                pastable: false,
+                large: false,
+                preview: true,
+                image_svg: None,
+                image_data_uri: None,
+                image_file_path: None,
+                image_size: None,
+                bubble_id: 101,
+                window: Default::default(),
+                card: Some(doc_mode.clone()),
+                work_area: Some([0.0, 0.0, 1920.0, 1080.0]),
+            };
+            let cbs = CardCallbacks {
+                on_copy: Rc::new(|_| {}),
+                on_paste: Rc::new(|_| {}),
+                on_speak: Rc::new(|_, _| {}),
+                on_audio: Rc::new(|_| {}),
+                on_open_url: Rc::new(|_| {}),
+                ..Default::default()
+            };
+            view()
+                .p(px(16.0))
+                .w(px(640.0))
+                .h(px(640.0))
+                .child(result_bubble_with_card(
+                    state,
+                    Some(doc_sig),
+                    Some(cbs),
+                    |_| {},
+                    |_| {},
+                    |_| {},
+                    || {},
+                    None,
+                ))
+                .into_element()
+        });
+
+        let mut app = Headless::start(desktop_config(windowed_root_with::<TestHost>(move || {
+            TestHostProps { id: fixture_id }
+        })))
+        .expect("start audit card app");
+
+        app.wait_for("id:result-bubble")?;
+        app.wait_for("id:card-input-col_input")?;
+        app.wait(Duration::from_millis(20))?;
+
+        let screen = app.screen();
+        let bubble = screen
+            .layout("id:result-bubble")?
+            .ok_or("missing result-bubble")?;
+        let bx0 = bubble.bounds.origin.x.0;
+        let bx1 = bx0 + bubble.bounds.size.width.0;
+        let by0 = bubble.bounds.origin.y.0;
+        let by1 = by0 + bubble.bounds.size.height.0;
+
+        println!(
+            "AUDIT_CARD[{mode_name}] bubble=({bx0:.1},{by0:.1})..({bx1:.1},{by1:.1}) w={:.1} h={:.1}",
+            bubble.bounds.size.width.0, bubble.bounds.size.height.0
+        );
+        let bh = by1 - by0;
+        if bh < 200.0 || bh > 521.0 {
+            issues.push(format!(
+                "[{mode_name}] result-bubble height out of range: {bh:.1} (expected 200..=520)"
+            ));
+        }
+
+        let all_ids = [
+            "card-select-from",
+            "card-node-arrow",
+            "card-select-to",
+            "card-toggle-auto_speak",
+            "card-btn-hdr_speak",
+            "card-btn-hdr_copy",
+            "card-section-bilibili",
+            "card-section-deepl",
+            "card-btn-btn_primary",
+            "card-btn-btn_secondary",
+            "card-btn-btn_danger",
+            "card-section-youdao",
+            "card-node-youdao_long",
+            "card-node-canvas_badge",
+            "card-node-badge_pro",
+            "card-input-col_input",
+        ];
+        for id in all_ids {
+            let sel = format!("id:{id}");
+            let Some(layout) = screen.layout(&sel)? else {
+                issues.push(format!("[{mode_name}] missing layout for {id}"));
+                continue;
+            };
+            let x0 = layout.bounds.origin.x.0;
+            let x1 = x0 + layout.bounds.size.width.0;
+            let y0 = layout.bounds.origin.y.0;
+            let y1 = y0 + layout.bounds.size.height.0;
+            if layout.hidden {
+                issues.push(format!("[{mode_name}] {id} is hidden"));
+            }
+            if x0 < bx0 - 1.0 || x1 > bx1 + 1.0 {
+                issues.push(format!(
+                    "[{mode_name}] {id} horizontal overflow: [{x0:.1}..{x1:.1}] outside bubble [{bx0:.1}..{bx1:.1}]"
+                ));
+            }
+            if id == "card-input-col_input" {
+                let h = y1 - y0;
+                println!(
+                    "AUDIT_CARD[{mode_name}] col_input h={h:.1} w={:.1}",
+                    x1 - x0
+                );
+                if h > 42.0 {
+                    issues.push(format!(
+                        "[{mode_name}] card-input-col_input stretched vertically: h={h:.1}pt (> 42.0pt)"
+                    ));
+                }
+            }
+        }
+
+        // Check same-row horizontal overlap inside header row.
+        let hdr_ids = [
+            "card-select-from",
+            "card-node-arrow",
+            "card-select-to",
+            "card-toggle-auto_speak",
+            "card-btn-hdr_speak",
+            "card-btn-hdr_copy",
+        ];
+        let mut hdr_rects = Vec::new();
+        for id in hdr_ids {
+            if let Some(l) = screen.layout(&format!("id:{id}"))? {
+                hdr_rects.push((
+                    id,
+                    l.bounds.origin.x.0,
+                    l.bounds.origin.x.0 + l.bounds.size.width.0,
+                    l.bounds.origin.y.0,
+                    l.bounds.origin.y.0 + l.bounds.size.height.0,
+                ));
+            }
+        }
+        for i in 0..hdr_rects.len() {
+            for j in (i + 1)..hdr_rects.len() {
+                let (a, ax0, ax1, ay0, ay1) = hdr_rects[i];
+                let (b, bx0_, bx1_, by0_, by1_) = hdr_rects[j];
+                let same_row = (ay0 - by0_).abs() < 4.0 || (ay1 - by1_).abs() < 4.0;
+                let horiz_overlap = ax0 < bx1_ - 0.5 && bx0_ < ax1 - 0.5;
+                if same_row && horiz_overlap {
+                    issues.push(format!(
+                        "[{mode_name}] header overlap {a}[{ax0:.1}..{ax1:.1}, y={ay0:.1}] vs {b}[{bx0_:.1}..{bx1_:.1}, y={by0_:.1}]"
+                    ));
+                }
+            }
+        }
+
+        // Hover secondary/primary/danger/pill toggle and inspect computed background styles.
+        let _ = screen;
+        for ctrl in [
+            "id:card-btn-btn_primary",
+            "id:card-btn-btn_secondary",
+            "id:card-btn-btn_danger",
+            "id:card-toggle-auto_speak",
+        ] {
+            let before = app
+                .screen()
+                .view_style(ctrl)?
+                .and_then(|s| s.background_color);
+            app.hover(ctrl)?;
+            app.wait(Duration::from_millis(20))?;
+            let after_screen = app.screen();
+            let after = after_screen
+                .view_style(ctrl)?
+                .and_then(|s| s.background_color);
+            let bg = after.or(before);
+            println!(
+                "AUDIT_CONTRAST[{mode_name}] {ctrl} before_bg={before:#x?} after_hover_bg={after:#x?}"
+            );
+            if let Some(bg_rgba) = bg {
+                let alpha = bg_rgba & 0xFF;
+                if alpha >= 0xC0 {
+                    // Check pure-white text buttons against solid background.
+                    if ctrl.contains("primary")
+                        || ctrl.contains("danger")
+                        || ctrl.contains("auto_speak")
+                    {
+                        let ratio = contrast_ratio(bg_rgba, 0xFFFF_FFFF);
+                        println!("AUDIT_CONTRAST[{mode_name}] {ctrl} vs white ratio={ratio:.2}");
+                        if ratio < 3.0 {
+                            issues.push(format!(
+                                "[{mode_name}] low contrast on {ctrl}: bg={bg_rgba:#010x} vs white ratio={ratio:.2}"
+                            ));
+                        }
+                    }
+                    // On secondary light button, ensure not blending into white text.
+                    if mode_name == "light" && ctrl.contains("secondary") {
+                        let ratio = contrast_ratio(bg_rgba, 0x1D1D_1FFF);
+                        if ratio < 4.5 {
+                            issues.push(format!(
+                                "[{mode_name}] low contrast on {ctrl}: bg={bg_rgba:#010x} vs dark text ratio={ratio:.2}"
+                            ));
+                        }
+                    }
+                }
+            } else {
+                issues.push(format!("[{mode_name}] missing background_color on {ctrl}"));
+            }
+        }
+    }
+
+    // Markdown bubble overflow check at normal (1920x1080) and tiny (800x260) work_area.
     let md_body = format!(
         "# Audit\n\nhttps://example.com/{}\n\n```rust\nlet very_long_line = \"{}\";\n```\n\n{}",
         "x".repeat(200),
@@ -4321,13 +5145,21 @@ fn result_bubble_markdown_overflow_normal_and_tiny_work_area() -> Result<(), Str
                     show_pin: Some(true),
                     ..Default::default()
                 },
+                card: None,
                 work_area: Some(wa),
             };
             view()
                 .p(px(16.0))
                 .w(px(760.0))
                 .h(px(640.0))
-                .child(result_bubble(state, |_| {}, |_| {}, |_| {}, || {}, None))
+                .child(mioclip_app::ui::action_bar::result_bubble(
+                    state,
+                    |_| {},
+                    |_| {},
+                    |_| {},
+                    || {},
+                    None,
+                ))
                 .into_element()
         });
         let mut app = Headless::start(desktop_config(windowed_root_with::<TestHost>(move || {
@@ -4348,50 +5180,543 @@ fn result_bubble_markdown_overflow_normal_and_tiny_work_area() -> Result<(), Str
         let md_node = screen
             .layout("id:result-markdown-view")?
             .ok_or("missing result-markdown-view")?;
-        assert!(bw <= max_w + 1.0, "[md:{case_name}] width {bw} > {max_w}");
-        assert!(bh <= max_h + 1.0, "[md:{case_name}] height {bh} > {max_h}");
-        assert!(
-            bh >= max_h - 40.0,
-            "[md:{case_name}] bubble collapsed: height {bh} < {}",
-            max_h - 40.0
+        println!(
+            "AUDIT_MD[{case_name}] bubble=({bw:.1}x{bh:.1}) md_w={:.1} md_y={:.1}",
+            md_node.bounds.size.width.0, md_node.bounds.origin.y.0
         );
-        let mut prev_right = bx0;
-        for id in [
+        if bw > max_w + 1.0 {
+            issues.push(format!("[md:{case_name}] bubble width {bw:.1} > {max_w}"));
+        }
+        if bh > max_h + 1.0 {
+            issues.push(format!("[md:{case_name}] bubble height {bh:.1} > {max_h}"));
+        }
+        let min_h = max_h - 40.0;
+        if bh < min_h {
+            issues.push(format!(
+                "[md:{case_name}] bubble collapsed: height {bh:.1} < {min_h:.1}"
+            ));
+        }
+        let top_ids = [
             "result-paste-btn",
             "result-copy-btn",
             "result-pin-btn",
             "result-close-btn",
-        ] {
+        ];
+        let mut prev_right = bx0;
+        for id in top_ids {
             let btn = screen
                 .layout(&format!("id:{id}"))?
                 .ok_or_else(|| format!("missing {id}"))?;
             let x0 = btn.bounds.origin.x.0;
             let x1 = x0 + btn.bounds.size.width.0;
             let y0 = btn.bounds.origin.y.0;
-            assert!(x0 >= bx0 - 0.5 && x1 <= bx1 + 0.5, "{id} escaped bubble x");
-            assert!(x0 >= prev_right - 0.5, "{id} overlaps previous button");
-            assert!(y0 < md_node.bounds.origin.y.0, "{id} not above markdown");
+            if x0 < bx0 - 0.5 || x1 > bx1 + 0.5 {
+                issues.push(format!(
+                    "[md:{case_name}] {id} escaped bubble x: [{x0:.1}..{x1:.1}] vs [{bx0:.1}..{bx1:.1}]"
+                ));
+            }
+            if x0 < prev_right - 0.5 {
+                issues.push(format!(
+                    "[md:{case_name}] {id} overlaps previous button ({x0:.1} < {prev_right:.1})"
+                ));
+            }
+            if y0 >= md_node.bounds.origin.y.0 {
+                issues.push(format!(
+                    "[md:{case_name}] {id} not above markdown view ({y0:.1} >= {:.1})",
+                    md_node.bounds.origin.y.0
+                ));
+            }
             prev_right = x1;
         }
     }
+
+    assert!(
+        issues.is_empty(),
+        "AUDIT_LAYOUT_ISSUES ({}):\n{}",
+        issues.len(),
+        issues.join("\n")
+    );
+    Ok(())
+}
+
+#[test]
+fn audit_result_card_anomalies_focus_preservation_and_perf() -> Result<(), String> {
+    use std::time::Instant;
+
+    use mioclip_app::ui::action_bar::{BarPlace, ResultBubbleState, result_bubble_with_card};
+    use mioclip_app::ui::card_view::CardCallbacks;
+    use mioclip_exec::card::{CardNodePatch, ResultCardDoc};
+    use nsh_core::prelude::*;
+
+    // 1. Fault tolerance: empty blocks, empty select options, malicious SVG, unknown action/style.
+    let bad_doc = serde_json::from_value::<ResultCardDoc>(serde_json::json!({
+        "title": "Fault Test",
+        "blocks": []
+    }))
+    .unwrap()
+    .sanitize()
+    .expect("sanitize empty blocks");
+    let anomaly_doc = serde_json::from_value::<ResultCardDoc>(serde_json::json!({
+        "title": "Anomaly Test",
+        "blocks": [
+            { "type": "select", "id": "empty_sel", "value": "", "options": [], "style": "missing_style" },
+            { "type": "icon", "id": "bad_icon", "name": "<svg><script>alert(1)</script></svg>" },
+            { "type": "image", "id": "bad_img", "src": "<svg><script>alert(1)</script></svg>" },
+            {
+                "type": "button",
+                "id": "bad_btn",
+                "label": "危险按钮",
+                "icon": "<svg><script>alert(1)</script></svg>",
+                "style": "missing_style",
+                "on": { "press": "missing_action" }
+            }
+        ]
+    }))
+    .unwrap()
+    .sanitize()
+    .expect("sanitize anomaly doc");
+    for (name, d) in [("empty_blocks", bad_doc), ("anomalies", anomaly_doc)] {
+        let fid = register_test_fixture(move || {
+            let doc_sig = signal(d.clone());
+            let state = ResultBubbleState {
+                x: 80.0,
+                y: 80.0,
+                rev: 1,
+                place: BarPlace::Below,
+                text: "".into(),
+                ok: true,
+                pastable: false,
+                large: false,
+                preview: true,
+                image_svg: None,
+                image_data_uri: None,
+                image_file_path: None,
+                image_size: None,
+                bubble_id: 300,
+                window: Default::default(),
+                card: Some(d.clone()),
+                work_area: Some([0.0, 0.0, 1920.0, 1080.0]),
+            };
+            let cbs = CardCallbacks {
+                on_copy: Rc::new(|_| {}),
+                on_paste: Rc::new(|_| {}),
+                on_speak: Rc::new(|_, _| {}),
+                on_audio: Rc::new(|_| {}),
+                on_open_url: Rc::new(|_| {}),
+                ..Default::default()
+            };
+            view()
+                .p(px(16.0))
+                .w(px(520.0))
+                .h(px(400.0))
+                .child(result_bubble_with_card(
+                    state,
+                    Some(doc_sig),
+                    Some(cbs),
+                    |_| {},
+                    |_| {},
+                    |_| {},
+                    || {},
+                    None,
+                ))
+                .into_element()
+        });
+        let mut app = Headless::start(desktop_config(windowed_root_with::<TestHost>(move || {
+            TestHostProps { id: fid }
+        })))
+        .expect("start anomaly app");
+        app.wait_for("id:result-bubble")?;
+        if name == "anomalies" {
+            app.press("id:card-btn-bad_btn")?;
+            app.wait(Duration::from_millis(20))?;
+            // Press empty select should not panic either.
+            let _ = app.press("id:card-select-empty_sel");
+            app.wait(Duration::from_millis(20))?;
+        }
+    }
+    println!("AUDIT_ANOMALIES ok");
+
+    // 2. Live patchUI isolation: header Input text + focus + collapsed sibling Card preserved.
+    let iso_doc = serde_json::from_value::<ResultCardDoc>(serde_json::json!({
+        "title": "Isolation",
+        "width": 440,
+        "maxHeight": 460,
+        "header": {
+            "type": "row",
+            "gap": "xs",
+            "children": [
+                { "type": "input", "id": "q", "value": "", "placeholder": "search" },
+                { "type": "button", "id": "patch_b1", "label": "更新B1", "action": "patch_b1" }
+            ]
+        },
+        "blocks": [
+            {
+                "type": "group",
+                "id": "b0",
+                "title": "Card B0",
+                "collapsible": true,
+                "children": [{ "type": "text", "text": "B0 内容" }]
+            },
+            {
+                "type": "group",
+                "id": "b1",
+                "title": "Card B1",
+                "collapsible": true,
+                "children": [{ "type": "text", "text": "B1 初始" }]
+            }
+        ]
+    }))
+    .unwrap()
+    .sanitize()
+    .expect("sanitize isolation doc");
+
+    let patch_tx: Arc<Mutex<Option<async_channel::Sender<CardNodePatch>>>> =
+        Arc::new(Mutex::new(None));
+    let patch_tx_setup = Arc::clone(&patch_tx);
+    let iso_fid = register_test_fixture(move || {
+        let doc_sig = signal(iso_doc.clone());
+        let (tx, rx) = async_channel::unbounded::<CardNodePatch>();
+        *patch_tx_setup.lock().unwrap() = Some(tx);
+        spawn(async move {
+            while let Ok(patch) = rx.recv().await {
+                if let Some(mut d) = untracked(|| doc_sig.try_get()) {
+                    let _ = d.apply_patch("b1", patch);
+                    let _ = doc_sig.try_set(d);
+                }
+            }
+        });
+        let state = ResultBubbleState {
+            x: 80.0,
+            y: 80.0,
+            rev: 1,
+            place: BarPlace::Below,
+            text: "iso".into(),
+            ok: true,
+            pastable: false,
+            large: false,
+            preview: true,
+            image_svg: None,
+            image_data_uri: None,
+            image_file_path: None,
+            image_size: None,
+            bubble_id: 301,
+            window: Default::default(),
+            card: Some(iso_doc.clone()),
+            work_area: Some([0.0, 0.0, 1920.0, 1080.0]),
+        };
+        let cbs = CardCallbacks {
+            on_copy: Rc::new(|_| {}),
+            on_paste: Rc::new(|_| {}),
+            on_speak: Rc::new(|_, _| {}),
+            on_audio: Rc::new(|_| {}),
+            on_open_url: Rc::new(|_| {}),
+            ..Default::default()
+        };
+        view()
+            .p(px(16.0))
+            .w(px(560.0))
+            .h(px(520.0))
+            .child(result_bubble_with_card(
+                state,
+                Some(doc_sig),
+                Some(cbs),
+                |_| {},
+                |_| {},
+                |_| {},
+                || {},
+                None,
+            ))
+            .into_element()
+    });
+    let mut app = Headless::start(desktop_config(windowed_root_with::<TestHost>(move || {
+        TestHostProps { id: iso_fid }
+    })))
+    .expect("start iso app");
+    app.wait_for("id:card-input-q")?;
+    app.type_text("id:card-input-q", "hello")?;
+    app.press("id:card-section-toggle-b0")?;
+    app.wait_for_gone("text:/B0 内容/", Duration::from_secs(1))?;
+
+    let b1_patch: CardNodePatch = serde_json::from_value(serde_json::json!({
+        "status": "ok",
+        "children": [{ "type": "text", "text": "B1 已更新" }]
+    }))
+    .unwrap();
+    patch_tx
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .try_send(b1_patch)
+        .unwrap();
+    app.wait_for("text:/B1 已更新/")?;
+
+    assert_eq!(
+        app.screen().input_field_text("id:card-input-q")?,
+        Some("hello"),
+        "Input text in header should survive sibling card patch"
+    );
+    assert!(
+        !app.screen().shows("B0 内容"),
+        "Collapsed sibling card B0 should stay collapsed after B1 patch"
+    );
+    // Record header node id identity before/after patch to verify no remount.
+    let q_id_before = app
+        .screen()
+        .layout_nodes()
+        .into_iter()
+        .find(|n| n.test_id.as_deref() == Some("card-input-q"))
+        .map(|n| n.id);
+    let b1_patch_2: CardNodePatch = serde_json::from_value(serde_json::json!({
+        "status": "ok",
+        "children": [{ "type": "text", "text": "B1 第二次更新" }]
+    }))
+    .unwrap();
+    patch_tx
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .try_send(b1_patch_2)
+        .unwrap();
+    app.wait_for("text:/B1 第二次更新/")?;
+    let q_id_after = app
+        .screen()
+        .layout_nodes()
+        .into_iter()
+        .find(|n| n.test_id.as_deref() == Some("card-input-q"))
+        .map(|n| n.id);
+    println!("AUDIT_ISOLATION header_input_node_id before={q_id_before:?} after={q_id_after:?}");
+    assert_eq!(
+        q_id_before, q_id_after,
+        "Header input node was remounted by patching sibling card b1!"
+    );
+
+    // 3. Performance benchmark: 8 collapsible Card sections (~110 nodes + Markdown each), 30 sequential patchUI updates.
+    let sections: Vec<serde_json::Value> = (0..8)
+        .map(|i| {
+            serde_json::json!({
+                "type": "group",
+                "id": format!("card_{i}"),
+                "title": format!("Engine {i}"),
+                "collapsible": true,
+                "children": [
+                    { "type": "markdown", "text": format!("### Result {i}\n- **Line 1** for `engine_{i}`\n- Line 2 translation sample\n- Line 3 example sentence") },
+                    { "type": "divider" },
+                    {
+                        "type": "row",
+                        "gap": "xs",
+                        "children": [
+                            { "type": "text", "text": format!("ms: {}", 100 + i * 15), "tone": "muted", "size": "xs" },
+                            { "type": "spacer" },
+                            { "type": "button", "id": format!("spk_{i}"), "icon": "volume-2", "variant": "ghost" },
+                            { "type": "button", "id": format!("cp_{i}"), "icon": "copy", "variant": "ghost" },
+                            { "type": "button", "id": format!("rt_{i}"), "label": "Retry", "variant": "secondary" },
+                            { "type": "icon", "name": "sparkles", "size": 12.0 }
+                        ]
+                    },
+                    {
+                        "type": "row",
+                        "gap": "xs",
+                        "children": [
+                            { "type": "text", "text": "Tag:", "size": "xs", "tone": "muted" },
+                            { "type": "text", "text": "fast", "size": "xs" },
+                            { "type": "text", "text": "cached", "size": "xs" },
+                            { "type": "text", "text": "v2", "size": "xs" }
+                        ]
+                    }
+                ]
+            })
+        })
+        .collect();
+    let heavy_doc = serde_json::from_value::<ResultCardDoc>(serde_json::json!({
+        "title": "Perf Bench",
+        "width": 460,
+        "maxHeight": 600,
+        "frameless": true,
+        "header": {
+            "type": "row",
+            "gap": "xs",
+            "children": [
+                { "type": "input", "id": "perf_q", "value": "benchmark", "placeholder": "filter" },
+                { "type": "button", "id": "perf_go", "label": "Go", "variant": "primary" }
+            ]
+        },
+        "blocks": sections
+    }))
+    .unwrap()
+    .sanitize()
+    .expect("sanitize heavy doc");
+
+    let perf_tx: Arc<Mutex<Option<async_channel::Sender<CardNodePatch>>>> =
+        Arc::new(Mutex::new(None));
+    let perf_tx_setup = Arc::clone(&perf_tx);
+    let t_mount = Instant::now();
+    let perf_fid = register_test_fixture(move || {
+        let doc_sig = signal(heavy_doc.clone());
+        let (tx, rx) = async_channel::unbounded::<CardNodePatch>();
+        *perf_tx_setup.lock().unwrap() = Some(tx);
+        spawn(async move {
+            while let Ok(patch) = rx.recv().await {
+                if let Some(mut d) = untracked(|| doc_sig.try_get()) {
+                    let _ = d.apply_patch("card_3", patch);
+                    let _ = doc_sig.try_set(d);
+                }
+            }
+        });
+        let state = ResultBubbleState {
+            x: 80.0,
+            y: 80.0,
+            rev: 1,
+            place: BarPlace::Below,
+            text: "bench".into(),
+            ok: true,
+            pastable: false,
+            large: false,
+            preview: true,
+            image_svg: None,
+            image_data_uri: None,
+            image_file_path: None,
+            image_size: None,
+            bubble_id: 302,
+            window: Default::default(),
+            card: Some(heavy_doc.clone()),
+            work_area: Some([0.0, 0.0, 1920.0, 1080.0]),
+        };
+        let cbs = CardCallbacks {
+            on_copy: Rc::new(|_| {}),
+            on_paste: Rc::new(|_| {}),
+            on_speak: Rc::new(|_, _| {}),
+            on_audio: Rc::new(|_| {}),
+            on_open_url: Rc::new(|_| {}),
+            ..Default::default()
+        };
+        view()
+            .p(px(16.0))
+            .w(px(640.0))
+            .h(px(680.0))
+            .child(result_bubble_with_card(
+                state,
+                Some(doc_sig),
+                Some(cbs),
+                |_| {},
+                |_| {},
+                |_| {},
+                || {},
+                None,
+            ))
+            .into_element()
+    });
+    let mut app = Headless::start(desktop_config(windowed_root_with::<TestHost>(move || {
+        TestHostProps { id: perf_fid }
+    })))
+    .expect("start perf app");
+    app.wait_for("id:card-section-card_7")?;
+    let mount_ms = t_mount.elapsed().as_secs_f64() * 1000.0;
+    let node_count = app.screen().layout_nodes().len();
+
+    let t_patch = Instant::now();
+    let tx = perf_tx.lock().unwrap().clone().unwrap();
+    for step in 1..=30u32 {
+        let patch: CardNodePatch = serde_json::from_value(serde_json::json!({
+            "status": if step == 30 { "ok" } else { "loading" },
+            "children": [
+                { "type": "markdown", "text": format!("### Result 3 (step {step})\n- Streaming token **#{step}**") }
+            ]
+        }))
+        .unwrap();
+        tx.try_send(patch).unwrap();
+        app.wait_for(&format!("text:/step {step}/"))?;
+    }
+    let patch_total_ms = t_patch.elapsed().as_secs_f64() * 1000.0;
+    let patch_avg_ms = patch_total_ms / 30.0;
+
+    println!(
+        "AUDIT_PERF nodes={node_count} mount_ms={mount_ms:.2} patch30_total_ms={patch_total_ms:.2} patch_avg_ms={patch_avg_ms:.2}"
+    );
+    assert!(
+        patch_total_ms < 2000.0,
+        "30x patchUI too slow: {patch_total_ms:.2}ms"
+    );
     Ok(())
 }
 
 #[test]
 fn result_bubble_window_opts_hide_copy_pin_but_always_keep_close() -> Result<(), String> {
-    use mioclip_app::ui::action_bar::{BarPlace, ResultBubbleState, result_bubble};
-    use mioclip_exec::BubbleWindowOpts;
+    use mioclip_app::ui::action_bar::{
+        BarPlace, ResultBubbleState, result_bubble, result_bubble_with_card,
+    };
+    use mioclip_app::ui::card_view::CardCallbacks;
+    use mioclip_exec::{BubbleWindowOpts, card::ResultCardDoc};
     use nsh_core::prelude::*;
 
+    let hide_opts = BubbleWindowOpts {
+        show_copy: Some(false),
+        show_pin: Some(false),
+        ..Default::default()
+    };
     let closed_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let closed_txt = Arc::clone(&closed_count);
+    let closed_card = Arc::clone(&closed_count);
 
     let fid = register_test_fixture(move || {
         mioclip_app::i18n::set_language(0);
-        let default_state = ResultBubbleState {
+        let txt_state = ResultBubbleState {
             x: 80.0,
             y: 80.0,
             rev: 1,
+            place: BarPlace::Below,
+            text: "# Note\n\nBody text".into(),
+            ok: true,
+            pastable: false,
+            large: false,
+            preview: true,
+            image_svg: None,
+            image_data_uri: None,
+            image_file_path: None,
+            image_size: None,
+            bubble_id: 401,
+            window: hide_opts,
+            card: None,
+            work_area: Some([0.0, 0.0, 1920.0, 1080.0]),
+        };
+        let card_doc = serde_json::from_value::<ResultCardDoc>(serde_json::json!({
+            "title": "Hidden Controls",
+            "window": {
+                "showCopy": false,
+                "showPin": false
+            },
+            "blocks": [{ "type": "text", "text": "Hello Card" }]
+        }))
+        .unwrap()
+        .sanitize()
+        .unwrap();
+        let doc_sig = signal(card_doc.clone());
+        let card_state = ResultBubbleState {
+            x: 80.0,
+            y: 80.0,
+            rev: 2,
+            place: BarPlace::Below,
+            text: "Hello Card".into(),
+            ok: true,
+            pastable: false,
+            large: false,
+            preview: true,
+            image_svg: None,
+            image_data_uri: None,
+            image_file_path: None,
+            image_size: None,
+            bubble_id: 402,
+            window: card_doc.window.clone(),
+            card: Some(card_doc),
+            work_area: Some([0.0, 0.0, 1920.0, 1080.0]),
+        };
+        let c1 = Arc::clone(&closed_txt);
+        let c2 = Arc::clone(&closed_card);
+        let default_state = ResultBubbleState {
+            x: 80.0,
+            y: 80.0,
+            rev: 3,
             place: BarPlace::Below,
             text: "# Default\n\nPin should be off".into(),
             ok: true,
@@ -4402,33 +5727,11 @@ fn result_bubble_window_opts_hide_copy_pin_but_always_keep_close() -> Result<(),
             image_data_uri: None,
             image_file_path: None,
             image_size: None,
-            bubble_id: 401,
+            bubble_id: 403,
             window: BubbleWindowOpts::default(),
+            card: None,
             work_area: Some([0.0, 0.0, 1920.0, 1080.0]),
         };
-        let hidden_state = ResultBubbleState {
-            x: 80.0,
-            y: 80.0,
-            rev: 2,
-            place: BarPlace::Below,
-            text: "# Hidden\n\nBody text".into(),
-            ok: true,
-            pastable: false,
-            large: false,
-            preview: true,
-            image_svg: None,
-            image_data_uri: None,
-            image_file_path: None,
-            image_size: None,
-            bubble_id: 402,
-            window: BubbleWindowOpts {
-                show_copy: Some(false),
-                show_pin: Some(false),
-                ..Default::default()
-            },
-            work_area: Some([0.0, 0.0, 1920.0, 1080.0]),
-        };
-        let c1 = Arc::clone(&closed_txt);
         view()
             .p(px(16.0))
             .w(px(640.0))
@@ -4443,12 +5746,24 @@ fn result_bubble_window_opts_hide_copy_pin_but_always_keep_close() -> Result<(),
                 None,
             )))
             .child(view().test_id("txt-wrap").child(result_bubble(
-                hidden_state,
+                txt_state,
                 |_| {},
                 |_| {},
                 |_| {},
                 move || {
                     c1.fetch_add(1, Ordering::AcqRel);
+                },
+                None,
+            )))
+            .child(view().test_id("card-wrap").child(result_bubble_with_card(
+                card_state,
+                Some(doc_sig),
+                Some(CardCallbacks::default()),
+                |_| {},
+                |_| {},
+                |_| {},
+                move || {
+                    c2.fetch_add(1, Ordering::AcqRel);
                 },
                 None,
             )))
@@ -4469,27 +5784,38 @@ fn result_bubble_window_opts_hide_copy_pin_but_always_keep_close() -> Result<(),
     );
 
     app.wait_for("id:txt-wrap >> id:result-close-btn")?;
+    app.wait_for("id:card-wrap >> id:result-close-btn")?;
     assert!(!app.screen().matches("id:txt-wrap >> id:result-copy-btn")?);
     assert!(!app.screen().matches("id:txt-wrap >> id:result-pin-btn")?);
+    assert!(!app.screen().matches("id:card-wrap >> id:result-copy-btn")?);
+    assert!(!app.screen().matches("id:card-wrap >> id:result-pin-btn")?);
+
     app.press("id:txt-wrap >> id:result-close-btn")?;
-    assert_eq!(closed_count.load(Ordering::Acquire), 1);
+    app.press("id:card-wrap >> id:result-close-btn")?;
+    assert_eq!(closed_count.load(Ordering::Acquire), 2);
     Ok(())
 }
 
 #[test]
-fn detached_bubble_toggles_always_on_top() -> Result<(), String> {
-    use mioclip_app::ui::action_bar::{BarPlace, ResultBubbleState, pinned_result_bubble};
-    use mioclip_exec::BubbleWindowOpts;
+fn detached_bubble_toggles_always_on_top_and_card_window_actions() -> Result<(), String> {
+    use mioclip_app::ui::action_bar::{
+        BarPlace, ResultBubbleState, pinned_card_bubble, pinned_result_bubble,
+    };
+    use mioclip_app::ui::card_view::CardCallbacks;
+    use mioclip_exec::{BubbleWindowOpts, card::ResultCardDoc};
     use nsh_core::prelude::*;
 
-    let closed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let closed_cb = Arc::clone(&closed);
+    let counts = Arc::new(Mutex::new((0usize, 0usize, 0usize, 0usize))); // (detach, pin, close, win_close)
+    let c_detach = Arc::clone(&counts);
+    let c_pin = Arc::clone(&counts);
+    let c_close = Arc::clone(&counts);
+    let c_win_close = Arc::clone(&counts);
 
     let fid = register_test_fixture(move || {
         mioclip_app::i18n::set_language(0);
-        let fb = signal(None::<SharedString>);
-        let top = signal(false);
-        let state = ResultBubbleState {
+        let fb_txt = signal(None::<SharedString>);
+        let top_txt = signal(false);
+        let txt_state = ResultBubbleState {
             x: 80.0,
             y: 80.0,
             rev: 1,
@@ -4505,31 +5831,92 @@ fn detached_bubble_toggles_always_on_top() -> Result<(), String> {
             image_size: None,
             bubble_id: 501,
             window: BubbleWindowOpts {
-                detach: true,
+                close_on_blur: Some(false),
                 ..Default::default()
-            }
-            .normalized(),
+            },
+            card: None,
             work_area: Some([0.0, 0.0, 1920.0, 1080.0]),
         };
-        let c = Arc::clone(&closed_cb);
+
+        let fb_card = signal(None::<SharedString>);
+        let top_card = signal(false);
+        let card_doc = serde_json::from_value::<ResultCardDoc>(serde_json::json!({
+            "title": "Actions",
+            "window": { "closeOnBlur": false },
+            "blocks": [{
+                "type": "row",
+                "gap": "xs",
+                "children": [
+                    { "type": "button", "id": "act_detach", "label": "脱离", "detach": true },
+                    { "type": "button", "id": "act_pin", "label": "置顶", "pin": true },
+                    { "type": "button", "id": "act_close", "label": "关闭", "close": true }
+                ]
+            }]
+        }))
+        .unwrap()
+        .sanitize()
+        .unwrap();
+        let doc_sig = signal(card_doc.clone());
+        let card_state = ResultBubbleState {
+            x: 80.0,
+            y: 80.0,
+            rev: 2,
+            place: BarPlace::Below,
+            text: "Actions".into(),
+            ok: true,
+            pastable: false,
+            large: false,
+            preview: true,
+            image_svg: None,
+            image_data_uri: None,
+            image_file_path: None,
+            image_size: None,
+            bubble_id: 502,
+            window: card_doc.window.clone(),
+            card: Some(card_doc),
+            work_area: Some([0.0, 0.0, 1920.0, 1080.0]),
+        };
+        let cd = Arc::clone(&c_detach);
+        let cp = Arc::clone(&c_pin);
+        let cc = Arc::clone(&c_close);
+        let cwc = Arc::clone(&c_win_close);
+        let card_cbs = CardCallbacks {
+            on_detach: Rc::new(move || cd.lock().unwrap().0 += 1),
+            on_pin: Rc::new(move || cp.lock().unwrap().1 += 1),
+            on_close: Rc::new(move || cc.lock().unwrap().2 += 1),
+            ..Default::default()
+        };
         view()
             .p(px(16.0))
             .w(px(640.0))
-            .h(px(480.0))
-            .child(pinned_result_bubble(
-                state,
-                fb,
-                top,
+            .h(px(640.0))
+            .gap(px(16.0))
+            .child(view().test_id("txt-det").child(pinned_result_bubble(
+                txt_state,
+                fb_txt,
+                top_txt,
                 move || {
-                    let next = !top.get_untracked();
-                    let _ = top.try_set(next);
+                    let next = !top_txt.get_untracked();
+                    let _ = top_txt.try_set(next);
                 },
                 |_| {},
                 |_| {},
+                move || cwc.lock().unwrap().3 += 1,
+            )))
+            .child(view().test_id("card-det").child(pinned_card_bubble(
+                card_state,
+                fb_card,
+                top_card,
                 move || {
-                    c.fetch_add(1, Ordering::AcqRel);
+                    let next = !top_card.get_untracked();
+                    let _ = top_card.try_set(next);
                 },
-            ))
+                doc_sig,
+                card_cbs,
+                |_| {},
+                |_| {},
+                || {},
+            )))
             .into_element()
     });
 
@@ -4538,12 +5925,22 @@ fn detached_bubble_toggles_always_on_top() -> Result<(), String> {
     })))
     .expect("start detached bubble app");
 
-    app.wait_for("text:/Detached/")?;
-    app.press("id:result-pin-btn")?;
-    app.wait_for("text:/Pinned/")?;
-    app.press("id:result-pin-btn")?;
-    app.wait_for("text:/Detached/")?;
-    assert_eq!(closed.load(Ordering::Acquire), 0);
+    app.wait_for("id:txt-det >> text:/Detached/")?;
+    app.wait_for("id:card-det >> text:/Detached/")?;
+
+    // Toggle always-on-top ON then OFF without closing the detached window.
+    app.press("id:txt-det >> id:result-pin-btn")?;
+    app.wait_for("id:txt-det >> text:/Pinned/")?;
+    app.press("id:txt-det >> id:result-pin-btn")?;
+    app.wait_for("id:txt-det >> text:/Detached/")?;
+    assert_eq!(counts.lock().unwrap().3, 0);
+
+    // Card button built-in window actions invoke host callbacks.
+    app.press("id:card-btn-act_detach")?;
+    app.press("id:card-btn-act_pin")?;
+    app.press("id:card-btn-act_close")?;
+    app.wait(Duration::from_millis(20))?;
+    assert_eq!(*counts.lock().unwrap(), (1, 1, 1, 0));
     Ok(())
 }
 
@@ -4573,10 +5970,10 @@ fn detached_short_text_bubble_header_never_overlaps_buttons() -> Result<(), Stri
             image_size: None,
             bubble_id: 601,
             window: BubbleWindowOpts {
-                pinned: true,
+                always_on_top: Some(true),
                 ..Default::default()
-            }
-            .normalized(),
+            },
+            card: None,
             work_area: Some([0.0, 0.0, 1920.0, 1080.0]),
         };
         view()
@@ -4740,6 +6137,7 @@ fn loading_pill_replaces_bar_blocks_submenu_and_cancels_cleanly() -> Result<(), 
                                     image_data_uri: None,
                                     image_file_path: None,
                                     image_size: None,
+                                    card: None,
                                     bubble_id: 1,
                                     window: Default::default(),
                                     work_area: Some([0.0, 0.0, 1280.0, 720.0]),
@@ -5145,9 +6543,11 @@ fn audit_screen_layout(app: &Headless, vp_w: f32, vp_h: f32, label: &str) -> Vec
     // Determine active modal/popover scope (innermost wins).
     let scope_ids = [
         "diag-log-source-popover",
+        "modal-more-menu",
         "diag-log-modal",
         "icon-picker-modal",
         "ext-source-viewer",
+        "ext-app-filter-view",
         "store-sources-modal",
         "ext-settings-modal",
     ];
@@ -5387,20 +6787,35 @@ fn bilingual_ui_layout_has_no_overflow_or_overlap() -> Result<(), String> {
             app.settle();
             all_issues.extend(audit_screen_layout(&app, w, h, &tag("ext-installed")));
 
-            // 2b. Extension Settings Modal + App Filter
+            // 2b. Extension Settings Modal + App Filter subview + Source Viewer
             app.press("id:expand-cloud.translate")?;
             app.wait_for("id:ext-settings-modal")?;
             app.settle();
             all_issues.extend(audit_screen_layout(&app, w, h, &tag("ext-settings-modal")));
 
-            // 2c. Source Viewer
-            if app.screen().layout("id:modal-view-source")?.is_some() {
-                app.press("id:modal-view-source")?;
-                app.wait_for("id:ext-source-viewer")?;
+            if app.screen().layout("id:modal-more-btn")?.is_some() {
+                app.press("id:modal-more-btn")?;
+                app.wait_for("id:modal-more-menu")?;
                 app.settle();
-                all_issues.extend(audit_screen_layout(&app, w, h, &tag("ext-source-viewer")));
-                app.press("id:source-back-btn")?;
+                all_issues.extend(audit_screen_layout(&app, w, h, &tag("modal-more-menu")));
+
+                app.press("id:modal-app-filter")?;
+                app.wait_for("id:ext-app-filter-view")?;
+                app.settle();
+                all_issues.extend(audit_screen_layout(&app, w, h, &tag("ext-app-filter-view")));
+                app.press("id:app-filter-back-btn")?;
                 app.wait_for("id:ext-settings-modal")?;
+
+                app.press("id:modal-more-btn")?;
+                app.wait_for("id:modal-more-menu")?;
+                if app.screen().layout("id:modal-view-source")?.is_some() {
+                    app.press("id:modal-view-source")?;
+                    app.wait_for("id:ext-source-viewer")?;
+                    app.settle();
+                    all_issues.extend(audit_screen_layout(&app, w, h, &tag("ext-source-viewer")));
+                    app.press("id:source-back-btn")?;
+                    app.wait_for("id:ext-settings-modal")?;
+                }
             }
 
             // 2d. Icon Picker Modal
@@ -5842,5 +7257,2269 @@ fn accessibility_permission_banner_opens_settings_and_hides_once_granted() -> Re
         );
     }
 
+    Ok(())
+}
+
+#[test]
+fn stranslate_multi_engine_card_layout_and_interactions() -> Result<(), String> {
+    use mioclip_app::ui::action_bar::{BarPlace, ResultBubbleState, result_bubble_with_card};
+    use mioclip_app::ui::card_view::CardCallbacks;
+    use mioclip_app::ui::theme::apply_appearance;
+    use mioclip_exec::card::{CardNodePatch, ResultCardDoc};
+    use nsh_base::button;
+    use nsh_core::prelude::*;
+
+    let badge_svg = r##"<svg viewBox="0 0 24 24" width="18" height="18"><rect width="24" height="24" rx="6" fill="#007AFF"/><path d="M15.2 8.2c-.8-.6-1.9-.9-3.1-.9-2 0-3.4 1-3.4 2.5 0 1.3.9 2 2.8 2.4l1.1.2c1.1.2 1.6.6 1.6 1.3 0 .8-.9 1.4-2.2 1.4-1.2 0-2.3-.4-3.1-1.1l-1.1 1.5c1 .8 2.4 1.3 4.1 1.3 2.3 0 3.9-1.1 3.9-2.8 0-1.4-.9-2.2-2.9-2.6l-1.1-.2c-1-.2-1.5-.5-1.5-1.1 0-.7.7-1.2 1.8-1.2.9 0 1.8.3 2.4.7l.7-1.4z" fill="#FFFFFF"/></svg>"##;
+
+    let doc = serde_json::from_value::<ResultCardDoc>(serde_json::json!({
+        "frameless": true,
+        "width": 440,
+        "maxHeight": 580,
+        "icon": badge_svg,
+        "window": {
+            "showCopy": false,
+            "showPin": true,
+            "showSettings": true
+        },
+        "styles": {
+            "cardBody": { "padding": [0, 0, 0, 0] }
+        },
+        "header": {
+            "type": "col",
+            "gap": "sm",
+            "children": [
+                {
+                    "type": "input",
+                    "id": "query",
+                    "value": "start",
+                    "variant": "ghost",
+                    "placeholder": "输入要翻译的文本…"
+                },
+                {
+                    "type": "row",
+                    "gap": "xs",
+                    "align": "center",
+                    "children": [
+                        {
+                            "type": "select",
+                            "id": "from",
+                            "value": "auto",
+                            "variant": "ghost",
+                            "options": [
+                                { "label": "自动检测", "value": "auto" },
+                                { "label": "English", "value": "en" }
+                            ]
+                        },
+                        { "type": "text", "text": "→", "tone": "muted", "size": "xs" },
+                        {
+                            "type": "select",
+                            "id": "to",
+                            "value": "zh-CN",
+                            "variant": "ghost",
+                            "options": [
+                                { "label": "中文（简体）", "value": "zh-CN" },
+                                { "label": "English", "value": "en" }
+                            ]
+                        },
+                        { "type": "spacer" },
+                        { "type": "button", "id": "speak_src", "icon": "volume2", "speak": "{{values.query}}" },
+                        { "type": "button", "id": "copy_src", "icon": "copy", "copy": "{{values.query}}" },
+                        { "type": "divider", "vertical": true },
+                        {
+                            "type": "button",
+                            "id": "clear_src",
+                            "icon": "x",
+                            "on": { "press": { "setValues": { "query": "" } } }
+                        }
+                    ]
+                }
+            ]
+        },
+        "blocks": [
+            {
+                "type": "group",
+                "id": "bilibili",
+                "title": "Bilibili",
+                "collapsible": true,
+                "status": "ok",
+                "children": [
+                    { "type": "text", "id": "bilibili_text", "text": "开始", "size": "md" },
+                    {
+                        "type": "row",
+                        "gap": "xs",
+                        "children": [
+                            { "type": "button", "icon": "volume2", "speak": "开始" },
+                            { "type": "button", "icon": "copy", "copy": "开始" }
+                        ]
+                    }
+                ]
+            },
+            {
+                "type": "group",
+                "id": "deeplx",
+                "title": "DeepLX",
+                "collapsible": true,
+                "status": "ok",
+                "children": [
+                    { "type": "text", "text": "开始", "size": "md" },
+                    {
+                        "type": "row",
+                        "gap": "xs",
+                        "children": [
+                            { "type": "button", "icon": "volume2", "speak": "开始" },
+                            { "type": "button", "icon": "copy", "copy": "开始" }
+                        ]
+                    }
+                ]
+            },
+            {
+                "type": "group",
+                "id": "youdao",
+                "title": "有道查词与翻译",
+                "collapsible": true,
+                "status": "ok",
+                "children": [
+                    { "type": "text", "text": "start", "size": "lg", "weight": "semibold" },
+                    {
+                        "type": "row",
+                        "gap": "sm",
+                        "children": [
+                            { "type": "text", "text": "英 /stɑːt/", "tone": "muted", "size": "xs" },
+                            { "type": "button", "icon": "volume2", "speak": "start", "lang": "en-GB" },
+                            { "type": "text", "text": "美 /stɑːrt/", "tone": "muted", "size": "xs" },
+                            { "type": "button", "icon": "volume2", "speak": "start", "lang": "en-US" }
+                        ]
+                    },
+                    { "type": "text", "text": "v. 开始，着手；（使）发生；出发，启程", "size": "sm" },
+                    { "type": "text", "text": "n. 开始，开端；起程，启动；起点", "size": "sm" },
+                    { "type": "text", "text": "例句", "tone": "muted", "size": "xs" },
+                    { "type": "text", "text": "It was a chance to start afresh.", "size": "sm" },
+                    { "type": "text", "text": "这是个重新开始的机会。", "tone": "muted", "size": "xs" },
+                    {
+                        "type": "row",
+                        "gap": "xs",
+                        "children": [
+                            { "type": "button", "icon": "copy", "copy": "start" }
+                        ]
+                    }
+                ]
+            }
+        ]
+    }))
+    .unwrap()
+    .sanitize()
+    .expect("sanitize stranslate card");
+
+    let settings_clicks = Arc::new(Mutex::new(0usize));
+    let js_events = Arc::new(Mutex::new(0usize));
+    let folded_flag = Arc::new(AtomicBool::new(false));
+    let sc_ui = Arc::clone(&settings_clicks);
+    let je_ui = Arc::clone(&js_events);
+    let ff_ui = Arc::clone(&folded_flag);
+
+    let fid = register_test_fixture(move || {
+        apply_appearance(0, 1, "window", "blue");
+        let doc_sig = signal(doc.clone());
+        let state = ResultBubbleState {
+            x: 60.0,
+            y: 40.0,
+            rev: 1,
+            place: BarPlace::Below,
+            text: "start".into(),
+            ok: true,
+            pastable: false,
+            large: false,
+            preview: true,
+            image_svg: None,
+            image_data_uri: None,
+            image_file_path: None,
+            image_size: None,
+            bubble_id: 777,
+            window: doc.window.clone(),
+            card: Some(doc.clone()),
+            work_area: Some([0.0, 0.0, 1280.0, 900.0]),
+        };
+        let sc = Arc::clone(&sc_ui);
+        let je = Arc::clone(&je_ui);
+        let cbs = CardCallbacks {
+            on_open_settings: Rc::new(move || {
+                *sc.lock().unwrap() += 1;
+            }),
+            on_event: Rc::new(move |_| {
+                *je.lock().unwrap() += 1;
+            }),
+            ..Default::default()
+        };
+        view()
+            .w_full()
+            .h_full()
+            .p(px(20.0))
+            .bg(rgb(0x141416))
+            .child(result_bubble_with_card(
+                state,
+                Some(doc_sig),
+                Some(cbs),
+                |_| {},
+                |_| {},
+                |_| {},
+                || {},
+                None,
+            ))
+            .child(
+                button()
+                    .test_id("trigger-append-patch")
+                    .on_press(move || {
+                        if let Some(mut d) = doc_sig.try_get() {
+                            d.apply_patch(
+                                "bilibili_text",
+                                CardNodePatch {
+                                    append_text: Some("（已更新）".into()),
+                                    ..Default::default()
+                                },
+                            );
+                            let _ = doc_sig.try_set(d);
+                        }
+                    })
+                    .child(text("AppendPatch")),
+            )
+            .child(
+                button()
+                    .test_id("trigger-collapse-patch")
+                    .on_press({
+                        let ff = Arc::clone(&ff_ui);
+                        move || {
+                            if let Some(mut d) = doc_sig.try_get() {
+                                d.apply_patch(
+                                    "deeplx",
+                                    CardNodePatch {
+                                        collapsed: Some(true),
+                                        ..Default::default()
+                                    },
+                                );
+                                let folded = matches!(
+                                    &d.blocks[1],
+                                    mioclip_exec::card::CardNode::Group {
+                                        collapsed: true,
+                                        ..
+                                    }
+                                );
+                                ff.store(folded, Ordering::SeqCst);
+                                let _ = doc_sig.try_set(d);
+                            }
+                        }
+                    })
+                    .child(text("CollapsePatch")),
+            )
+            .child(
+                button()
+                    .test_id("trigger-select-patch")
+                    .on_press(move || {
+                        if let Some(mut d) = doc_sig.try_get() {
+                            d.apply_patch(
+                                "to",
+                                CardNodePatch {
+                                    value: Some("en".into()),
+                                    ..Default::default()
+                                },
+                            );
+                            let _ = doc_sig.try_set(d);
+                        }
+                    })
+                    .child(text("SelectPatch")),
+            )
+    });
+
+    let cfg = EngineConfig {
+        viewport: Size::new(Points(560.0), Points(720.0)),
+        ..EngineConfig::new(windowed_root_with::<TestHost>(move || TestHostProps {
+            id: fid,
+        }))
+    };
+    let mut app = Headless::start(cfg).expect("start headless stranslate card");
+    app.wait_for("id:result-settings-btn")?;
+    app.wait_for("Bilibili")?;
+    app.wait_for("DeepLX")?;
+    app.wait_for("有道查词与翻译")?;
+    app.wait_for("自动检测")?;
+    app.wait_for("中文（简体）")?;
+
+    // 1. Clicking settings gear invokes on_open_settings.
+    app.press("id:result-settings-btn")?;
+    assert_eq!(*settings_clicks.lock().unwrap(), 1);
+
+    // 2. Clear button uses pure local setValues with zero JS callbacks.
+    app.press("id:card-btn-clear_src")?;
+    assert_eq!(*js_events.lock().unwrap(), 0);
+
+    // 3. Generalized patchUI appendText works live.
+    app.press("id:trigger-append-patch")?;
+    app.wait_for("开始（已更新）")?;
+
+    // 4. Programmatic patchUI collapsed: true collapses the card body.
+    app.press("id:trigger-collapse-patch")?;
+    assert!(folded_flag.load(Ordering::SeqCst));
+
+    // 5. Programmatic patchUI value: "en" syncs Select label from 中文（简体） to English.
+    app.press("id:trigger-select-patch")?;
+    app.wait_for("English")?;
+
+    Ok(())
+}
+
+#[test]
+fn card_scroll_viewport_never_clips_below_bubble_and_scroll_node_works() -> Result<(), String> {
+    use mioclip_app::ui::action_bar::{BarPlace, ResultBubbleState, result_bubble_with_card};
+    use mioclip_app::ui::card_view::CardCallbacks;
+    use mioclip_exec::card::ResultCardDoc;
+    use nsh_core::prelude::*;
+
+    // Case 1: Tall card with fixed header + fixed footer + 18 blocks inside maxHeight: 420.
+    let tall_blocks: Vec<serde_json::Value> = (0..18)
+        .map(|i| {
+            serde_json::json!({
+                "type": "group",
+                "id": format!("blk_{i}"),
+                "title": format!("Engine {i}"),
+                "children": [
+                    { "type": "text", "text": format!("Line A for engine {i}") },
+                    { "type": "text", "text": format!("Line B for engine {i}") }
+                ]
+            })
+        })
+        .collect();
+    let tall_doc = serde_json::from_value::<ResultCardDoc>(serde_json::json!({
+        "frameless": true,
+        "width": 420,
+        "maxHeight": 420,
+        "header": {
+            "type": "col",
+            "id": "card_header",
+            "gap": "sm",
+            "children": [
+                { "type": "text", "text": "Header Line 1", "size": "lg" },
+                { "type": "text", "text": "Header Line 2", "size": "sm" },
+                { "type": "text", "text": "Header Line 3", "size": "sm" }
+            ]
+        },
+        "blocks": tall_blocks,
+        "footer": {
+            "type": "row",
+            "id": "card_footer",
+            "children": [
+                { "type": "text", "text": "Pinned Footer Status", "size": "xs" }
+            ]
+        }
+    }))
+    .unwrap()
+    .sanitize()
+    .unwrap();
+
+    let fid1 = register_test_fixture(move || {
+        let doc_sig = signal(tall_doc.clone());
+        let state = ResultBubbleState {
+            x: 80.0,
+            y: 80.0,
+            rev: 1,
+            place: BarPlace::Below,
+            text: "all".into(),
+            ok: true,
+            pastable: false,
+            large: false,
+            preview: true,
+            image_svg: None,
+            image_data_uri: None,
+            image_file_path: None,
+            image_size: None,
+            bubble_id: 901,
+            window: tall_doc.window.clone(),
+            card: Some(tall_doc.clone()),
+            work_area: Some([0.0, 0.0, 1920.0, 1080.0]),
+        };
+        view()
+            .p(px(16.0))
+            .w(px(560.0))
+            .h(px(720.0))
+            .child(result_bubble_with_card(
+                state,
+                Some(doc_sig),
+                Some(CardCallbacks::default()),
+                |_| {},
+                |_| {},
+                |_| {},
+                || {},
+                None,
+            ))
+            .into_element()
+    });
+
+    let cfg1 = EngineConfig {
+        viewport: Size::new(Points(560.0), Points(720.0)),
+        ..EngineConfig::new(windowed_root_with::<TestHost>(move || TestHostProps {
+            id: fid1,
+        }))
+    };
+    let mut app1 = Headless::start(cfg1).expect("start tall scroll card test");
+    app1.wait_for("id:result-bubble")?;
+    app1.wait_for("id:card-blocks-scroll")?;
+    app1.wait_for("id:card-node-card_footer")?;
+
+    let screen1 = app1.screen();
+    let bubble = screen1
+        .layout("id:result-bubble")?
+        .ok_or("missing result-bubble")?;
+    let scroll_rect = screen1
+        .layout("id:card-blocks-scroll")?
+        .ok_or("missing card-blocks-scroll")?;
+    let footer = screen1
+        .layout("id:card-node-card_footer")?
+        .ok_or("missing card_footer")?;
+
+    let by0 = bubble.bounds.origin.y.0;
+    let bh = bubble.bounds.size.height.0;
+    let sy0 = scroll_rect.bounds.origin.y.0;
+    let sh = scroll_rect.bounds.size.height.0;
+    let fy0 = footer.bounds.origin.y.0;
+    let fh = footer.bounds.size.height.0;
+
+    assert!(
+        bh <= 421.0,
+        "tall card exceeded maxHeight: bubble={bubble:?}"
+    );
+    assert!(
+        sh >= 120.0,
+        "scroll viewport collapsed too small: scroll={scroll_rect:?}, bubble={bubble:?}, footer={footer:?}"
+    );
+    assert!(
+        sy0 + sh <= by0 + bh + 1.0,
+        "scroll viewport clipped below bubble: scroll={scroll_rect:?}, bubble={bubble:?}, footer={footer:?}"
+    );
+    assert!(
+        fy0 + fh <= by0 + bh + 1.0,
+        "footer clipped below bubble: footer={footer:?}, bubble={bubble:?}, scroll={scroll_rect:?}"
+    );
+    assert!(
+        fy0 >= sy0 + sh - 1.0,
+        "footer overlaps scroll viewport: footer={footer:?}, scroll={scroll_rect:?}"
+    );
+
+    // Case 2: Short card in maxHeight: 500 should shrink-wrap cleanly.
+    let short_doc = serde_json::from_value::<ResultCardDoc>(serde_json::json!({
+        "frameless": true,
+        "width": 360,
+        "maxHeight": 500,
+        "blocks": [
+            { "type": "text", "text": "Short line 1" },
+            { "type": "text", "text": "Short line 2" }
+        ]
+    }))
+    .unwrap()
+    .sanitize()
+    .unwrap();
+
+    let fid2 = register_test_fixture(move || {
+        let doc_sig = signal(short_doc.clone());
+        let state = ResultBubbleState {
+            x: 80.0,
+            y: 80.0,
+            rev: 2,
+            place: BarPlace::Below,
+            text: "hi".into(),
+            ok: true,
+            pastable: false,
+            large: false,
+            preview: true,
+            image_svg: None,
+            image_data_uri: None,
+            image_file_path: None,
+            image_size: None,
+            bubble_id: 902,
+            window: short_doc.window.clone(),
+            card: Some(short_doc.clone()),
+            work_area: Some([0.0, 0.0, 1920.0, 1080.0]),
+        };
+        view()
+            .p(px(16.0))
+            .w(px(560.0))
+            .h(px(720.0))
+            .child(result_bubble_with_card(
+                state,
+                Some(doc_sig),
+                Some(CardCallbacks::default()),
+                |_| {},
+                |_| {},
+                |_| {},
+                || {},
+                None,
+            ))
+            .into_element()
+    });
+
+    let cfg2 = EngineConfig {
+        viewport: Size::new(Points(560.0), Points(720.0)),
+        ..EngineConfig::new(windowed_root_with::<TestHost>(move || TestHostProps {
+            id: fid2,
+        }))
+    };
+    let mut app2 = Headless::start(cfg2).expect("start short card test");
+    app2.wait_for("id:result-bubble")?;
+    let short_bubble = app2
+        .screen()
+        .layout("id:result-bubble")?
+        .ok_or("missing short bubble")?;
+    assert!(
+        short_bubble.bounds.size.height.0 < 260.0,
+        "short card stretched unexpectedly: {short_bubble:?}"
+    );
+
+    // Case 3: Explicit CardNode::Scroll (vertical maxHeight: 120 + horizontal).
+    let inner_rows: Vec<serde_json::Value> = (0..12)
+        .map(|i| serde_json::json!({ "type": "text", "text": format!("Inner item {i}") }))
+        .collect();
+    let h_items: Vec<serde_json::Value> = (0..8)
+        .map(|i| serde_json::json!({ "type": "text", "text": format!("Chip-{i}") }))
+        .collect();
+    let scroll_node_doc = serde_json::from_value::<ResultCardDoc>(serde_json::json!({
+        "title": "Scroll Primitive",
+        "width": 360,
+        "maxHeight": 500,
+        "blocks": [
+            {
+                "type": "scroll",
+                "id": "inner_scroll",
+                "maxHeight": 120,
+                "gap": "xs",
+                "children": inner_rows
+            },
+            {
+                "type": "scroll",
+                "id": "h_scroll",
+                "direction": "horizontal",
+                "gap": "sm",
+                "children": h_items
+            }
+        ]
+    }))
+    .unwrap()
+    .sanitize()
+    .unwrap();
+
+    let fid3 = register_test_fixture(move || {
+        let doc_sig = signal(scroll_node_doc.clone());
+        let state = ResultBubbleState {
+            x: 80.0,
+            y: 80.0,
+            rev: 3,
+            place: BarPlace::Below,
+            text: "scroll".into(),
+            ok: true,
+            pastable: false,
+            large: false,
+            preview: true,
+            image_svg: None,
+            image_data_uri: None,
+            image_file_path: None,
+            image_size: None,
+            bubble_id: 903,
+            window: scroll_node_doc.window.clone(),
+            card: Some(scroll_node_doc.clone()),
+            work_area: Some([0.0, 0.0, 1920.0, 1080.0]),
+        };
+        view()
+            .p(px(16.0))
+            .w(px(560.0))
+            .h(px(720.0))
+            .child(result_bubble_with_card(
+                state,
+                Some(doc_sig),
+                Some(CardCallbacks::default()),
+                |_| {},
+                |_| {},
+                |_| {},
+                || {},
+                None,
+            ))
+            .into_element()
+    });
+
+    let cfg3 = EngineConfig {
+        viewport: Size::new(Points(560.0), Points(720.0)),
+        ..EngineConfig::new(windowed_root_with::<TestHost>(move || TestHostProps {
+            id: fid3,
+        }))
+    };
+    let mut app3 = Headless::start(cfg3).expect("start scroll node test");
+    app3.wait_for("id:card-node-inner_scroll")?;
+    app3.wait_for("id:card-node-h_scroll")?;
+    let inner_layout = app3
+        .screen()
+        .layout("id:card-node-inner_scroll")?
+        .ok_or("missing inner_scroll")?;
+    assert!(
+        inner_layout.bounds.size.height.0 <= 122.0,
+        "vertical CardNode::Scroll did not clamp maxHeight: {inner_layout:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn card_multiline_input_renders_tall_and_preserves_newlines() -> Result<(), String> {
+    use mioclip_app::ui::action_bar::{BarPlace, ResultBubbleState, result_bubble_with_card};
+    use mioclip_app::ui::card_view::CardCallbacks;
+    use mioclip_exec::card::ResultCardDoc;
+    use nsh_core::prelude::*;
+
+    let captured = Arc::new(Mutex::new(None::<String>));
+    let cap_ui = Arc::clone(&captured);
+
+    let doc = serde_json::from_value::<ResultCardDoc>(serde_json::json!({
+        "title": "Multiline Input",
+        "width": 400,
+        "maxHeight": 420,
+        "blocks": [
+            {
+                "type": "input",
+                "id": "note",
+                "multiline": true,
+                "rows": 4,
+                "value": "line 1\nline 2",
+                "placeholder": "Enter multiline note..."
+            },
+            {
+                "type": "button",
+                "id": "send",
+                "label": "Send",
+                "action": "submit_note"
+            }
+        ]
+    }))
+    .unwrap()
+    .sanitize()
+    .unwrap();
+
+    let fid = register_test_fixture(move || {
+        let doc_sig = signal(doc.clone());
+        let state = ResultBubbleState {
+            x: 80.0,
+            y: 80.0,
+            rev: 1,
+            place: BarPlace::Below,
+            text: "note".into(),
+            ok: true,
+            pastable: false,
+            large: false,
+            preview: true,
+            image_svg: None,
+            image_data_uri: None,
+            image_file_path: None,
+            image_size: None,
+            bubble_id: 950,
+            window: doc.window.clone(),
+            card: Some(doc.clone()),
+            work_area: Some([0.0, 0.0, 1920.0, 1080.0]),
+        };
+        let cap = Arc::clone(&cap_ui);
+        let cbs = CardCallbacks {
+            on_event: Rc::new(move |ev| {
+                if ev.action.as_deref() == Some("submit_note") {
+                    *cap.lock().unwrap() = ev
+                        .values
+                        .get("note")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_owned);
+                }
+            }),
+            ..Default::default()
+        };
+        view()
+            .p(px(16.0))
+            .w(px(520.0))
+            .h(px(520.0))
+            .child(result_bubble_with_card(
+                state,
+                Some(doc_sig),
+                Some(cbs),
+                |_| {},
+                |_| {},
+                |_| {},
+                || {},
+                None,
+            ))
+            .into_element()
+    });
+
+    let cfg = EngineConfig {
+        viewport: Size::new(Points(520.0), Points(520.0)),
+        ..EngineConfig::new(windowed_root_with::<TestHost>(move || TestHostProps {
+            id: fid,
+        }))
+    };
+    let mut app = Headless::start(cfg).expect("start multiline input test");
+    app.wait_for("id:card-input-note")?;
+    let inp_layout = app
+        .screen()
+        .layout("id:card-input-note")?
+        .ok_or("missing card-input-note")?;
+    assert!(
+        inp_layout.bounds.size.height.0 >= 70.0,
+        "multiline input height too small: {inp_layout:?}"
+    );
+
+    app.press("id:card-btn-send")?;
+    assert_eq!(captured.lock().unwrap().as_deref(), Some("line 1\nline 2"));
+    Ok(())
+}
+
+#[test]
+fn card_tabs_list_item_hidden_and_select_options_work() -> Result<(), String> {
+    use mioclip_app::ui::action_bar::{BarPlace, ResultBubbleState, result_bubble_with_card};
+    use mioclip_app::ui::card_view::CardCallbacks;
+    use mioclip_exec::card::{CardNodePatch, ResultCardDoc};
+    use nsh_base::button;
+    use nsh_core::prelude::*;
+
+    let last_events = Arc::new(Mutex::new(Vec::<(String, String, Option<String>)>::new()));
+    let ev_ui = Arc::clone(&last_events);
+
+    let doc = serde_json::from_value::<ResultCardDoc>(serde_json::json!({
+        "title": "V1 Primitives",
+        "width": 440,
+        "maxHeight": 540,
+        "blocks": [
+            {
+                "type": "tabs",
+                "id": "mode",
+                "value": "dict",
+                "variant": "segmented",
+                "on": { "change": { "action": "tab_changed" } },
+                "tabs": [
+                    {
+                        "id": "dict",
+                        "label": "词典",
+                        "icon": "book",
+                        "children": [
+                            { "type": "text", "id": "dict_body", "text": "词典专属内容" }
+                        ]
+                    },
+                    {
+                        "id": "ai",
+                        "label": "AI",
+                        "icon": "sparkles",
+                        "children": [
+                            { "type": "text", "id": "ai_body", "text": "AI 专属内容" }
+                        ]
+                    }
+                ]
+            },
+            {
+                "type": "tabs",
+                "id": "subtabs",
+                "value": "t1",
+                "variant": "underline",
+                "tabs": [
+                    { "id": "t1", "label": "概要", "children": [{ "type": "text", "text": "概要内容" }] },
+                    { "id": "t2", "label": "详情", "children": [{ "type": "text", "text": "详情内容" }] }
+                ]
+            },
+            {
+                "type": "listItem",
+                "id": "item_1",
+                "icon": "sparkles",
+                "title": "历史记录一",
+                "subtitle": "副标题说明",
+                "trailing": "12:00",
+                "action": "open_item"
+            },
+            {
+                "type": "text",
+                "id": "hide_me",
+                "text": "可隐藏提示"
+            },
+            {
+                "type": "select",
+                "id": "lang_sel",
+                "value": "en",
+                "options": [
+                    { "label": "English", "value": "en" }
+                ]
+            }
+        ]
+    }))
+    .unwrap()
+    .sanitize()
+    .unwrap();
+
+    let fid = register_test_fixture(move || {
+        let doc_sig = signal(doc.clone());
+        let state = ResultBubbleState {
+            x: 80.0,
+            y: 80.0,
+            rev: 1,
+            place: BarPlace::Below,
+            text: "v1".into(),
+            ok: true,
+            pastable: false,
+            large: false,
+            preview: true,
+            image_svg: None,
+            image_data_uri: None,
+            image_file_path: None,
+            image_size: None,
+            bubble_id: 960,
+            window: doc.window.clone(),
+            card: Some(doc.clone()),
+            work_area: Some([0.0, 0.0, 1920.0, 1080.0]),
+        };
+        let ev_cb = Arc::clone(&ev_ui);
+        let cbs = CardCallbacks {
+            on_event: Rc::new(move |ev| {
+                ev_cb.lock().unwrap().push((
+                    ev.component,
+                    ev.id,
+                    ev.value.and_then(|v| v.as_str().map(str::to_owned)),
+                ));
+            }),
+            ..Default::default()
+        };
+        view()
+            .p(px(16.0))
+            .w(px(560.0))
+            .h(px(640.0))
+            .child(result_bubble_with_card(
+                state,
+                Some(doc_sig),
+                Some(cbs),
+                |_| {},
+                |_| {},
+                |_| {},
+                || {},
+                None,
+            ))
+            .child(
+                button()
+                    .test_id("patch-tab-dict")
+                    .on_press(move || {
+                        if let Some(mut d) = doc_sig.try_get() {
+                            d.apply_patch(
+                                "mode",
+                                CardNodePatch {
+                                    value: Some("dict".into()),
+                                    ..Default::default()
+                                },
+                            );
+                            let _ = doc_sig.try_set(d);
+                        }
+                    })
+                    .child(text("ToDict")),
+            )
+            .child(
+                button()
+                    .test_id("patch-item")
+                    .on_press(move || {
+                        if let Some(mut d) = doc_sig.try_get() {
+                            d.apply_patch(
+                                "item_1",
+                                CardNodePatch {
+                                    selected: Some(true),
+                                    trailing: Some("已选中".into()),
+                                    ..Default::default()
+                                },
+                            );
+                            let _ = doc_sig.try_set(d);
+                        }
+                    })
+                    .child(text("PatchItem")),
+            )
+            .child(
+                button()
+                    .test_id("patch-hide")
+                    .on_press(move || {
+                        if let Some(mut d) = doc_sig.try_get() {
+                            d.apply_patch(
+                                "hide_me",
+                                CardNodePatch {
+                                    hidden: Some(mioclip_exec::ui::NodeVisibility::Collapse),
+                                    ..Default::default()
+                                },
+                            );
+                            let _ = doc_sig.try_set(d);
+                        }
+                    })
+                    .child(text("Hide")),
+            )
+            .child(
+                button()
+                    .test_id("patch-show")
+                    .on_press(move || {
+                        if let Some(mut d) = doc_sig.try_get() {
+                            d.apply_patch(
+                                "hide_me",
+                                CardNodePatch {
+                                    hidden: Some(mioclip_exec::ui::NodeVisibility::Visible),
+                                    ..Default::default()
+                                },
+                            );
+                            let _ = doc_sig.try_set(d);
+                        }
+                    })
+                    .child(text("Show")),
+            )
+            .child(
+                button()
+                    .test_id("patch-select-opts")
+                    .on_press(move || {
+                        if let Some(mut d) = doc_sig.try_get() {
+                            d.apply_patch(
+                                "lang_sel",
+                                CardNodePatch {
+                                    options: Some(vec![
+                                        mioclip_exec::card::CardSelectOption {
+                                            label: "English".into(),
+                                            value: "en".into(),
+                                        },
+                                        mioclip_exec::card::CardSelectOption {
+                                            label: "日本語".into(),
+                                            value: "ja".into(),
+                                        },
+                                    ]),
+                                    value: Some("ja".into()),
+                                    ..Default::default()
+                                },
+                            );
+                            let _ = doc_sig.try_set(d);
+                        }
+                    })
+                    .child(text("PatchSel")),
+            )
+            .into_element()
+    });
+
+    let cfg = EngineConfig {
+        viewport: Size::new(Points(560.0), Points(640.0)),
+        ..EngineConfig::new(windowed_root_with::<TestHost>(move || TestHostProps {
+            id: fid,
+        }))
+    };
+    let mut app = Headless::start(cfg).expect("start v1 primitives test");
+    app.wait_for("词典专属内容")?;
+    assert!(!app.screen().shows("AI 专属内容"));
+    app.wait_for("概要内容")?;
+    app.wait_for("历史记录一")?;
+    app.wait_for("副标题说明")?;
+    app.wait_for("12:00")?;
+    app.wait_for("可隐藏提示")?;
+    app.wait_for("English")?;
+
+    // Switch segmented tab locally & verify lazy mount/unmount + on.change payload.
+    app.press("id:card-tab-mode-ai")?;
+    app.wait_for("AI 专属内容")?;
+    app.wait_for_gone("text:/词典专属内容/", Duration::from_secs(1))?;
+    assert!(
+        last_events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(comp, id, val)| comp == "tabs" && id == "mode" && val.as_deref() == Some("ai"))
+    );
+
+    // Programmatic patchUI switches tab back.
+    app.press("id:patch-tab-dict")?;
+    app.wait_for("词典专属内容")?;
+
+    // ListItem press & patch.
+    app.press("id:card-list-item-item_1")?;
+    assert!(
+        last_events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(comp, id, _)| comp == "listItem" && id == "item_1")
+    );
+    app.press("id:patch-item")?;
+    app.wait_for("已选中")?;
+
+    // Global hidden patch hide & restore.
+    app.press("id:patch-hide")?;
+    app.wait_for_gone("text:/可隐藏提示/", Duration::from_secs(1))?;
+    app.press("id:patch-show")?;
+    app.wait_for("可隐藏提示")?;
+
+    // Select dynamic options + value patch.
+    app.press("id:patch-select-opts")?;
+    app.wait_for("日本語")?;
+
+    Ok(())
+}
+
+#[test]
+fn ui_engine_keyed_preservation_and_tristate_visibility() -> Result<(), String> {
+    use mioclip_app::ui::card_view::{CardCallbacks, CardSessionHandle, render_card_session};
+    use mioclip_exec::ui::{
+        BatchMode, ExecutionId, NodePropsPatch, NodeVisibility, ResultCardDoc, UiEnvelope, UiOp,
+        UiUpdate, ViewId, WindowId,
+    };
+    use nsh_base::button;
+    use nsh_core::prelude::*;
+
+    let doc: ResultCardDoc = serde_json::from_value(serde_json::json!({
+        "blocks": [
+            {
+                "type": "col",
+                "id": "list",
+                "gap": "xs",
+                "children": [
+                    { "type": "text", "id": "sib_top", "text": "Top" },
+                    { "type": "input", "id": "ed", "value": "init" },
+                    {
+                        "type": "row",
+                        "id": "vis_row",
+                        "gap": "xs",
+                        "children": [
+                            { "type": "text", "id": "vis_target", "text": "Hint" },
+                            { "type": "text", "id": "vis_anchor", "text": "Anchor" }
+                        ]
+                    }
+                ]
+            }
+        ]
+    }))
+    .unwrap();
+
+    let fid = register_test_fixture(move || {
+        let sess = CardSessionHandle::new(WindowId(10), doc.clone());
+        let seq = stored(1_u64);
+        let send = {
+            let s = sess.clone();
+            move |upd: UiUpdate| {
+                let n = seq
+                    .try_with(|v| {
+                        let cur = *v;
+                        *v += 1;
+                        cur
+                    })
+                    .unwrap_or(1);
+                s.apply_envelope(UiEnvelope {
+                    window_id: WindowId(10),
+                    view_id: ViewId(1),
+                    generation: 1,
+                    execution_id: ExecutionId(1),
+                    sequence: n,
+                    update: upd,
+                    single_entry_ignore_missing: false,
+                });
+            }
+        };
+        let s_prepend = send.clone();
+        let s_append = send.clone();
+        let s_keep = send.clone();
+        let s_col = send.clone();
+        let s_vis = send.clone();
+
+        view()
+            .p(px(16.0))
+            .w(px(520.0))
+            .h(px(480.0))
+            .gap(px(8.0))
+            .child(render_card_session(
+                sess,
+                "src".into(),
+                false,
+                None,
+                CardCallbacks::default(),
+            ))
+            .child(
+                view()
+                    .flex_row()
+                    .gap(px(6.0))
+                    .child(
+                        button()
+                            .test_id("btn-prepend")
+                            .on_press(move || {
+                                s_prepend(UiUpdate::single_op(UiOp::PrependChildren {
+                                    id: "list".into(),
+                                    children: vec![
+                                        serde_json::from_value(serde_json::json!({
+                                            "type": "text", "id": "pre_1", "text": "Prepended"
+                                        }))
+                                        .unwrap(),
+                                    ],
+                                }));
+                            })
+                            .child(text("Pre")),
+                    )
+                    .child(
+                        button()
+                            .test_id("btn-append")
+                            .on_press(move || {
+                                s_append(UiUpdate::batch(
+                                    vec![UiOp::AppendChildren {
+                                        id: "list".into(),
+                                        children: vec![
+                                            serde_json::from_value(serde_json::json!({
+                                                "type": "text", "id": "app_1", "text": "Appended"
+                                            }))
+                                            .unwrap(),
+                                        ],
+                                    }],
+                                    BatchMode::Atomic,
+                                ));
+                            })
+                            .child(text("App")),
+                    )
+                    .child(
+                        button()
+                            .test_id("btn-keep")
+                            .on_press(move || {
+                                s_keep(UiUpdate::single_op(UiOp::PatchNode {
+                                    id: "vis_target".into(),
+                                    patch: Box::new(NodePropsPatch {
+                                        hidden: Some(NodeVisibility::KeepSpace),
+                                        ..Default::default()
+                                    }),
+                                }));
+                            })
+                            .child(text("Keep")),
+                    )
+                    .child(
+                        button()
+                            .test_id("btn-col")
+                            .on_press(move || {
+                                s_col(UiUpdate::single_op(UiOp::PatchNode {
+                                    id: "vis_target".into(),
+                                    patch: Box::new(NodePropsPatch {
+                                        hidden: Some(NodeVisibility::Collapse),
+                                        ..Default::default()
+                                    }),
+                                }));
+                            })
+                            .child(text("Col")),
+                    )
+                    .child(
+                        button()
+                            .test_id("btn-vis")
+                            .on_press(move || {
+                                s_vis(UiUpdate::single_op(UiOp::PatchNode {
+                                    id: "vis_target".into(),
+                                    patch: Box::new(NodePropsPatch {
+                                        hidden: Some(NodeVisibility::Visible),
+                                        ..Default::default()
+                                    }),
+                                }));
+                            })
+                            .child(text("Vis")),
+                    ),
+            )
+            .into_element()
+    });
+
+    let mut app = Headless::start(EngineConfig {
+        viewport: Size::new(Points(520.0), Points(480.0)),
+        ..EngineConfig::new(windowed_root_with::<TestHost>(move || TestHostProps {
+            id: fid,
+        }))
+    })
+    .expect("start keyed preservation test");
+
+    app.wait_for("id:card-input-ed")?;
+    app.type_text("id:card-input-ed", "world")?;
+    let before_id = app
+        .screen()
+        .layout_nodes()
+        .into_iter()
+        .find(|n| n.test_id.as_deref() == Some("card-input-ed"))
+        .map(|n| n.id);
+    let anchor_x_vis = app
+        .screen()
+        .layout("id:card-node-vis_anchor")?
+        .unwrap()
+        .bounds
+        .origin
+        .x
+        .0;
+
+    app.press("id:btn-prepend")?;
+    app.wait_for("Prepended")?;
+    app.press("id:btn-append")?;
+    app.wait_for("Appended")?;
+    let after_id = app
+        .screen()
+        .layout_nodes()
+        .into_iter()
+        .find(|n| n.test_id.as_deref() == Some("card-input-ed"))
+        .map(|n| n.id);
+    assert_eq!(
+        before_id, after_id,
+        "keyed each() must preserve mounted Input instance"
+    );
+    assert_eq!(
+        app.screen().input_field_text("id:card-input-ed")?,
+        Some("initworld")
+    );
+
+    // KeepSpace preserves anchor X; Collapse shifts anchor X left; Visible restores anchor X.
+    app.press("id:btn-keep")?;
+    app.wait(Duration::from_millis(25))?;
+    let anchor_x_keep = app
+        .screen()
+        .layout("id:card-node-vis_anchor")?
+        .unwrap()
+        .bounds
+        .origin
+        .x
+        .0;
+    assert!((anchor_x_keep - anchor_x_vis).abs() < 1.0);
+
+    app.press("id:btn-col")?;
+    app.wait(Duration::from_millis(25))?;
+    let anchor_x_col = app
+        .screen()
+        .layout("id:card-node-vis_anchor")?
+        .unwrap()
+        .bounds
+        .origin
+        .x
+        .0;
+    assert!(anchor_x_col < anchor_x_vis - 4.0);
+
+    app.press("id:btn-vis")?;
+    app.wait(Duration::from_millis(25))?;
+    let anchor_x_back = app
+        .screen()
+        .layout("id:card-node-vis_anchor")?
+        .unwrap()
+        .bounds
+        .origin
+        .x
+        .0;
+    assert!((anchor_x_back - anchor_x_vis).abs() < 1.0);
+    Ok(())
+}
+
+#[test]
+fn ui_engine_progress_toast_confirm_and_view_stack() -> Result<(), String> {
+    use mioclip_app::ui::action_bar::{BarPlace, ResultBubbleState, result_bubble_with_session};
+    use mioclip_app::ui::card_view::{CardCallbacks, CardSessionHandle};
+    use mioclip_exec::ui::{
+        ExecutionId, PatchField, ResultCardDoc, UiEnvelope, UiOp, UiUpdate, ViewId, WindowId,
+    };
+    use nsh_base::button;
+    use nsh_core::prelude::*;
+
+    let fired = Arc::new(Mutex::new(Vec::<String>::new()));
+    let closed_count = Arc::new(Mutex::new(0usize));
+    let f_ui = Arc::clone(&fired);
+    let c_ui = Arc::clone(&closed_count);
+
+    let doc: ResultCardDoc = serde_json::from_value(serde_json::json!({
+        "title": "Root",
+        "blocks": [
+            { "type": "input", "id": "parent_note", "value": "keep-me" },
+            { "type": "progress", "id": "prog", "value": 0.4, "label": "40%" },
+            {
+                "type": "button",
+                "id": "del_btn",
+                "label": "Delete",
+                "on": {
+                    "press": {
+                        "confirm": {
+                            "title": "确认删除",
+                            "message": "真的移除吗？",
+                            "destructive": true
+                        },
+                        "action": "delete_now"
+                    }
+                }
+            }
+        ]
+    }))
+    .unwrap();
+
+    let fid = register_test_fixture(move || {
+        let sess = CardSessionHandle::new(WindowId(20), doc.clone());
+        let state = ResultBubbleState {
+            x: 60.0,
+            y: 60.0,
+            rev: 1,
+            place: BarPlace::Below,
+            text: "Root".into(),
+            ok: true,
+            pastable: false,
+            large: false,
+            preview: true,
+            image_svg: None,
+            image_data_uri: None,
+            image_file_path: None,
+            image_size: None,
+            bubble_id: 20,
+            window: doc.window.clone(),
+            card: Some(doc.clone()),
+            work_area: Some([0.0, 0.0, 1280.0, 720.0]),
+        };
+        let f_cb = Arc::clone(&f_ui);
+        let c_cb = Arc::clone(&c_ui);
+        let cbs = CardCallbacks {
+            on_event: Rc::new(move |ev| {
+                if let Some(a) = ev.action {
+                    f_cb.lock().unwrap().push(a);
+                }
+            }),
+            on_close: Rc::new(move || *c_cb.lock().unwrap() += 1),
+            ..Default::default()
+        };
+        let s_toast = sess.clone();
+        let s_push = sess.clone();
+        let s_clear = sess.clone();
+        view()
+            .p(px(16.0))
+            .w(px(520.0))
+            .h(px(480.0))
+            .gap(px(8.0))
+            .child(result_bubble_with_session(
+                state,
+                Some(sess),
+                Some(cbs),
+                |_| {},
+                |_| {},
+                |_| {},
+                || {},
+                None,
+            ))
+            .child(
+                view()
+                    .flex_row()
+                    .gap(px(6.0))
+                    .child(
+                        button()
+                            .test_id("btn-toast")
+                            .on_press(move || {
+                                s_toast.apply_envelope(UiEnvelope {
+                                    window_id: WindowId(20),
+                                    view_id: ViewId(1),
+                                    generation: 1,
+                                    execution_id: ExecutionId(1),
+                                    sequence: 1,
+                                    update: UiUpdate::single_op(UiOp::Toast {
+                                        message: "Saved OK".into(),
+                                        tone: Some("success".into()),
+                                        duration_ms: Some(3000),
+                                    }),
+                                    single_entry_ignore_missing: false,
+                                });
+                            })
+                            .child(text("Toast")),
+                    )
+                    .child(
+                        button()
+                            .test_id("btn-push")
+                            .on_press(move || {
+                                let sub: ResultCardDoc =
+                                    serde_json::from_value(serde_json::json!({
+                                        "title": "Subpage",
+                                        "blocks": [{ "type": "text", "text": "Detail View" }]
+                                    }))
+                                    .unwrap();
+                                s_push.apply_envelope(UiEnvelope {
+                                    window_id: WindowId(20),
+                                    view_id: ViewId(1),
+                                    generation: 1,
+                                    execution_id: ExecutionId(2),
+                                    sequence: 1,
+                                    update: UiUpdate::single_op(UiOp::PushView {
+                                        doc: Box::new(sub),
+                                    }),
+                                    single_entry_ignore_missing: false,
+                                });
+                            })
+                            .child(text("Push")),
+                    )
+                    .child(
+                        button()
+                            .test_id("btn-clear-prog")
+                            .on_press(move || {
+                                s_clear.apply_envelope(UiEnvelope {
+                                    window_id: WindowId(20),
+                                    view_id: ViewId(1),
+                                    generation: 1,
+                                    execution_id: ExecutionId(3),
+                                    sequence: 1,
+                                    update: UiUpdate::single_op(UiOp::PatchNode {
+                                        id: "prog".into(),
+                                        patch: Box::new(mioclip_exec::ui::NodePropsPatch {
+                                            value: PatchField::Clear,
+                                            label: PatchField::Set("Indeterminate".into()),
+                                            ..Default::default()
+                                        }),
+                                    }),
+                                    single_entry_ignore_missing: false,
+                                });
+                            })
+                            .child(text("Clear")),
+                    ),
+            )
+            .into_element()
+    });
+
+    let mut app = Headless::start(EngineConfig {
+        viewport: Size::new(Points(520.0), Points(480.0)),
+        ..EngineConfig::new(windowed_root_with::<TestHost>(move || TestHostProps {
+            id: fid,
+        }))
+    })
+    .expect("start ux overlays test");
+
+    app.wait_for("id:card-progress-prog")?;
+    app.wait_for("40%")?;
+    app.press("id:btn-clear-prog")?;
+    app.wait_for("Indeterminate")?;
+
+    // Confirm modal: Cancel skips callback; Accept invokes callback.
+    app.press("id:card-btn-del_btn")?;
+    app.wait_for("id:card-confirm-modal")?;
+    app.press("id:card-confirm-cancel")?;
+    app.wait_for_gone("id:card-confirm-modal", Duration::from_secs(1))?;
+    assert!(fired.lock().unwrap().is_empty());
+
+    app.press("id:card-btn-del_btn")?;
+    app.wait_for("id:card-confirm-modal")?;
+    app.press("id:card-confirm-accept")?;
+    app.wait_for_gone("id:card-confirm-modal", Duration::from_secs(1))?;
+    assert_eq!(*fired.lock().unwrap(), vec!["delete_now"]);
+
+    // Toast overlay.
+    app.press("id:btn-toast")?;
+    app.wait_for("Saved OK")?;
+
+    // ViewStack push shows back button & preserves parent input state; back button pops.
+    app.press("id:btn-push")?;
+    app.wait_for("Detail View")?;
+    app.wait_for("id:result-back-btn")?;
+    app.press("id:result-back-btn")?;
+    app.wait_for("id:card-input-parent_note")?;
+    assert_eq!(
+        app.screen().input_field_text("id:card-input-parent_note")?,
+        Some("keep-me")
+    );
+    assert_eq!(*closed_count.lock().unwrap(), 0);
+    Ok(())
+}
+
+#[test]
+fn ui_engine_filter_by_200_items_and_keyboard_nav_zero_js() -> Result<(), String> {
+    use mioclip_app::ui::card_view::{CardCallbacks, CardSessionHandle, render_card_session};
+    use mioclip_exec::ui::{ResultCardDoc, WindowId};
+    use nsh_core::prelude::*;
+
+    let mut items = Vec::with_capacity(200);
+    for i in 0..200 {
+        items.push(serde_json::json!({
+            "type": "listItem",
+            "id": format!("item_{i}"),
+            "title": if i == 42 { "Rust Ownership".into() } else { format!("Word #{i}") },
+            "subtitle": if i == 42 { "Borrow checker" } else { "definition" },
+            "selected": i == 0,
+            "disabled": i == 1,
+            "action": "open_word",
+            "payload": i
+        }));
+    }
+    let doc: ResultCardDoc = serde_json::from_value(serde_json::json!({
+        "header": { "type": "input", "id": "search", "placeholder": "Filter..." },
+        "blocks": [
+            {
+                "type": "scroll",
+                "id": "list",
+                "maxHeight": 260,
+                "filterBy": "search",
+                "keyboardNav": true,
+                "children": items
+            }
+        ]
+    }))
+    .unwrap();
+
+    let events = Arc::new(Mutex::new(Vec::<(String, Option<i64>)>::new()));
+    let ev_ui = Arc::clone(&events);
+    let fid = register_test_fixture(move || {
+        let sess = CardSessionHandle::new(WindowId(30), doc.clone());
+        let ev_cb = Arc::clone(&ev_ui);
+        let cbs = CardCallbacks {
+            on_event: Rc::new(move |ev| {
+                ev_cb
+                    .lock()
+                    .unwrap()
+                    .push((ev.id, ev.payload.and_then(|v| v.as_i64())));
+            }),
+            ..Default::default()
+        };
+        view()
+            .p(px(16.0))
+            .w(px(460.0))
+            .h(px(420.0))
+            .child(render_card_session(
+                sess,
+                String::new(),
+                false,
+                Some(380.0),
+                cbs,
+            ))
+            .into_element()
+    });
+
+    let mut app = Headless::start(EngineConfig {
+        viewport: Size::new(Points(460.0), Points(420.0)),
+        ..EngineConfig::new(windowed_root_with::<TestHost>(move || TestHostProps {
+            id: fid,
+        }))
+    })
+    .expect("start filterBy 200 items test");
+
+    app.wait_for("id:card-input-search")?;
+    // Typing triggers ZERO JS callbacks (on_event stays empty!).
+    app.type_text("id:card-input-search", "rust borrow")?;
+    app.wait_for("Rust Ownership")?;
+    app.wait_for_gone("text:/Word #0/", Duration::from_secs(1))?;
+    assert!(
+        events.lock().unwrap().is_empty(),
+        "filterBy must invoke 0 JS callbacks"
+    );
+    Ok(())
+}
+
+#[test]
+fn ui_engine_reactive_style_and_image_src_patch() -> Result<(), String> {
+    use mioclip_app::ui::card_view::{CardCallbacks, CardSessionHandle, render_card_session};
+    use mioclip_exec::ui::{
+        ExecutionId, NodePropsPatch, PatchField, ResultCardDoc, StyleRef, UiEnvelope, UiOp,
+        UiUpdate, ViewId, WindowId,
+    };
+    use nsh_base::button;
+    use nsh_core::prelude::*;
+
+    let doc: ResultCardDoc = serde_json::from_value(serde_json::json!({
+        "blocks": [
+            {
+                "type": "text",
+                "id": "styled_box",
+                "text": "Styled",
+                "style": { "width": 120 }
+            },
+            {
+                "type": "image",
+                "id": "dyn_img",
+                "src": "<svg xmlns='http://www.w3.org/2000/svg' width='32' height='32'><rect width='32' height='32' fill='#FF0000'/></svg>",
+                "width": 32,
+                "height": 32
+            }
+        ]
+    }))
+    .unwrap();
+
+    let fid = register_test_fixture(move || {
+        let sess = CardSessionHandle::new(WindowId(40), doc.clone());
+        let seq = stored(1_u64);
+        let send = {
+            let s = sess.clone();
+            move |upd: UiUpdate| {
+                let n = seq
+                    .try_with(|v| {
+                        let cur = *v;
+                        *v += 1;
+                        cur
+                    })
+                    .unwrap_or(1);
+                s.apply_envelope(UiEnvelope {
+                    window_id: WindowId(40),
+                    view_id: ViewId(1),
+                    generation: 1,
+                    execution_id: ExecutionId(1),
+                    sequence: n,
+                    update: upd,
+                    single_entry_ignore_missing: false,
+                });
+            }
+        };
+        let s_grow = send.clone();
+        let s_clear = send.clone();
+        let s_img = send.clone();
+
+        view()
+            .p(px(16.0))
+            .w(px(480.0))
+            .h(px(320.0))
+            .gap(px(8.0))
+            .child(render_card_session(
+                sess,
+                String::new(),
+                false,
+                None,
+                CardCallbacks::default(),
+            ))
+            .child(
+                view()
+                    .flex_row()
+                    .gap(px(6.0))
+                    .child(
+                        button()
+                            .test_id("btn-style-grow")
+                            .on_press(move || {
+                                s_grow(UiUpdate::single_op(UiOp::PatchNode {
+                                    id: "styled_box".into(),
+                                    patch: Box::new(NodePropsPatch {
+                                        style: PatchField::Set(StyleRef::Inline(Box::new(
+                                            serde_json::from_value(serde_json::json!({
+                                                "width": 240,
+                                                "bg": "#007AFF"
+                                            }))
+                                            .unwrap(),
+                                        ))),
+                                        tone: PatchField::Set("danger".into()),
+                                        ..Default::default()
+                                    }),
+                                }));
+                            })
+                            .child(text("Grow")),
+                    )
+                    .child(
+                        button()
+                            .test_id("btn-style-clear")
+                            .on_press(move || {
+                                s_clear(UiUpdate::single_op(UiOp::PatchNode {
+                                    id: "styled_box".into(),
+                                    patch: Box::new(NodePropsPatch {
+                                        style: PatchField::Clear,
+                                        ..Default::default()
+                                    }),
+                                }));
+                            })
+                            .child(text("ClearStyle")),
+                    )
+                    .child(
+                        button()
+                            .test_id("btn-img-swap")
+                            .on_press(move || {
+                                s_img(UiUpdate::single_op(UiOp::PatchNode {
+                                    id: "dyn_img".into(),
+                                    patch: Box::new(NodePropsPatch {
+                                        src: Some("<svg xmlns='http://www.w3.org/2000/svg' width='32' height='32'><circle cx='16' cy='16' r='14' fill='#34C759'/></svg>".into()),
+                                        ..Default::default()
+                                    }),
+                                }));
+                            })
+                            .child(text("SwapImg")),
+                    ),
+            )
+            .into_element()
+    });
+
+    let mut app = Headless::start(EngineConfig {
+        viewport: Size::new(Points(480.0), Points(320.0)),
+        ..EngineConfig::new(windowed_root_with::<TestHost>(move || TestHostProps {
+            id: fid,
+        }))
+    })
+    .expect("start reactive style/image test");
+
+    app.wait_for("id:card-node-styled_box")?;
+    let init_id = app
+        .screen()
+        .layout_nodes()
+        .into_iter()
+        .find(|n| n.test_id.as_deref() == Some("card-node-styled_box"))
+        .map(|n| n.id);
+    let init_w = app
+        .screen()
+        .layout("id:card-node-styled_box")?
+        .unwrap()
+        .bounds
+        .size
+        .width
+        .0;
+    assert!(
+        (init_w - 120.0).abs() < 2.0,
+        "expected initial width ~120, got {init_w}"
+    );
+
+    // Patch style width 120 -> 240 without remounting.
+    app.press("id:btn-style-grow")?;
+    app.wait(Duration::from_millis(30))?;
+    let grown_id = app
+        .screen()
+        .layout_nodes()
+        .into_iter()
+        .find(|n| n.test_id.as_deref() == Some("card-node-styled_box"))
+        .map(|n| n.id);
+    let grown_w = app
+        .screen()
+        .layout("id:card-node-styled_box")?
+        .unwrap()
+        .bounds
+        .size
+        .width
+        .0;
+    assert_eq!(init_id, grown_id, "style patch must not remount node");
+    assert!(
+        (grown_w - 240.0).abs() < 2.0,
+        "expected patched width ~240, got {grown_w}"
+    );
+
+    // Clear style via null (PatchField::Clear) -> reverts to full width (> 240).
+    app.press("id:btn-style-clear")?;
+    app.wait(Duration::from_millis(30))?;
+    let cleared_w = app
+        .screen()
+        .layout("id:card-node-styled_box")?
+        .unwrap()
+        .bounds
+        .size
+        .width
+        .0;
+    assert!(
+        cleared_w > 300.0,
+        "expected cleared style to revert to full width, got {cleared_w}"
+    );
+
+    // Swap image src reactively without remounting outer node wrapper.
+    let img_id_before = app
+        .screen()
+        .layout_nodes()
+        .into_iter()
+        .find(|n| n.test_id.as_deref() == Some("card-node-dyn_img"))
+        .map(|n| n.id);
+    app.press("id:btn-img-swap")?;
+    app.wait(Duration::from_millis(30))?;
+    let img_id_after = app
+        .screen()
+        .layout_nodes()
+        .into_iter()
+        .find(|n| n.test_id.as_deref() == Some("card-node-dyn_img"))
+        .map(|n| n.id);
+    assert_eq!(
+        img_id_before, img_id_after,
+        "image src patch must keep outer node mounted"
+    );
+    Ok(())
+}
+
+#[test]
+fn ui_engine_reorderable_list_drag_and_event() -> Result<(), String> {
+    use mioclip_app::ui::card_view::{CardCallbacks, CardSessionHandle, render_card_session};
+    use mioclip_exec::ui::{ResultCardDoc, WindowId};
+    use nsh_core::prelude::*;
+
+    let doc: ResultCardDoc = serde_json::from_value(serde_json::json!({
+        "title": "Reorder Test",
+        "blocks": [
+            {
+                "type": "col",
+                "id": "eng_list",
+                "gap": "xs",
+                "reorderable": true,
+                "on": { "reorder": { "action": "on_reorder" } },
+                "children": [
+                    { "type": "row", "id": "alpha", "children": [{ "type": "text", "text": "Alpha" }] },
+                    { "type": "row", "id": "beta", "children": [{ "type": "text", "text": "Beta" }] },
+                    { "type": "row", "id": "gamma", "children": [{ "type": "text", "text": "Gamma" }] }
+                ]
+            }
+        ]
+    }))
+    .unwrap();
+
+    let events = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+    let ev_ui = Arc::clone(&events);
+
+    let fid = register_test_fixture(move || {
+        let sess = CardSessionHandle::new(WindowId(77), doc.clone());
+        let ev_cb = Arc::clone(&ev_ui);
+        let cbs = CardCallbacks {
+            on_event: Rc::new(move |ev| {
+                if ev.event == "reorder" {
+                    ev_cb.lock().unwrap().push(serde_json::json!({
+                        "component": ev.component,
+                        "id": ev.id,
+                        "action": ev.action,
+                        "value": ev.value,
+                    }));
+                }
+            }),
+            ..Default::default()
+        };
+        view()
+            .p(px(16.0))
+            .w(px(480.0))
+            .h(px(400.0))
+            .child(render_card_session(
+                sess,
+                String::new(),
+                false,
+                Some(400.0),
+                cbs,
+            ))
+            .into_element()
+    });
+
+    let mut app = Headless::start(EngineConfig {
+        viewport: Size::new(Points(480.0), Points(400.0)),
+        ..EngineConfig::new(windowed_root_with::<TestHost>(move || TestHostProps {
+            id: fid,
+        }))
+    })
+    .expect("start headless reorder test");
+    app.wait_for("id:card-reorder-item-alpha")?;
+    let screen = app.screen();
+    let alpha_b = screen
+        .layout("id:card-reorder-item-alpha")?
+        .ok_or("missing alpha")?
+        .bounds;
+    let beta_b = screen
+        .layout("id:card-reorder-item-beta")?
+        .ok_or("missing beta")?
+        .bounds;
+    let gamma_b = screen
+        .layout("id:card-reorder-item-gamma")?
+        .ok_or("missing gamma")?
+        .bounds;
+    assert!(
+        alpha_b.origin.y < beta_b.origin.y && beta_b.origin.y < gamma_b.origin.y,
+        "expected initial order alpha < beta < gamma"
+    );
+
+    // Drag alpha down past gamma to reorder [alpha, beta, gamma] -> [beta, gamma, alpha].
+    let dy = (gamma_b.origin.y.0 + gamma_b.size.height.0 + 12.0)
+        - (alpha_b.origin.y.0 + alpha_b.size.height.0 * 0.5);
+    app.drag(
+        "id:card-reorder-item-alpha",
+        nsh_engine::geometry::point(
+            nsh_engine::geometry::Points(0.0),
+            nsh_engine::geometry::Points(dy),
+        ),
+        nsh_testing::DragOptions::default(),
+    )?;
+    app.wait(Duration::from_millis(50))?;
+
+    let screen_after = app.screen();
+    let alpha_y = screen_after
+        .layout("id:card-reorder-item-alpha")?
+        .ok_or("missing alpha after")?
+        .bounds
+        .origin
+        .y;
+    let beta_y = screen_after
+        .layout("id:card-reorder-item-beta")?
+        .ok_or("missing beta after")?
+        .bounds
+        .origin
+        .y;
+    let gamma_y = screen_after
+        .layout("id:card-reorder-item-gamma")?
+        .ok_or("missing gamma after")?
+        .bounds
+        .origin
+        .y;
+    assert!(
+        beta_y < gamma_y && gamma_y < alpha_y,
+        "expected reordered beta < gamma < alpha, got beta={beta_y:?} gamma={gamma_y:?} alpha={alpha_y:?}"
+    );
+
+    let got = events.lock().unwrap().clone();
+    assert_eq!(got.len(), 1, "expected 1 reorder event, got {got:?}");
+    assert_eq!(got[0]["component"], "col");
+    assert_eq!(got[0]["id"], "eng_list");
+    assert_eq!(got[0]["action"], "on_reorder");
+    assert_eq!(got[0]["value"]["itemId"], "alpha");
+    assert_eq!(got[0]["value"]["fromIndex"], 0);
+    assert_eq!(got[0]["value"]["toIndex"], 2);
+    assert_eq!(
+        got[0]["value"]["order"],
+        serde_json::json!(["beta", "gamma", "alpha"])
+    );
+    Ok(())
+}
+
+#[test]
+fn detached_resizable_frameless_card_scrolls_blocks_with_pinned_header() -> Result<(), String> {
+    use mioclip_app::ui::action_bar::{BarPlace, ResultBubbleState, pinned_card_session};
+    use mioclip_app::ui::card_view::{CardCallbacks, CardSessionHandle};
+    use mioclip_exec::ui::{ResultCardDoc, WindowId};
+    use nsh_core::prelude::*;
+
+    let blocks: Vec<serde_json::Value> = (0..10)
+        .map(|i| {
+            serde_json::json!({
+                "type": "group",
+                "id": format!("eng_{i}"),
+                "title": format!("Engine {i}"),
+                "children": [
+                    { "type": "text", "text": format!("Line A for engine {i}") },
+                    { "type": "text", "text": format!("Line B for engine {i}") }
+                ]
+            })
+        })
+        .collect();
+    let doc: ResultCardDoc = serde_json::from_value::<ResultCardDoc>(serde_json::json!({
+        "frameless": true,
+        "width": 440,
+        "maxHeight": 580,
+        "window": {
+            "movable": true,
+            "resizable": true
+        },
+        "header": {
+            "type": "text",
+            "id": "pinned_hdr",
+            "text": "Pinned Header Query"
+        },
+        "blocks": blocks
+    }))
+    .unwrap()
+    .sanitize()
+    .unwrap();
+
+    let state = ResultBubbleState {
+        x: 80.0,
+        y: 80.0,
+        rev: 1,
+        place: BarPlace::Below,
+        text: "query".into(),
+        ok: true,
+        pastable: false,
+        large: false,
+        preview: false,
+        image_svg: None,
+        image_data_uri: None,
+        image_file_path: None,
+        image_size: None,
+        bubble_id: 1,
+        window: doc.window.clone(),
+        card: Some(doc.clone()),
+        work_area: Some([0.0, 0.0, 1920.0, 1080.0]),
+    };
+
+    let fid = register_test_fixture(move || {
+        let sess = CardSessionHandle::new(WindowId(88), doc.clone());
+        let feedback = signal(None::<SharedString>);
+        let always_on_top = signal(false);
+        view()
+            .w(px(440.0))
+            .h(px(420.0))
+            .child(pinned_card_session(
+                state.clone(),
+                feedback,
+                always_on_top,
+                || {},
+                sess,
+                CardCallbacks::default(),
+                |_| {},
+                |_| {},
+                || {},
+            ))
+            .into_element()
+    });
+
+    let mut app = Headless::start(EngineConfig {
+        viewport: Size::new(Points(440.0), Points(420.0)),
+        ..EngineConfig::new(windowed_root_with::<TestHost>(move || TestHostProps {
+            id: fid,
+        }))
+    })
+    .expect("start detached resizable card scroll test");
+    app.wait_for("id:result-bubble")?;
+    app.wait_for("id:card-blocks-scroll")?;
+    app.wait_for("id:card-node-pinned_hdr")?;
+
+    let screen = app.screen();
+    let bubble = screen
+        .layout("id:result-bubble")?
+        .ok_or("missing result-bubble")?;
+    let hdr_before = screen
+        .layout("id:card-node-pinned_hdr")?
+        .ok_or("missing pinned_hdr")?;
+    let scroll_node = screen
+        .layout("id:card-blocks-scroll")?
+        .ok_or("missing card-blocks-scroll")?;
+
+    let bubble_bottom = bubble.bounds.origin.y.0 + bubble.bounds.size.height.0;
+    let hdr_bottom = hdr_before.bounds.origin.y.0 + hdr_before.bounds.size.height.0;
+    let scroll_top = scroll_node.bounds.origin.y.0;
+    let scroll_bottom = scroll_top + scroll_node.bounds.size.height.0;
+    assert!(
+        scroll_top >= hdr_bottom - 1.0,
+        "scroll viewport should start below header: hdr={hdr_before:?} scroll={scroll_node:?}"
+    );
+    assert!(
+        scroll_node.bounds.size.height.0 >= 120.0 && scroll_bottom <= bubble_bottom + 1.0,
+        "scroll viewport should fit cleanly inside bubble: bubble={bubble:?} scroll={scroll_node:?}"
+    );
+
+    let last_before = screen.layout("text:Engine 9")?.ok_or("missing Engine 9")?;
+    assert!(
+        last_before.bounds.origin.y.0 > scroll_bottom,
+        "Engine 9 should start below visible scroll viewport: last={last_before:?} scroll={scroll_node:?}"
+    );
+
+    app.scroll("id:card-blocks-scroll", nsh_core::geometry::Points(1200.0))?;
+    app.wait(Duration::from_millis(50))?;
+
+    let screen_after = app.screen();
+    let hdr_after = screen_after
+        .layout("id:card-node-pinned_hdr")?
+        .ok_or("missing pinned_hdr after scroll")?;
+    let last_after = screen_after
+        .layout("text:Engine 9")?
+        .ok_or("missing Engine 9 after scroll")?;
+    assert!(
+        (hdr_after.bounds.origin.y.0 - hdr_before.bounds.origin.y.0).abs() < 1.0,
+        "header must remain pinned while scrolling"
+    );
+    assert!(
+        last_after.bounds.origin.y.0 < scroll_bottom,
+        "Engine 9 should be scrolled into view: last_after={last_after:?} scroll={scroll_node:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn ui_engine_keyboard_nav_shortcuts_ime_and_escape_stack() -> Result<(), String> {
+    use mioclip_app::ui::card_view::{CardCallbacks, CardSessionHandle, render_card_session};
+    use mioclip_exec::ui::{
+        ExecutionId, ResultCardDoc, UiEnvelope, UiOp, UiUpdate, ViewId, WindowId,
+    };
+    use nsh_base::button;
+    use nsh_core::prelude::*;
+
+    let doc: ResultCardDoc = serde_json::from_value(serde_json::json!({
+        "title": "Nav Root",
+        "shortcuts": {
+            "mod+enter": { "action": "quick_send" }
+        },
+        "header": {
+            "type": "input",
+            "id": "search",
+            "placeholder": "Search...",
+            "autoFocus": true
+        },
+        "blocks": [
+            {
+                "type": "scroll",
+                "id": "list",
+                "maxHeight": 220,
+                "filterBy": "search",
+                "keyboardNav": true,
+                "children": [
+                    { "type": "listItem", "id": "item_0", "title": "Alpha", "selected": true, "action": "pick", "payload": 0 },
+                    { "type": "listItem", "id": "item_1", "title": "Beta (disabled)", "disabled": true, "action": "pick", "payload": 1 },
+                    { "type": "listItem", "id": "item_2", "title": "Gamma", "action": "pick", "payload": 2 }
+                ]
+            },
+            {
+                "type": "button",
+                "id": "confirm_btn",
+                "label": "Ask",
+                "on": {
+                    "press": {
+                        "confirm": { "title": "确认", "message": "执行？" },
+                        "action": "confirmed_act"
+                    }
+                }
+            }
+        ]
+    }))
+    .unwrap();
+
+    let events = Arc::new(Mutex::new(Vec::<(String, Option<i64>)>::new()));
+    let closed_count = Arc::new(Mutex::new(0usize));
+    let ev_ui = Arc::clone(&events);
+    let cl_ui = Arc::clone(&closed_count);
+
+    let fid = register_test_fixture(move || {
+        let sess = CardSessionHandle::new(WindowId(50), doc.clone());
+        let ev_cb = Arc::clone(&ev_ui);
+        let cl_cb = Arc::clone(&cl_ui);
+        let cbs = CardCallbacks {
+            on_event: Rc::new(move |ev| {
+                ev_cb.lock().unwrap().push((
+                    ev.action.unwrap_or_default(),
+                    ev.payload.and_then(|v| v.as_i64()),
+                ));
+            }),
+            on_close: Rc::new(move || *cl_cb.lock().unwrap() += 1),
+            ..Default::default()
+        };
+        let s_push = sess.clone();
+        view()
+            .p(px(16.0))
+            .w(px(460.0))
+            .h(px(420.0))
+            .gap(px(8.0))
+            .child(render_card_session(
+                sess,
+                String::new(),
+                false,
+                Some(340.0),
+                cbs,
+            ))
+            .child(
+                button()
+                    .test_id("btn-push-sub")
+                    .on_press(move || {
+                        let sub: ResultCardDoc = serde_json::from_value(serde_json::json!({
+                            "title": "Sub",
+                            "blocks": [{ "type": "text", "text": "Sub Detail" }]
+                        }))
+                        .unwrap();
+                        s_push.apply_envelope(UiEnvelope {
+                            window_id: WindowId(50),
+                            view_id: ViewId(1),
+                            generation: 1,
+                            execution_id: ExecutionId(1),
+                            sequence: 1,
+                            update: UiUpdate::single_op(UiOp::PushView { doc: Box::new(sub) }),
+                            single_entry_ignore_missing: false,
+                        });
+                    })
+                    .child(text("PushSub")),
+            )
+            .into_element()
+    });
+
+    let mut app = Headless::start(EngineConfig {
+        viewport: Size::new(Points(460.0), Points(420.0)),
+        ..EngineConfig::new(windowed_root_with::<TestHost>(move || TestHostProps {
+            id: fid,
+        }))
+    })
+    .expect("start keyboard/IME/shortcut test");
+
+    app.wait_for("id:card-input-search")?;
+
+    // 1. Active IME composition MUST suppress keyboardNav and shortcuts.
+    app.compose("id:card-input-search", "zhong")?;
+    app.press_key("down")?;
+    app.press_key("mod+enter")?;
+    assert!(
+        events.lock().unwrap().is_empty(),
+        "IME composition must block nav and shortcuts"
+    );
+    // Enter during composition commits the marked text to the input and ends
+    // composition (matching OS IME behavior) without firing nav or submit.
+    app.press_key("enter")?;
+    app.wait(Duration::from_millis(20))?;
+    assert!(
+        events.lock().unwrap().is_empty(),
+        "Enter during IME composition must only commit composition"
+    );
+    // Clear committed text so subsequent nav tests see all items.
+    app.press_key("mod+a")?;
+    app.press_key("backspace")?;
+    app.wait(Duration::from_millis(20))?;
+
+    // 2. ArrowDown highlights item_0, next ArrowDown skips disabled item_1 -> item_2; Enter activates item_2.
+    app.press_key("down")?;
+    app.press_key("down")?;
+    app.press_key("enter")?;
+    app.wait(Duration::from_millis(20))?;
+    assert_eq!(*events.lock().unwrap(), vec![("pick".to_owned(), Some(2))]);
+
+    // 3. Document shortcut mod+enter fires quick_send.
+    app.press_key("mod+enter")?;
+    app.wait(Duration::from_millis(20))?;
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec![
+            ("pick".to_owned(), Some(2)),
+            ("quick_send".to_owned(), None)
+        ]
+    );
+
+    // 4. Confirm modal: Escape cancels without closing window; Enter confirms.
+    app.press("id:card-btn-confirm_btn")?;
+    app.wait_for("id:card-confirm-modal")?;
+    app.press_key("escape")?;
+    app.wait_for_gone("id:card-confirm-modal", Duration::from_secs(1))?;
+    assert_eq!(*closed_count.lock().unwrap(), 0);
+    assert_eq!(events.lock().unwrap().len(), 2);
+
+    app.press("id:card-btn-confirm_btn")?;
+    app.wait_for("id:card-confirm-modal")?;
+    app.press_key("enter")?;
+    app.wait_for_gone("id:card-confirm-modal", Duration::from_secs(1))?;
+    assert_eq!(
+        events.lock().unwrap().last().map(|(a, _)| a.as_str()),
+        Some("confirmed_act")
+    );
+
+    // 5. ViewStack Escape priority: Esc pops subview first, second Esc closes window.
+    app.press("id:btn-push-sub")?;
+    app.wait_for("Sub Detail")?;
+    app.press_key("escape")?;
+    app.wait_for_gone("text:/Sub Detail/", Duration::from_secs(1))?;
+    assert_eq!(*closed_count.lock().unwrap(), 0);
+
+    app.press_key("escape")?;
+    app.wait(Duration::from_millis(20))?;
+    assert_eq!(*closed_count.lock().unwrap(), 1);
+    Ok(())
+}
+
+#[test]
+fn extension_settings_modal_renders_custom_settings_ui() -> Result<(), String> {
+    use mioclip_exec::ui::ResultCardDoc;
+
+    let doc: ResultCardDoc = serde_json::from_value(serde_json::json!({
+        "title": "自定义设置",
+        "blocks": [
+            {
+                "type": "toggle",
+                "id": "cfg_demo",
+                "label": "启用微软翻译",
+                "checked": true,
+                "on": { "toggle": { "action": "toggle_ms" } }
+            }
+        ]
+    }))
+    .unwrap();
+
+    let state = MockBackend::with_sample_data();
+    {
+        let mut st = state.lock().unwrap();
+        st.snapshot.extensions.push(ExtensionItem {
+            version: Some("1.0.0".into()),
+            online: false,
+            id: "com.test.custom-settings".into(),
+            name: "多引擎划词翻译".into(),
+            separator: false,
+            folder: false,
+            folder_items: Vec::new(),
+            parent_folder: None,
+            enabled: true,
+            builtin: false,
+            error: None,
+            icon: Some("translate".into()),
+            custom_icon: None,
+            default_icon: Some("translate".into()),
+            description: Some("自定义设置界面测试扩展".into()),
+            fields: Vec::new(),
+            has_settings_ui: true,
+            app_filter: None,
+        });
+        st.settings_ui_doc = Some(doc);
+    }
+
+    let mut app = start_app_with(
+        Arc::clone(&state),
+        MockUpdateDriver::with_update("0.2.0"),
+        1,
+    );
+
+    app.wait_for("id:expand-com.test.custom-settings")?;
+    app.press("id:expand-com.test.custom-settings")?;
+    app.wait_for("id:ext-settings-modal")?;
+    app.wait_for("id:ext-custom-settings-ui")?;
+    app.wait_for("启用微软翻译")?;
+    app.press("id:card-toggle-cfg_demo >> role:switch")?;
+    app.wait_for("自定义设置已保存")?;
+    assert_eq!(
+        state.lock().unwrap().settings_ui_events,
+        vec!["toggle_ms".to_owned()]
+    );
     Ok(())
 }

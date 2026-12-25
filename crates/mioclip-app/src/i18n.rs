@@ -204,6 +204,7 @@ fn translate_en(key: &str) -> Option<&'static str> {
         "确认胶囊" => "Confirmation pill",
         "关闭" => "Off",
         "查看源码" => "View source",
+        "选择" => "Select",
         "显示上次结果" => "Show Last Result",
         "钉住" => "Pin",
         "独立窗口" => "Detached",

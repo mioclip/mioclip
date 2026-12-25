@@ -5,14 +5,190 @@
 //! - Base64 `data:image/...;base64,...` data URIs (`png`, `jpeg`, `webp`, `gif`, `svg+xml`)
 //! - Local image files (`.svg`, `.png`, `.jpg`, `.jpeg`, `.webp`, `.gif`, with `~`/env expansion)
 
+use std::collections::VecDeque;
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::Path;
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 use base64::Engine as _;
 
 pub const MAX_SHOW_SVG_BYTES: usize = 128 * 1024;
 pub const MAX_SHOW_IMAGE_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_SHOW_IMAGE_DIMENSION: u32 = 4096;
+const REMOTE_IMG_CACHE_MAX_ENTRIES: usize = 64;
+const REMOTE_IMG_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
+const REMOTE_IMG_TIMEOUT_SECS: u64 = 8;
+
+/// Returns `true` when `raw` is a permitted remote image URL (`https://`, or loopback `http://`).
+pub fn is_remote_image_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let low = trimmed.to_ascii_lowercase();
+    if low.starts_with("https://") {
+        return true;
+    }
+    if let Some(rest) = low.strip_prefix("http://") {
+        let host = rest.split(['/', '?', '#', ':']).next().unwrap_or("");
+        if host == "127.0.0.1" || host == "localhost" {
+            return true;
+        }
+        return rest.starts_with("[::1]")
+            && rest
+                .as_bytes()
+                .get(5)
+                .is_none_or(|b| matches!(b, b'/' | b'?' | b'#' | b':'));
+    }
+    false
+}
+
+#[derive(Default)]
+struct RemoteImageCache {
+    entries: VecDeque<(String, ResolvedImage, usize)>,
+    total_bytes: usize,
+}
+
+impl RemoteImageCache {
+    fn peek(&mut self, url: &str) -> Option<ResolvedImage> {
+        let idx = self.entries.iter().position(|(k, _, _)| k == url)?;
+        let (k, img, bytes) = self.entries.remove(idx)?;
+        if let ResolvedImage::FilePath(ref p) = img
+            && !Path::new(p).is_file()
+        {
+            self.total_bytes = self.total_bytes.saturating_sub(bytes);
+            return None;
+        }
+        let cloned = img.clone();
+        self.entries.push_back((k, img, bytes));
+        Some(cloned)
+    }
+
+    fn insert(&mut self, url: String, img: ResolvedImage, bytes: usize) {
+        if let Some(idx) = self.entries.iter().position(|(k, _, _)| k == &url)
+            && let Some((_, _, old_bytes)) = self.entries.remove(idx)
+        {
+            self.total_bytes = self.total_bytes.saturating_sub(old_bytes);
+        }
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        self.entries.push_back((url, img, bytes));
+        while self.entries.len() > REMOTE_IMG_CACHE_MAX_ENTRIES
+            || (self.total_bytes > REMOTE_IMG_CACHE_MAX_BYTES && self.entries.len() > 1)
+        {
+            if let Some((_, _, evicted_bytes)) = self.entries.pop_front() {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted_bytes);
+            }
+        }
+    }
+}
+
+fn remote_image_cache() -> &'static Mutex<RemoteImageCache> {
+    static CACHE: OnceLock<Mutex<RemoteImageCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(RemoteImageCache::default()))
+}
+
+fn fnv1a_64_pair(url: &str, bytes: &[u8]) -> (u64, u64) {
+    let mut h1: u64 = 0xcbf29ce484222325;
+    for b in url.as_bytes() {
+        h1 ^= *b as u64;
+        h1 = h1.wrapping_mul(0x100000001b3);
+    }
+    let mut h2: u64 = 0xcbf29ce484222325;
+    for b in bytes {
+        h2 ^= *b as u64;
+        h2 = h2.wrapping_mul(0x100000001b3);
+    }
+    (h1, h2)
+}
+
+/// Non-blocking cache lookup for a previously downloaded remote card image.
+pub fn peek_cached_remote_image(url: &str) -> Option<ResolvedImage> {
+    let key = url.trim();
+    if key.is_empty() {
+        return None;
+    }
+    remote_image_cache().lock().ok()?.peek(key)
+}
+
+/// Downloads, validates, persists (for raster images), and LRU-caches a remote card image.
+pub fn fetch_and_cache_remote_image(url: &str) -> Result<ResolvedImage, String> {
+    let trimmed = url.trim();
+    if !is_remote_image_url(trimmed) {
+        return Err("only https:// (or loopback http://) image URLs are allowed".into());
+    }
+    if let Some(hit) = peek_cached_remote_image(trimmed) {
+        return Ok(hit);
+    }
+    let agent = crate::http::agent(Duration::from_secs(REMOTE_IMG_TIMEOUT_SECS), false);
+    let resp = agent
+        .get(trimmed)
+        .call()
+        .map_err(|e| format!("failed to fetch remote image: {e}"))?;
+    let status = resp.status().as_u16();
+    if !(200..300).contains(&status) {
+        return Err(format!("remote image returned HTTP {status}"));
+    }
+    let content_type = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let mut body = Vec::new();
+    resp.into_body()
+        .into_reader()
+        .take((MAX_SHOW_IMAGE_BYTES as u64) + 1)
+        .read_to_end(&mut body)
+        .map_err(|e| format!("failed to read remote image body: {e}"))?;
+    if body.is_empty() {
+        return Err("remote image body is empty".into());
+    }
+    if body.len() > MAX_SHOW_IMAGE_BYTES {
+        return Err(format!(
+            "remote image exceeds {MAX_SHOW_IMAGE_BYTES} bytes limit"
+        ));
+    }
+
+    let looks_svg = content_type.contains("svg")
+        || body
+            .iter()
+            .position(|b| !b.is_ascii_whitespace())
+            .is_some_and(|i| {
+                body[i..]
+                    .get(..4)
+                    .is_some_and(|p| p.eq_ignore_ascii_case(b"<svg"))
+            });
+
+    let resolved = if looks_svg {
+        let text = String::from_utf8(body.clone())
+            .map_err(|_| "remote SVG is not valid UTF-8".to_string())?;
+        ResolvedImage::Svg(validate_safe_svg(&text)?)
+    } else {
+        let ext = sniff_mime(&body, Path::new("")).ok_or_else(|| {
+            if !content_type.is_empty() {
+                format!("unsupported remote image content-type: {content_type}")
+            } else {
+                "unsupported remote image format".to_owned()
+            }
+        })?;
+        if let Some((w, h)) = parse_image_dimensions(&body) {
+            validate_dimensions(w, h)?;
+        }
+        let cache_dir = std::env::temp_dir().join("mioclip-card-img-cache");
+        std::fs::create_dir_all(&cache_dir)
+            .map_err(|e| format!("failed to create image cache dir: {e}"))?;
+        let (h1, h2) = fnv1a_64_pair(trimmed, &body);
+        let file_path = cache_dir.join(format!("{h1:016x}-{h2:016x}.{ext}"));
+        if !file_path.is_file() {
+            std::fs::write(&file_path, &body)
+                .map_err(|e| format!("failed to write cached image: {e}"))?;
+        }
+        ResolvedImage::FilePath(file_path.to_string_lossy().into_owned())
+    };
+
+    if let Ok(mut cache) = remote_image_cache().lock() {
+        cache.insert(trimmed.to_owned(), resolved.clone(), body.len());
+    }
+    Ok(resolved)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResolvedImage {
@@ -563,5 +739,50 @@ mod tests {
         ));
         assert!(resolve_image_source(&big_jpg.to_string_lossy()).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remote_image_fetch_uses_lru_cache() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        assert!(is_remote_image_url("https://example.com/a.png"));
+        assert!(is_remote_image_url("http://127.0.0.1:8080/a.png"));
+        assert!(!is_remote_image_url("http://example.com/a.png"));
+        assert!(!is_remote_image_url("file:///tmp/a.png"));
+
+        let png = make_png_header(16, 16);
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let png_srv = png.clone();
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req_buf = [0u8; 512];
+                let _ = stream.read(&mut req_buf);
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    png_srv.len()
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(&png_srv);
+                let _ = stream.flush();
+            }
+        });
+
+        let url = format!("http://127.0.0.1:{}/cached-test.png", addr.port());
+        let first = fetch_and_cache_remote_image(&url).expect("first remote fetch");
+        assert!(matches!(first, ResolvedImage::FilePath(_)));
+        let second = fetch_and_cache_remote_image(&url).expect("second fetch from cache");
+        assert_eq!(first, second);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(peek_cached_remote_image(&url), Some(first));
+        let _ = server.join();
     }
 }

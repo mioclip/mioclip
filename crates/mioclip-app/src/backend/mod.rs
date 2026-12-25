@@ -51,6 +51,13 @@ pub trait AppBackend: Send + Sync + 'static {
     fn trigger(&self) -> bool;
     fn poll(&self) -> String;
     fn dismiss(&self);
+    /// Close the transient selection bar without cancelling an active streaming result/card.
+    fn dismiss_bar_keep_stream(&self, bubble_id: u64) {
+        let _ = bubble_id;
+        self.dismiss();
+    }
+    /// Cancel an active card/panel stream and discard its queued patches.
+    fn cancel_card_stream(&self, _bubble_id: u64) {}
     /// Abort the currently running async action, if any.
     fn cancel_running(&self) {}
     /// Current mouse cursor position in the active toolbar's logical DIP space.
@@ -112,6 +119,93 @@ pub trait AppBackend: Send + Sync + 'static {
     /// Open the diagnostic log file (or its parent folder) with the system handler.
     fn open_diagnostic_log(&self) -> Result<(), String> {
         Ok(())
+    }
+    /// Statelessly dispatches a declarative card UI event back into its owning extension.
+    fn dispatch_card_event(
+        &self,
+        _bubble_id: u64,
+        _view_id: mioclip_exec::ui::ViewId,
+        _generation: u64,
+        _source_key: Option<String>,
+        _event: mioclip_exec::card::CardEventPayload,
+    ) -> async_channel::Receiver<CardStreamEvent> {
+        let (_tx, rx) = async_channel::bounded(1);
+        rx
+    }
+    /// Statelessly opens an extension's custom declarative settings UI (`exports.settingsUI`).
+    fn open_extension_settings_ui(
+        &self,
+        _ext_id: &str,
+        _session_id: u64,
+    ) -> async_channel::Receiver<CardStreamEvent> {
+        let (_tx, rx) = async_channel::bounded(1);
+        rx
+    }
+    /// Statelessly dispatches an interaction event to an extension's custom settings UI.
+    fn dispatch_extension_settings_event(
+        &self,
+        _ext_id: &str,
+        _session_id: u64,
+        _view_id: mioclip_exec::ui::ViewId,
+        _generation: u64,
+        _event: mioclip_exec::card::CardEventPayload,
+    ) -> async_channel::Receiver<CardStreamEvent> {
+        let (_tx, rx) = async_channel::bounded(1);
+        rx
+    }
+    /// Drains one queued typed `UiEnvelope` from the bounded live channel (non-blocking).
+    fn take_next_ui_envelope(&self) -> Option<mioclip_exec::ui::UiEnvelope> {
+        None
+    }
+    /// Speaks `text` via the OS native TTS engine (toggle off if already playing same clip).
+    fn speak_text(&self, _text: &str, _lang: Option<&str>) -> Result<(), String> {
+        Ok(())
+    }
+    /// Downloads and plays an online audio clip (`http`/`https`).
+    fn play_audio_url(&self, _url: &str) -> Result<(), String> {
+        Ok(())
+    }
+    /// Opens an external URL in the default browser.
+    fn open_external_url(&self, _url: &str) -> bool {
+        true
+    }
+    /// Returns the owning extension ID for an active declarative card bubble.
+    fn card_extension_id(&self, _bubble_id: u64) -> Option<String> {
+        None
+    }
+    /// Returns the last saved visual `(x, y, w?, h?)` DIP bounds for a remembered panel window.
+    fn remembered_window_bounds(
+        &self,
+        _bubble_id: u64,
+        _slot_key: &str,
+    ) -> Option<RememberedWindowBounds> {
+        None
+    }
+    /// Persists the visual `(x, y, w?, h?)` DIP bounds for a remembered panel window locally.
+    fn save_remembered_window_bounds(
+        &self,
+        _bubble_id: u64,
+        _slot_key: &str,
+        _bounds: RememberedWindowBounds,
+    ) {
+    }
+    /// Returns the last saved visual top-left `(x, y)` DIP coordinates for a remembered panel window.
+    fn remembered_window_pos(&self, bubble_id: u64, slot_key: &str) -> Option<(f32, f32)> {
+        self.remembered_window_bounds(bubble_id, slot_key)
+            .map(|b| (b.x, b.y))
+    }
+    /// Persists the visual top-left `(x, y)` DIP coordinates for a remembered panel window locally.
+    fn save_remembered_window_pos(&self, bubble_id: u64, slot_key: &str, x: f32, y: f32) {
+        self.save_remembered_window_bounds(
+            bubble_id,
+            slot_key,
+            RememberedWindowBounds {
+                x,
+                y,
+                w: None,
+                h: None,
+            },
+        );
     }
     /// Duplicate a non-builtin extension bundle with a new identifier.
     fn duplicate_extension(&self, _id: &str) -> Result<String, String> {
@@ -365,6 +459,58 @@ impl LayoutSnapshot {
     }
 }
 
+/// Persisted position and optional size for movable/resizable panel windows.
+/// Backward-compatible with legacy `[x, y]` JSON arrays in `window_positions.json`.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
+pub struct RememberedWindowBounds {
+    pub x: f32,
+    pub y: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub w: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub h: Option<f32>,
+}
+
+impl<'de> serde::Deserialize<'de> for RememberedWindowBounds {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(serde::Deserialize)]
+        #[serde(untagged)]
+        enum Repr {
+            Pair(f32, f32),
+            Obj {
+                x: f32,
+                y: f32,
+                #[serde(default)]
+                w: Option<f32>,
+                #[serde(default)]
+                h: Option<f32>,
+            },
+        }
+        match Repr::deserialize(deserializer)? {
+            Repr::Pair(x, y) => Ok(Self {
+                x,
+                y,
+                w: None,
+                h: None,
+            }),
+            Repr::Obj { x, y, w, h } => Ok(Self { x, y, w, h }),
+        }
+    }
+}
+
+/// Streamed update emitted while handling a declarative UI event (`onUIAction`).
+#[derive(Debug, Clone)]
+pub enum CardStreamEvent {
+    Envelope(Box<mioclip_exec::ui::UiEnvelope>),
+    Error(String),
+    Done,
+}
+
+const MAX_PENDING_UI_ENVELOPES: usize = 256;
+const MAX_PENDING_UI_BYTES: usize = 4 * 1024 * 1024;
+static UI_QUEUE_CV: std::sync::LazyLock<std::sync::Condvar> =
+    std::sync::LazyLock::new(std::sync::Condvar::new);
+
 pub(crate) struct Model {
     pub(crate) prefs: Settings,
     pub(crate) subs: SubscriptionManager,
@@ -382,9 +528,16 @@ pub(crate) struct Model {
     pub(crate) last_scale: f64,
     pub(crate) active_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     pub(crate) next_bubble_id: u64,
+    pub(crate) next_exec_id: u64,
+    pub(crate) card_contexts: Vec<(u64, action_runner::CardExecContext)>,
+    pub(crate) card_cancels: HashMap<u64, Arc<std::sync::atomic::AtomicBool>>,
+    pub(crate) window_positions: HashMap<String, RememberedWindowBounds>,
     pub(crate) undo_stack: Vec<LayoutSnapshot>,
     pub(crate) redo_stack: Vec<LayoutSnapshot>,
     pub(crate) event: String,
+    pub(crate) pending_ui_envelopes:
+        std::collections::VecDeque<(u64, usize, mioclip_exec::ui::UiEnvelope)>,
+    pub(crate) pending_ui_bytes: usize,
     pub(crate) revision: u32,
     pub(crate) started: bool,
 }
@@ -502,6 +655,9 @@ pub(crate) static MODEL: LazyLock<Mutex<Model>> = LazyLock::new(|| {
         shared.hold_trigger.store(false, Ordering::Release);
     }
     let stats = stats::UsageStats::load();
+    let window_positions = settings::local_dir()
+        .map(|d| load_window_positions(&d.join("window_positions.json")))
+        .unwrap_or_default();
     Mutex::new(Model {
         prefs,
         subs,
@@ -519,9 +675,15 @@ pub(crate) static MODEL: LazyLock<Mutex<Model>> = LazyLock::new(|| {
         last_scale: 1.0,
         active_cancel: None,
         next_bubble_id: 0,
+        next_exec_id: 1,
+        card_contexts: Vec::new(),
+        card_cancels: HashMap::new(),
+        window_positions,
         undo_stack: Vec::new(),
         redo_stack: Vec::new(),
         event: String::new(),
+        pending_ui_envelopes: std::collections::VecDeque::new(),
+        pending_ui_bytes: 0,
         revision: 0,
         started,
     })
@@ -530,6 +692,44 @@ pub(crate) static MODEL: LazyLock<Mutex<Model>> = LazyLock::new(|| {
 fn clear_and_cancel(slot: &mut Option<Arc<std::sync::atomic::AtomicBool>>) {
     if let Some(flag) = slot.take() {
         flag.store(true, Ordering::Release);
+    }
+}
+
+const MAX_WINDOW_POSITIONS: usize = 128;
+
+fn load_window_positions(path: &std::path::Path) -> HashMap<String, RememberedWindowBounds> {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return HashMap::new();
+    };
+    let Ok(parsed) = serde_json::from_str::<HashMap<String, RememberedWindowBounds>>(&raw) else {
+        return HashMap::new();
+    };
+    parsed
+        .into_iter()
+        .filter(|(k, b)| {
+            !k.trim().is_empty()
+                && b.x.is_finite()
+                && b.y.is_finite()
+                && b.w.is_none_or(f32::is_finite)
+                && b.h.is_none_or(f32::is_finite)
+        })
+        .take(MAX_WINDOW_POSITIONS)
+        .collect()
+}
+
+fn save_window_positions(path: &std::path::Path, map: &HashMap<String, RememberedWindowBounds>) {
+    let Ok(bytes) = serde_json::to_vec(map) else {
+        return;
+    };
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = path.with_file_name(format!(".window_positions.tmp-{}", std::process::id()));
+    if std::fs::write(&tmp, &bytes).is_ok() && std::fs::rename(&tmp, path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::write(path, &bytes);
     }
 }
 
@@ -590,6 +790,10 @@ impl Model {
         self.current_labels.clear();
         self.source = 0;
         clear_and_cancel(&mut self.active_cancel);
+        self.pending_ui_envelopes
+            .retain(|(bid, _, _)| *bid != 0 && self.card_cancels.contains_key(bid));
+        self.pending_ui_bytes = self.pending_ui_envelopes.iter().map(|(_, b, _)| *b).sum();
+        UI_QUEUE_CV.notify_all();
         self.shared.set_bar_hwnd(0);
         #[cfg(target_os = "macos")]
         win::set_overlay_visual_rect(None);
@@ -600,6 +804,50 @@ impl Model {
         } else {
             self.event.clear();
         }
+    }
+
+    fn dismiss_bar_keep_stream(&mut self, bubble_id: u64) {
+        self.buttons.clear();
+        self.button_roots.clear();
+        self.current_labels.clear();
+        self.source = 0;
+        if bubble_id != 0
+            && let Some(flag) = self.active_cancel.take()
+        {
+            self.card_cancels.entry(bubble_id).or_insert(flag);
+        }
+        self.shared.set_bar_hwnd(0);
+        #[cfg(target_os = "macos")]
+        win::set_overlay_visual_rect(None);
+        mioclip_core::hook::MouseHook::set_bar_active(false);
+    }
+
+    fn cancel_card_stream(&mut self, bubble_id: u64) {
+        if bubble_id == 0 {
+            return;
+        }
+        if let Some(flag) = self.card_cancels.remove(&bubble_id) {
+            flag.store(true, Ordering::Release);
+        }
+        self.pending_ui_envelopes
+            .retain(|(bid, _, _)| *bid != bubble_id);
+        self.pending_ui_bytes = self.pending_ui_envelopes.iter().map(|(_, b, _)| *b).sum();
+        UI_QUEUE_CV.notify_all();
+    }
+
+    fn take_next_event(&mut self) -> String {
+        if !self.event.is_empty() {
+            std::mem::take(&mut self.event)
+        } else {
+            String::new()
+        }
+    }
+
+    fn pop_next_ui_envelope(&mut self) -> Option<mioclip_exec::ui::UiEnvelope> {
+        let (_, bytes, env) = self.pending_ui_envelopes.pop_front()?;
+        self.pending_ui_bytes = self.pending_ui_bytes.saturating_sub(bytes);
+        UI_QUEUE_CV.notify_all();
+        Some(env)
     }
 
     fn snapshot(&mut self) -> AppSnapshot {
@@ -1398,6 +1646,201 @@ fn is_async_script_action(action: &mioclip_ext::CompiledAction) -> bool {
     )
 }
 
+/// Estimates serialized byte size of a `UiEnvelope` for bounded queue accounting.
+fn approx_envelope_bytes(env: &mioclip_exec::ui::UiEnvelope) -> usize {
+    serde_json::to_vec(&env.update).map_or(256, |v| v.len().saturating_add(64))
+}
+
+/// Delivers a typed `UiEnvelope` with bounded, cancelable worker-thread backpressure.
+///
+/// Never drops queued `appendText` updates while active, and never blocks the UI thread:
+/// producers wait briefly on `UI_QUEUE_CV` until space opens or `cancel` flips `true`.
+fn deliver_ui_envelope(
+    bubble_id: u64,
+    env: mioclip_exec::ui::UiEnvelope,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> bool {
+    let bytes = approx_envelope_bytes(&env).min(MAX_PENDING_UI_BYTES);
+    let mut m = MODEL.lock().unwrap();
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            return false;
+        }
+        let has_room = m.pending_ui_envelopes.len() < MAX_PENDING_UI_ENVELOPES
+            && m.pending_ui_bytes.saturating_add(bytes) <= MAX_PENDING_UI_BYTES;
+        if has_room || m.pending_ui_envelopes.is_empty() {
+            m.pending_ui_bytes = m.pending_ui_bytes.saturating_add(bytes);
+            m.pending_ui_envelopes.push_back((bubble_id, bytes, env));
+            EVENT_WAITER.notify();
+            return true;
+        }
+        let (guard, _) = UI_QUEUE_CV
+            .wait_timeout(m, std::time::Duration::from_millis(15))
+            .unwrap();
+        m = guard;
+    }
+}
+
+fn send_card_stream_cancelable(
+    tx: &async_channel::Sender<CardStreamEvent>,
+    ev: CardStreamEvent,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> bool {
+    let mut pending = ev;
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            return false;
+        }
+        match tx.try_send(pending) {
+            Ok(()) => return true,
+            Err(async_channel::TrySendError::Full(returned)) => {
+                pending = returned;
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(async_channel::TrySendError::Closed(_)) => return false,
+        }
+    }
+}
+
+fn find_module_script_source(
+    actions: &[mioclip_ext::model::Action],
+) -> Option<mioclip_ext::model::ScriptSource> {
+    for action in actions {
+        match &action.kind {
+            mioclip_ext::model::ActionKind::Module { source } => return Some(source.clone()),
+            mioclip_ext::model::ActionKind::Submenu { items } => {
+                if let Some(found) = find_module_script_source(items) {
+                    return Some(found);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn build_settings_exec_context(ext_id: &str) -> Option<action_runner::CardExecContext> {
+    let m = MODEL.lock().unwrap();
+    let entry = m
+        .entries
+        .iter()
+        .find(|e| mioclip_runtime::types::entry_id(e) == ext_id)?;
+    let ext = entry.extension.as_ref()?;
+    if !ext.settings_ui {
+        return None;
+    }
+    let script_source = find_module_script_source(&ext.actions)?;
+    let stored = m.prefs.merged_extension_options_for(ext_id);
+    let options = mioclip_runtime::catalog::resolve_extension_options(ext, stored.as_ref());
+    let boolean_options = mioclip_runtime::catalog::resolve_boolean_options(ext);
+    let number_options = mioclip_runtime::catalog::resolve_number_options(ext);
+    let secret_options = mioclip_runtime::catalog::resolve_secret_options(ext);
+    Some(action_runner::CardExecContext {
+        extension_id: ext_id.to_owned(),
+        base_dir: Some(entry.path.clone()),
+        script_source,
+        is_module: true,
+        options,
+        boolean_options,
+        number_options,
+        secret_options,
+        item: None,
+        full_text: String::new(),
+        matched: String::new(),
+        can_paste: false,
+        can_cut: false,
+        process: String::new(),
+        policy: mioclip_core::manifest::ProcessActionPolicy::default(),
+    })
+}
+
+fn run_settings_ui_channel(
+    ext_id: &str,
+    session_id: u64,
+    view_id: mioclip_exec::ui::ViewId,
+    generation: u64,
+    event: Option<mioclip_exec::card::CardEventPayload>,
+) -> async_channel::Receiver<CardStreamEvent> {
+    let (tx, rx) = async_channel::bounded(64);
+    let Some(ctx) = build_settings_exec_context(ext_id) else {
+        return rx;
+    };
+    let (cancel, exec_id) = {
+        let mut m = MODEL.lock().unwrap();
+        if let Some(prev) = m.card_cancels.remove(&session_id) {
+            prev.store(true, Ordering::Release);
+        }
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        m.card_cancels.insert(session_id, Arc::clone(&cancel));
+        let exec_id = mioclip_exec::ui::ExecutionId(m.next_exec_id);
+        m.next_exec_id = m.next_exec_id.saturating_add(1);
+        (cancel, exec_id)
+    };
+    std::thread::spawn(move || {
+        let tx_live = tx.clone();
+        let c_live = Arc::clone(&cancel);
+        let seq = std::sync::atomic::AtomicU64::new(1);
+        let live_cb: mioclip_exec::LiveCardCallback = Arc::new(move |upd, ign| {
+            let s = seq.fetch_add(1, Ordering::AcqRel);
+            let env = mioclip_exec::ui::UiEnvelope {
+                window_id: mioclip_exec::ui::WindowId(session_id),
+                view_id,
+                generation,
+                execution_id: exec_id,
+                sequence: s,
+                update: upd,
+                single_entry_ignore_missing: ign,
+            };
+            let _ = send_card_stream_cancelable(
+                &tx_live,
+                CardStreamEvent::Envelope(Box::new(env)),
+                &c_live,
+            );
+        });
+        let tx_fb = tx.clone();
+        let c_fb = Arc::clone(&cancel);
+        let fb_seq = std::sync::atomic::AtomicU64::new(1_000_000);
+        mioclip_exec::with_cancel(Arc::clone(&cancel), || {
+            mioclip_exec::with_live_card(live_cb, || {
+                action_runner::run_settings_ui_with_callbacks(&ctx, event.as_ref(), move |fb| {
+                    if c_fb.load(Ordering::Acquire) {
+                        return;
+                    }
+                    match fb {
+                        action_runner::ActionFeedback::Card { doc } => {
+                            let s = fb_seq.fetch_add(1, Ordering::AcqRel);
+                            let env = mioclip_exec::ui::UiEnvelope {
+                                window_id: mioclip_exec::ui::WindowId(session_id),
+                                view_id,
+                                generation,
+                                execution_id: exec_id,
+                                sequence: s,
+                                update: mioclip_exec::ui::UiUpdate::Replace { doc },
+                                single_entry_ignore_missing: false,
+                            };
+                            let _ = send_card_stream_cancelable(
+                                &tx_fb,
+                                CardStreamEvent::Envelope(Box::new(env)),
+                                &c_fb,
+                            );
+                        }
+                        action_runner::ActionFeedback::Error { message } => {
+                            let _ = send_card_stream_cancelable(
+                                &tx_fb,
+                                CardStreamEvent::Error(message),
+                                &c_fb,
+                            );
+                        }
+                        _ => {}
+                    }
+                });
+            });
+        });
+        let _ = tx.try_send(CardStreamEvent::Done);
+    });
+    rx
+}
+
 fn deliver_feedback(
     anchor: Option<PopupAnchor>,
     _prev_view: Option<BarFrame>,
@@ -1423,7 +1866,9 @@ fn deliver_feedback_with_bubble(
         return false;
     };
     #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
-    if win::foreground_window() != Some(win::to_hwnd(source_hwnd)) {
+    if win::foreground_window() != Some(win::to_hwnd(source_hwnd))
+        && !(bubble_id != 0 && win::foreground_window().is_some_and(win::is_current_process_window))
+    {
         return false;
     }
     match feedback {
@@ -1443,12 +1888,14 @@ fn deliver_feedback_with_bubble(
             m.buttons.clear();
             m.button_roots.clear();
             m.current_labels.clear();
-            if m.source != source_hwnd {
-                m.shared.set_bar_hwnd(0);
+            let is_detached_stream = bubble_id != 0 && m.card_cancels.contains_key(&bubble_id);
+            if !is_detached_stream {
+                if m.source != source_hwnd {
+                    m.shared.set_bar_hwnd(0);
+                }
+                m.source = source_hwnd;
+                mioclip_core::hook::MouseHook::set_bar_active(true);
             }
-            m.source = source_hwnd;
-            mioclip_core::hook::MouseHook::set_bar_active(true);
-            let w = window.normalized();
             m.event = json!({
                 "kind": "result",
                 "x": x,
@@ -1461,11 +1908,50 @@ fn deliver_feedback_with_bubble(
                 "large": large,
                 "preview": preview,
                 "bubbleId": bubble_id,
-                "detach": w.detach,
-                "alwaysOnTop": w.always_on_top,
-                "pinned": w.pinned,
-                "showCopy": w.show_copy,
-                "showPin": w.show_pin,
+                "window": window,
+                "workArea": work_area,
+            })
+            .to_string();
+            EVENT_WAITER.notify();
+            true
+        }
+        action_runner::ActionFeedback::Card { doc } => {
+            let mut m = MODEL.lock().unwrap();
+            if cancel.load(Ordering::Acquire) {
+                return false;
+            }
+            let rev = m.revision.wrapping_add(1);
+            m.revision = rev;
+            m.buttons.clear();
+            m.button_roots.clear();
+            m.current_labels.clear();
+            let is_detached_stream = bubble_id != 0 && m.card_cancels.contains_key(&bubble_id);
+            if !is_detached_stream {
+                if m.source != source_hwnd {
+                    m.shared.set_bar_hwnd(0);
+                }
+                m.source = source_hwnd;
+                mioclip_core::hook::MouseHook::set_bar_active(true);
+            }
+            let fallback_txt = doc
+                .copy_text
+                .clone()
+                .or_else(|| doc.source.clone())
+                .unwrap_or_default();
+            m.event = json!({
+                "kind": "result",
+                "x": x,
+                "y": y,
+                "place": place,
+                "rev": rev,
+                "text": fallback_txt,
+                "ok": true,
+                "pastable": false,
+                "large": false,
+                "preview": true,
+                "bubbleId": bubble_id,
+                "window": doc.window,
+                "card": doc,
                 "workArea": work_area,
             })
             .to_string();
@@ -1490,12 +1976,14 @@ fn deliver_feedback_with_bubble(
             m.buttons.clear();
             m.button_roots.clear();
             m.current_labels.clear();
-            if m.source != source_hwnd {
-                m.shared.set_bar_hwnd(0);
+            let is_detached_stream = bubble_id != 0 && m.card_cancels.contains_key(&bubble_id);
+            if !is_detached_stream {
+                if m.source != source_hwnd {
+                    m.shared.set_bar_hwnd(0);
+                }
+                m.source = source_hwnd;
+                mioclip_core::hook::MouseHook::set_bar_active(true);
             }
-            m.source = source_hwnd;
-            mioclip_core::hook::MouseHook::set_bar_active(true);
-            let w = window.normalized();
             m.event = json!({
                 "kind": "result",
                 "x": x,
@@ -1508,11 +1996,7 @@ fn deliver_feedback_with_bubble(
                 "large": false,
                 "preview": false,
                 "bubbleId": bubble_id,
-                "detach": w.detach,
-                "alwaysOnTop": w.always_on_top,
-                "pinned": w.pinned,
-                "showCopy": w.show_copy,
-                "showPin": w.show_pin,
+                "window": window,
                 "imageSvg": svg,
                 "imageDataUri": data_uri,
                 "imageFilePath": file_path,
@@ -2320,11 +2804,19 @@ impl AppBackend for LiveBackend {
                 }
             }
         }
-        std::mem::take(&mut m.event)
+        m.take_next_event()
     }
 
     fn dismiss(&self) {
         MODEL.lock().unwrap().dismiss();
+    }
+
+    fn dismiss_bar_keep_stream(&self, bubble_id: u64) {
+        MODEL.lock().unwrap().dismiss_bar_keep_stream(bubble_id);
+    }
+
+    fn cancel_card_stream(&self, bubble_id: u64) {
+        MODEL.lock().unwrap().cancel_card_stream(bubble_id);
     }
 
     fn cancel_running(&self) {
@@ -2667,6 +3159,91 @@ impl AppBackend for LiveBackend {
                 m.active_cancel = Some(Arc::clone(&flag));
                 m.next_bubble_id = m.next_bubble_id.wrapping_add(1).max(1);
                 let bubble_id = m.next_bubble_id;
+                let maybe_ctx = match &prep {
+                    PreparedAction::RunModule {
+                        target,
+                        full_text,
+                        matched,
+                        can_paste,
+                        can_cut,
+                        process,
+                        policy,
+                        ..
+                    } => Some(action_runner::CardExecContext {
+                        extension_id: target.extension_id.clone(),
+                        base_dir: target.base.clone(),
+                        script_source: target.source.clone(),
+                        is_module: true,
+                        options: Arc::clone(&target.offer.options),
+                        boolean_options: Arc::clone(&target.offer.boolean_options),
+                        number_options: Arc::clone(&target.offer.number_options),
+                        secret_options: Arc::clone(&target.offer.secret_options),
+                        item: target.offer.item.as_deref().cloned(),
+                        full_text: full_text.clone(),
+                        matched: matched.clone(),
+                        can_paste: *can_paste,
+                        can_cut: *can_cut,
+                        process: process.clone(),
+                        policy: *policy,
+                    }),
+                    PreparedAction::RunJob { job, .. } => {
+                        job.active_offer()
+                            .and_then(|offer| match &offer.action.kind {
+                                mioclip_ext::runtime::CompiledKind::JavaScript { source } => {
+                                    let opts = if !offer.options.is_empty() {
+                                        Arc::clone(&offer.options)
+                                    } else {
+                                        Arc::clone(&job.options)
+                                    };
+                                    Some(action_runner::CardExecContext {
+                                        extension_id: offer.extension_id.clone(),
+                                        base_dir: offer.action.base.clone(),
+                                        script_source: source.clone(),
+                                        is_module: false,
+                                        options: opts,
+                                        boolean_options: Arc::clone(&offer.boolean_options),
+                                        number_options: Arc::clone(&offer.number_options),
+                                        secret_options: Arc::clone(&offer.secret_options),
+                                        item: offer.item.as_deref().cloned(),
+                                        full_text: job.full_text.clone(),
+                                        matched: job.text.clone(),
+                                        can_paste: job.can_paste,
+                                        can_cut: job.can_cut,
+                                        process: job.process.clone(),
+                                        policy: job.policy,
+                                    })
+                                }
+                                mioclip_ext::runtime::CompiledKind::Module { source } => {
+                                    Some(action_runner::CardExecContext {
+                                        extension_id: offer.extension_id.clone(),
+                                        base_dir: offer.action.base.clone(),
+                                        script_source: source.clone(),
+                                        is_module: true,
+                                        options: Arc::clone(&offer.options),
+                                        boolean_options: Arc::clone(&offer.boolean_options),
+                                        number_options: Arc::clone(&offer.number_options),
+                                        secret_options: Arc::clone(&offer.secret_options),
+                                        item: offer.item.as_deref().cloned(),
+                                        full_text: job.full_text.clone(),
+                                        matched: job.text.clone(),
+                                        can_paste: job.can_paste,
+                                        can_cut: job.can_cut,
+                                        process: job.process.clone(),
+                                        policy: job.policy,
+                                    })
+                                }
+                                _ => None,
+                            })
+                    }
+                    PreparedAction::InstallSnippet => None,
+                };
+                if let Some(ctx) = maybe_ctx {
+                    m.card_contexts.push((bubble_id, ctx));
+                    if m.card_contexts.len() > 16 {
+                        let (evicted, _) = m.card_contexts.remove(0);
+                        m.card_cancels.remove(&evicted);
+                    }
+                }
                 (prep, flag, bubble_id)
             })
         };
@@ -2720,31 +3297,74 @@ impl AppBackend for LiveBackend {
                                     fb_live.store(true, Ordering::Release);
                                 }
                             });
-                        mioclip_exec::with_cancel(Arc::clone(&cancel), || {
-                            mioclip_exec::with_live_show(live_cb, || {
-                                action_runner::run_module_action_with_callbacks(
-                                    &target,
-                                    &full_text,
-                                    &matched,
-                                    html.as_deref(),
-                                    can_paste,
-                                    can_cut,
-                                    &process,
-                                    policy,
-                                    modifiers,
-                                    move |fb| {
+                        let c_card = Arc::clone(&cancel);
+                        let fb_card = Arc::clone(&feedback_delivered);
+                        let exec_id = {
+                            let mut m = MODEL.lock().unwrap();
+                            let id = mioclip_exec::ui::ExecutionId(m.next_exec_id);
+                            m.next_exec_id = m.next_exec_id.saturating_add(1);
+                            id
+                        };
+                        let seq_card = std::sync::atomic::AtomicU64::new(1);
+                        let live_card_cb: mioclip_exec::LiveCardCallback =
+                            Arc::new(move |upd, ign| {
+                                let seq = seq_card.fetch_add(1, Ordering::AcqRel);
+                                match upd {
+                                    mioclip_exec::ui::UiUpdate::Replace { doc }
+                                        if !fb_card.load(Ordering::Acquire) =>
+                                    {
                                         if deliver_feedback_with_bubble(
                                             anchor,
-                                            pv,
+                                            None,
                                             parent_index,
                                             bubble_id,
-                                            &c_fb,
-                                            fb,
+                                            &c_card,
+                                            action_runner::ActionFeedback::Card { doc },
                                         ) {
-                                            fb_flag.store(true, Ordering::Release);
+                                            fb_card.store(true, Ordering::Release);
                                         }
-                                    },
-                                );
+                                    }
+                                    other => {
+                                        let env = mioclip_exec::ui::UiEnvelope {
+                                            window_id: mioclip_exec::ui::WindowId(bubble_id),
+                                            view_id: mioclip_exec::ui::ViewId(1),
+                                            generation: 1,
+                                            execution_id: exec_id,
+                                            sequence: seq,
+                                            update: other,
+                                            single_entry_ignore_missing: ign,
+                                        };
+                                        let _ = deliver_ui_envelope(bubble_id, env, &c_card);
+                                    }
+                                }
+                            });
+                        mioclip_exec::with_cancel(Arc::clone(&cancel), || {
+                            mioclip_exec::with_live_show(live_cb, || {
+                                mioclip_exec::with_live_card(live_card_cb, || {
+                                    action_runner::run_module_action_with_callbacks(
+                                        &target,
+                                        &full_text,
+                                        &matched,
+                                        html.as_deref(),
+                                        can_paste,
+                                        can_cut,
+                                        &process,
+                                        policy,
+                                        modifiers,
+                                        move |fb| {
+                                            if deliver_feedback_with_bubble(
+                                                anchor,
+                                                pv,
+                                                parent_index,
+                                                bubble_id,
+                                                &c_fb,
+                                                fb,
+                                            ) {
+                                                fb_flag.store(true, Ordering::Release);
+                                            }
+                                        },
+                                    );
+                                });
                             });
                         });
                         if !feedback_delivered.load(Ordering::Acquire) && !stay {
@@ -2810,23 +3430,66 @@ impl AppBackend for LiveBackend {
                                         },
                                     );
                                 });
-                            mioclip_exec::with_cancel(Arc::clone(&cancel), || {
-                                mioclip_exec::with_live_show(live_cb, || {
-                                    action_runner::run_job_with_callbacks(
-                                        job,
-                                        modifiers,
-                                        |_| {},
-                                        move |fb| {
-                                            let _ = deliver_feedback_with_bubble(
+                            let c_card = Arc::clone(&cancel);
+                            let delivered_init = std::sync::atomic::AtomicBool::new(false);
+                            let exec_id = {
+                                let mut m = MODEL.lock().unwrap();
+                                let id = mioclip_exec::ui::ExecutionId(m.next_exec_id);
+                                m.next_exec_id = m.next_exec_id.saturating_add(1);
+                                id
+                            };
+                            let seq_card = std::sync::atomic::AtomicU64::new(1);
+                            let live_card_cb: mioclip_exec::LiveCardCallback =
+                                Arc::new(move |upd, ign| {
+                                    let seq = seq_card.fetch_add(1, Ordering::AcqRel);
+                                    match upd {
+                                        mioclip_exec::ui::UiUpdate::Replace { doc }
+                                            if !delivered_init.load(Ordering::Acquire) =>
+                                        {
+                                            if deliver_feedback_with_bubble(
                                                 anchor,
-                                                pv,
+                                                None,
                                                 parent_index,
                                                 bubble_id,
-                                                &c_fb,
-                                                fb,
-                                            );
-                                        },
-                                    );
+                                                &c_card,
+                                                action_runner::ActionFeedback::Card { doc },
+                                            ) {
+                                                delivered_init.store(true, Ordering::Release);
+                                            }
+                                        }
+                                        other => {
+                                            let env = mioclip_exec::ui::UiEnvelope {
+                                                window_id: mioclip_exec::ui::WindowId(bubble_id),
+                                                view_id: mioclip_exec::ui::ViewId(1),
+                                                generation: 1,
+                                                execution_id: exec_id,
+                                                sequence: seq,
+                                                update: other,
+                                                single_entry_ignore_missing: ign,
+                                            };
+                                            let _ = deliver_ui_envelope(bubble_id, env, &c_card);
+                                        }
+                                    }
+                                });
+                            mioclip_exec::with_cancel(Arc::clone(&cancel), || {
+                                mioclip_exec::with_live_show(live_cb, || {
+                                    mioclip_exec::with_live_card(live_card_cb, || {
+                                        action_runner::run_job_with_callbacks(
+                                            job,
+                                            modifiers,
+                                            |_| {},
+                                            move |fb| {
+                                                let _ = deliver_feedback_with_bubble(
+                                                    anchor,
+                                                    pv,
+                                                    parent_index,
+                                                    bubble_id,
+                                                    &c_fb,
+                                                    fb,
+                                                );
+                                            },
+                                        );
+                                    });
                                 });
                             });
                         });
@@ -2864,29 +3527,72 @@ impl AppBackend for LiveBackend {
                                     fb_live.store(true, Ordering::Release);
                                 }
                             });
-                        mioclip_exec::with_cancel(Arc::clone(&cancel), || {
-                            mioclip_exec::with_live_show(live_cb, || {
-                                action_runner::run_job_with_callbacks(
-                                    job,
-                                    modifiers,
-                                    move |ok| {
-                                        if !ok && !sent_ready.swap(true, Ordering::AcqRel) {
-                                            let _ = tx_ready.send_blocking("empty");
-                                        }
-                                    },
-                                    move |fb| {
+                        let c_card = Arc::clone(&cancel);
+                        let fb_card = Arc::clone(&feedback_delivered);
+                        let exec_id = {
+                            let mut m = MODEL.lock().unwrap();
+                            let id = mioclip_exec::ui::ExecutionId(m.next_exec_id);
+                            m.next_exec_id = m.next_exec_id.saturating_add(1);
+                            id
+                        };
+                        let seq_card = std::sync::atomic::AtomicU64::new(1);
+                        let live_card_cb: mioclip_exec::LiveCardCallback =
+                            Arc::new(move |upd, ign| {
+                                let seq = seq_card.fetch_add(1, Ordering::AcqRel);
+                                match upd {
+                                    mioclip_exec::ui::UiUpdate::Replace { doc }
+                                        if !fb_card.load(Ordering::Acquire) =>
+                                    {
                                         if deliver_feedback_with_bubble(
                                             anchor,
-                                            pv,
+                                            None,
                                             parent_index,
                                             bubble_id,
-                                            &c_fb,
-                                            fb,
+                                            &c_card,
+                                            action_runner::ActionFeedback::Card { doc },
                                         ) {
-                                            fb_flag.store(true, Ordering::Release);
+                                            fb_card.store(true, Ordering::Release);
                                         }
-                                    },
-                                );
+                                    }
+                                    other => {
+                                        let env = mioclip_exec::ui::UiEnvelope {
+                                            window_id: mioclip_exec::ui::WindowId(bubble_id),
+                                            view_id: mioclip_exec::ui::ViewId(1),
+                                            generation: 1,
+                                            execution_id: exec_id,
+                                            sequence: seq,
+                                            update: other,
+                                            single_entry_ignore_missing: ign,
+                                        };
+                                        let _ = deliver_ui_envelope(bubble_id, env, &c_card);
+                                    }
+                                }
+                            });
+                        mioclip_exec::with_cancel(Arc::clone(&cancel), || {
+                            mioclip_exec::with_live_show(live_cb, || {
+                                mioclip_exec::with_live_card(live_card_cb, || {
+                                    action_runner::run_job_with_callbacks(
+                                        job,
+                                        modifiers,
+                                        move |ok| {
+                                            if !ok && !sent_ready.swap(true, Ordering::AcqRel) {
+                                                let _ = tx_ready.send_blocking("empty");
+                                            }
+                                        },
+                                        move |fb| {
+                                            if deliver_feedback_with_bubble(
+                                                anchor,
+                                                pv,
+                                                parent_index,
+                                                bubble_id,
+                                                &c_fb,
+                                                fb,
+                                            ) {
+                                                fb_flag.store(true, Ordering::Release);
+                                            }
+                                        },
+                                    );
+                                });
                             });
                         });
                         if !feedback_delivered.load(Ordering::Acquire) && !stay {
@@ -2926,8 +3632,12 @@ impl AppBackend for LiveBackend {
             loop {
                 {
                     let mut m = MODEL.lock().unwrap();
-                    if !m.event.is_empty() {
-                        return Ok(std::mem::take(&mut m.event));
+                    let ev = m.take_next_event();
+                    if !ev.is_empty() {
+                        return Ok(ev);
+                    }
+                    if !m.pending_ui_envelopes.is_empty() {
+                        return Ok(String::new());
                     }
                 }
                 EVENT_WAITER.wait().await;
@@ -3533,6 +4243,224 @@ impl AppBackend for LiveBackend {
             Ok(())
         } else {
             Err("无法打开日志文件".into())
+        }
+    }
+
+    fn dispatch_card_event(
+        &self,
+        bubble_id: u64,
+        view_id: mioclip_exec::ui::ViewId,
+        generation: u64,
+        _source_key: Option<String>,
+        event: mioclip_exec::card::CardEventPayload,
+    ) -> async_channel::Receiver<CardStreamEvent> {
+        let (tx, rx) = async_channel::bounded(64);
+        let entry = {
+            let mut m = MODEL.lock().unwrap();
+            let ctx = m
+                .card_contexts
+                .iter()
+                .find(|(id, _)| *id == bubble_id)
+                .map(|(_, c)| c.clone());
+            if let Some(prev) = m.card_cancels.remove(&bubble_id) {
+                prev.store(true, Ordering::Release);
+            }
+            let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            m.card_cancels.insert(bubble_id, Arc::clone(&cancel));
+            let exec_id = mioclip_exec::ui::ExecutionId(m.next_exec_id);
+            m.next_exec_id = m.next_exec_id.saturating_add(1);
+            ctx.map(|c| (c, cancel, exec_id))
+        };
+        let Some((ctx, cancel, exec_id)) = entry else {
+            return rx;
+        };
+        std::thread::spawn(move || {
+            let tx_live = tx.clone();
+            let c_live = Arc::clone(&cancel);
+            let seq = std::sync::atomic::AtomicU64::new(1);
+            let live_cb: mioclip_exec::LiveCardCallback = Arc::new(move |upd, ign| {
+                let s = seq.fetch_add(1, Ordering::AcqRel);
+                let env = mioclip_exec::ui::UiEnvelope {
+                    window_id: mioclip_exec::ui::WindowId(bubble_id),
+                    view_id,
+                    generation,
+                    execution_id: exec_id,
+                    sequence: s,
+                    update: upd,
+                    single_entry_ignore_missing: ign,
+                };
+                let _ = send_card_stream_cancelable(
+                    &tx_live,
+                    CardStreamEvent::Envelope(Box::new(env)),
+                    &c_live,
+                );
+            });
+            let tx_fb = tx.clone();
+            let c_fb = Arc::clone(&cancel);
+            let fb_seq = std::sync::atomic::AtomicU64::new(1_000_000);
+            mioclip_exec::with_cancel(Arc::clone(&cancel), || {
+                mioclip_exec::with_live_card(live_cb, || {
+                    action_runner::run_card_event_with_callbacks(&ctx, &event, move |fb| {
+                        if c_fb.load(Ordering::Acquire) {
+                            return;
+                        }
+                        match fb {
+                            action_runner::ActionFeedback::Card { doc } => {
+                                let s = fb_seq.fetch_add(1, Ordering::AcqRel);
+                                let env = mioclip_exec::ui::UiEnvelope {
+                                    window_id: mioclip_exec::ui::WindowId(bubble_id),
+                                    view_id,
+                                    generation,
+                                    execution_id: exec_id,
+                                    sequence: s,
+                                    update: mioclip_exec::ui::UiUpdate::Replace { doc },
+                                    single_entry_ignore_missing: false,
+                                };
+                                let _ = send_card_stream_cancelable(
+                                    &tx_fb,
+                                    CardStreamEvent::Envelope(Box::new(env)),
+                                    &c_fb,
+                                );
+                            }
+                            action_runner::ActionFeedback::Error { message } => {
+                                let _ = send_card_stream_cancelable(
+                                    &tx_fb,
+                                    CardStreamEvent::Error(message),
+                                    &c_fb,
+                                );
+                            }
+                            _ => {}
+                        }
+                    });
+                });
+            });
+            let _ = tx.try_send(CardStreamEvent::Done);
+        });
+        rx
+    }
+
+    fn take_next_ui_envelope(&self) -> Option<mioclip_exec::ui::UiEnvelope> {
+        MODEL.lock().unwrap().pop_next_ui_envelope()
+    }
+
+    fn open_extension_settings_ui(
+        &self,
+        ext_id: &str,
+        session_id: u64,
+    ) -> async_channel::Receiver<CardStreamEvent> {
+        run_settings_ui_channel(ext_id, session_id, mioclip_exec::ui::ViewId(1), 1, None)
+    }
+
+    fn dispatch_extension_settings_event(
+        &self,
+        ext_id: &str,
+        session_id: u64,
+        view_id: mioclip_exec::ui::ViewId,
+        generation: u64,
+        event: mioclip_exec::card::CardEventPayload,
+    ) -> async_channel::Receiver<CardStreamEvent> {
+        run_settings_ui_channel(ext_id, session_id, view_id, generation, Some(event))
+    }
+
+    fn speak_text(&self, text: &str, lang: Option<&str>) -> Result<(), String> {
+        let t = text.to_owned();
+        let l = lang.map(str::to_owned);
+        std::thread::spawn(move || {
+            if let Err(e) = mioclip_exec::speak::speak_text(&t, l.as_deref()) {
+                tracing::warn!(error = %e, "speak_text failed");
+            }
+        });
+        Ok(())
+    }
+
+    fn play_audio_url(&self, url: &str) -> Result<(), String> {
+        let u = url.to_owned();
+        std::thread::spawn(move || {
+            if let Err(e) = mioclip_exec::speak::play_audio_url(&u) {
+                tracing::warn!(error = %e, "play_audio_url failed");
+            }
+        });
+        Ok(())
+    }
+
+    fn open_external_url(&self, url: &str) -> bool {
+        mioclip_exec::open_url(url).is_ok()
+    }
+
+    fn card_extension_id(&self, bubble_id: u64) -> Option<String> {
+        let m = MODEL.lock().unwrap();
+        m.card_contexts
+            .iter()
+            .find(|(id, _)| *id == bubble_id)
+            .map(|(_, ctx)| ctx.extension_id.clone())
+    }
+
+    fn remembered_window_bounds(
+        &self,
+        bubble_id: u64,
+        slot_key: &str,
+    ) -> Option<RememberedWindowBounds> {
+        let trimmed = slot_key.trim();
+        if bubble_id == 0 || trimmed.is_empty() {
+            return None;
+        }
+        let m = MODEL.lock().unwrap();
+        let ext_id = m
+            .card_contexts
+            .iter()
+            .find(|(id, _)| *id == bubble_id)
+            .map(|(_, ctx)| ctx.extension_id.as_str())?;
+        let key = format!("{ext_id}::{trimmed}");
+        m.window_positions.get(&key).copied()
+    }
+
+    fn save_remembered_window_bounds(
+        &self,
+        bubble_id: u64,
+        slot_key: &str,
+        bounds: RememberedWindowBounds,
+    ) {
+        let trimmed = slot_key.trim();
+        if bubble_id == 0
+            || trimmed.is_empty()
+            || !bounds.x.is_finite()
+            || !bounds.y.is_finite()
+            || bounds.w.is_some_and(|w| !w.is_finite())
+            || bounds.h.is_some_and(|h| !h.is_finite())
+        {
+            return;
+        }
+        let snapshot = {
+            let mut m = MODEL.lock().unwrap();
+            let Some(ext_id) = m
+                .card_contexts
+                .iter()
+                .find(|(id, _)| *id == bubble_id)
+                .map(|(_, ctx)| ctx.extension_id.clone())
+            else {
+                return;
+            };
+            let key = format!("{ext_id}::{trimmed}");
+            if m.window_positions.len() >= MAX_WINDOW_POSITIONS
+                && !m.window_positions.contains_key(&key)
+                && let Some(evict) = m.window_positions.keys().next().cloned()
+            {
+                m.window_positions.remove(&evict);
+            }
+            let next = RememberedWindowBounds {
+                x: bounds.x.clamp(-16384.0, 16384.0),
+                y: bounds.y.clamp(-16384.0, 16384.0),
+                w: bounds.w.map(|w| w.clamp(220.0, 1400.0)),
+                h: bounds.h.map(|h| h.clamp(160.0, 1200.0)),
+            };
+            if m.window_positions.get(&key) == Some(&next) {
+                return;
+            }
+            m.window_positions.insert(key, next);
+            m.window_positions.clone()
+        };
+        if let Some(dir) = settings::local_dir() {
+            save_window_positions(&dir.join("window_positions.json"), &snapshot);
         }
     }
 
@@ -4149,5 +5077,188 @@ if ([System.Windows.Forms.Clipboard]::ContainsFileDropList()) {
             super::macos_choose_file_script(r#"["png", "bad\"inject"]"#),
             r#"POSIX path of (choose file of type {"png"})"#
         );
+    }
+
+    #[test]
+    fn dismiss_bar_keep_stream_preserves_cancel_and_queues_card_patches() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (prev_source, prev_cancel, prev_card_cancels, prev_event, prev_envs, prev_bytes) = {
+            let mut m = super::MODEL.lock().unwrap();
+            let prev = (
+                m.source,
+                m.active_cancel.take(),
+                std::mem::take(&mut m.card_cancels),
+                std::mem::take(&mut m.event),
+                std::mem::take(&mut m.pending_ui_envelopes),
+                m.pending_ui_bytes,
+            );
+            m.pending_ui_bytes = 0;
+            m.source = 12345;
+            m.active_cancel = Some(Arc::clone(&cancel));
+            m.event = "result-init".into();
+            prev
+        };
+
+        let make_env = |seq: u64, id: &str, text: &str| mioclip_exec::ui::UiEnvelope {
+            window_id: mioclip_exec::ui::WindowId(7),
+            view_id: mioclip_exec::ui::ViewId(1),
+            generation: 1,
+            execution_id: mioclip_exec::ui::ExecutionId(1),
+            sequence: seq,
+            update: mioclip_exec::ui::UiUpdate::single_op(mioclip_exec::ui::UiOp::PatchNode {
+                id: id.into(),
+                patch: Box::new(mioclip_exec::ui::NodePropsPatch {
+                    text: Some(text.into()),
+                    ..Default::default()
+                }),
+            }),
+            single_entry_ignore_missing: true,
+        };
+        assert!(super::deliver_ui_envelope(
+            7,
+            make_env(1, "eng-a", "first"),
+            &cancel
+        ));
+        assert!(super::deliver_ui_envelope(
+            7,
+            make_env(2, "eng-b", "second"),
+            &cancel
+        ));
+
+        let (
+            e0,
+            env1,
+            env2,
+            still_cancelled_after_keep,
+            cancelled_after_dismiss,
+            envs_after_dismiss,
+            cancelled_after_stream_cancel,
+            envs_after_stream_cancel,
+        ) = {
+            let mut m = super::MODEL.lock().unwrap();
+            m.dismiss_bar_keep_stream(7);
+            assert_eq!(m.source, 0);
+            assert!(m.active_cancel.is_none());
+            assert!(m.card_cancels.contains_key(&7));
+            assert_eq!(m.event, "result-init");
+            assert_eq!(m.pending_ui_envelopes.len(), 2);
+            let still_cancelled = cancel.load(Ordering::Acquire);
+
+            // A stray background MouseHook dismiss() must not kill bubble 7's stream
+            // or drop its queued envelopes, while dropping unrelated transient envelopes.
+            m.pending_ui_envelopes
+                .push_back((99, 64, make_env(99, "tr", "transient")));
+            m.dismiss();
+            let cancelled_after_dim = cancel.load(Ordering::Acquire);
+            let envs_after_dim = m.pending_ui_envelopes.len();
+            m.event = "result-init".into();
+
+            let e0 = m.take_next_event();
+            let env1 = m.pop_next_ui_envelope().expect("env1");
+            let env2 = m.pop_next_ui_envelope().expect("env2");
+            assert!(m.pop_next_ui_envelope().is_none());
+
+            // Explicit cancel_card_stream(7) cancels the stream and clears bubble 7's envelopes.
+            m.pending_ui_envelopes
+                .push_back((7, 64, make_env(3, "eng-a", "stale-7")));
+            m.cancel_card_stream(7);
+            let cancelled_after_stream = cancel.load(Ordering::Acquire);
+            let envs_after_stream = m.pending_ui_envelopes.len();
+
+            // Restore global MODEL state.
+            m.source = prev_source;
+            m.active_cancel = prev_cancel;
+            m.card_cancels = prev_card_cancels;
+            m.event = prev_event;
+            m.pending_ui_envelopes = prev_envs;
+            m.pending_ui_bytes = prev_bytes;
+
+            (
+                e0,
+                env1,
+                env2,
+                still_cancelled,
+                cancelled_after_dim,
+                envs_after_dim,
+                cancelled_after_stream,
+                envs_after_stream,
+            )
+        };
+
+        assert!(!still_cancelled_after_keep);
+        assert!(!cancelled_after_dismiss);
+        assert_eq!(envs_after_dismiss, 2);
+        assert!(cancelled_after_stream_cancel);
+        assert_eq!(envs_after_stream_cancel, 0);
+        assert_eq!(e0, "result-init");
+        assert_eq!(env1.window_id, mioclip_exec::ui::WindowId(7));
+        assert_eq!(env1.sequence, 1);
+        assert_eq!(env2.sequence, 2);
+    }
+
+    #[test]
+    fn window_positions_file_round_trips_and_filters_invalid_coords() {
+        let dir = std::env::temp_dir().join(format!("mioclip_winpos_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("window_positions.json");
+
+        let mut map = std::collections::HashMap::new();
+        map.insert(
+            "com.demo.translate::default".into(),
+            super::RememberedWindowBounds {
+                x: 320.5,
+                y: 180.25,
+                w: Some(480.0),
+                h: Some(360.0),
+            },
+        );
+        map.insert(
+            "com.demo.notes::side".into(),
+            super::RememberedWindowBounds {
+                x: 1200.0,
+                y: 90.0,
+                w: None,
+                h: None,
+            },
+        );
+        super::save_window_positions(&path, &map);
+
+        let loaded = super::load_window_positions(&path);
+        assert_eq!(
+            loaded.get("com.demo.translate::default").copied(),
+            Some(super::RememberedWindowBounds {
+                x: 320.5,
+                y: 180.25,
+                w: Some(480.0),
+                h: Some(360.0),
+            })
+        );
+        assert_eq!(
+            loaded.get("com.demo.notes::side").copied(),
+            Some(super::RememberedWindowBounds {
+                x: 1200.0,
+                y: 90.0,
+                w: None,
+                h: None,
+            })
+        );
+
+        // Backward-compat: legacy `[x, y]` array format still loads cleanly.
+        std::fs::write(&path, r#"{"legacy::pos":[100.0,200.0]}"#).unwrap();
+        let legacy = super::load_window_positions(&path);
+        assert_eq!(
+            legacy.get("legacy::pos").copied(),
+            Some(super::RememberedWindowBounds {
+                x: 100.0,
+                y: 200.0,
+                w: None,
+                h: None,
+            })
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

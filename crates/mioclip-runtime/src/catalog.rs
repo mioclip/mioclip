@@ -143,7 +143,7 @@ pub fn apply_extension_app_filters(
     }
 }
 
-fn resolve_extension_options(
+pub fn resolve_extension_options(
     extension: &Extension,
     stored: Option<&HashMap<String, String>>,
 ) -> Arc<HashMap<String, String>> {
@@ -159,7 +159,7 @@ fn resolve_extension_options(
     Arc::new(map)
 }
 
-fn resolve_boolean_options(extension: &Extension) -> Arc<HashSet<String>> {
+pub fn resolve_boolean_options(extension: &Extension) -> Arc<HashSet<String>> {
     let mut set: HashSet<String> = extension
         .options
         .iter()
@@ -173,7 +173,7 @@ fn resolve_boolean_options(extension: &Extension) -> Arc<HashSet<String>> {
     Arc::new(set)
 }
 
-fn resolve_number_options(extension: &Extension) -> Arc<HashSet<String>> {
+pub fn resolve_number_options(extension: &Extension) -> Arc<HashSet<String>> {
     let mut set: HashSet<String> = extension
         .options
         .iter()
@@ -190,7 +190,7 @@ fn resolve_number_options(extension: &Extension) -> Arc<HashSet<String>> {
     Arc::new(set)
 }
 
-fn resolve_secret_options(extension: &Extension) -> Arc<HashSet<String>> {
+pub fn resolve_secret_options(extension: &Extension) -> Arc<HashSet<String>> {
     let mut set: HashSet<String> = extension
         .options
         .iter()

@@ -363,6 +363,7 @@ pub struct Extension {
     pub platforms: Vec<Platform>,
     pub entitlements: Vec<String>,
     pub capture_html: bool,
+    pub settings_ui: bool,
     pub options: Vec<OptionDef>,
     pub actions: Vec<Action>,
 }
@@ -477,6 +478,12 @@ impl Extension {
                 entitlements: string_list(root.get("entitlements")),
                 capture_html: root
                     .get("capture html")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                settings_ui: root
+                    .get("settingsUI")
+                    .or_else(|| root.get("settings ui"))
+                    .or_else(|| root.get("settings_ui"))
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
                 options: build_options(root, &mut warnings),
@@ -1986,5 +1993,31 @@ mod tests {
             all_actions_gated.unsupported_platform_message().as_deref(),
             Some(format!("仅支持 {other_label} 平台 / Supported on {other_label} only").as_str())
         );
+    }
+
+    #[test]
+    fn settings_ui_manifest_flag_defaults_false_and_parses_true() {
+        let default_ext = build(json!({
+            "name": "No Settings UI",
+            "url": "https://a.example"
+        }))
+        .extension;
+        assert!(!default_ext.settings_ui);
+
+        let enabled_ext = build(json!({
+            "name": "With Settings UI",
+            "settingsUI": true,
+            "module": "main.js"
+        }))
+        .extension;
+        assert!(enabled_ext.settings_ui);
+
+        let spaced_ext = build(json!({
+            "name": "With Spaced Flag",
+            "settings ui": true,
+            "module": "main.js"
+        }))
+        .extension;
+        assert!(spaced_ext.settings_ui);
     }
 }

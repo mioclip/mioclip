@@ -571,7 +571,7 @@ mod tests {
         let script = "echo shell-diag-stderr >&2; echo ok";
         let options = HashMap::new();
         let inv = invocation("hi", &options);
-        let result = crate::with_extension_scope(None, None, "demo.shell".to_owned(), || {
+        let result = crate::with_extension_scope(None, None, None, "demo.shell".to_owned(), || {
             run(
                 &ScriptSource::Inline(script.into()),
                 None,

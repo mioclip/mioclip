@@ -14,12 +14,15 @@
 //! event loop.
 
 pub mod builtin;
+pub mod ui;
+pub use ui as card;
 pub mod fs_ops;
 pub mod http;
 pub mod javascript;
 pub mod media;
 pub mod module_rt;
 pub mod shell;
+pub mod speak;
 pub mod steps;
 pub mod storage;
 
@@ -88,61 +91,130 @@ pub struct Invocation<'a> {
     pub paste_settle_ms: Option<u32>,
 }
 
-fn is_false(v: &bool) -> bool {
-    !*v
+/// Opt-in persistence slot for remembering a movable/detached window's last origin.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum RememberPosition {
+    Bool(bool),
+    Key(String),
 }
 
-/// Window detachment, always-on-top pinning, and host top-bar button visibility
-/// options shared by `showText` and `showImage`.
+/// Orthogonal window behavior and host top-bar button visibility options
+/// shared by `showText`, `showImage`, and `showUI` under `window: { ... }`.
 ///
 /// The host close button (`×`) is always rendered unconditionally and cannot be
 /// hidden by extensions.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BubbleWindowOpts {
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub detach: bool,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub always_on_top: bool,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub pinned: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub movable: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub close_on_blur: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub always_on_top: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remember_position: Option<RememberPosition>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub show_copy: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub show_pin: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub show_settings: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resizable: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_width: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_height: Option<u16>,
 }
 
 impl BubbleWindowOpts {
-    /// Normalizes shorthand flags so `pinned` implies `detach + always_on_top`
-    /// and `always_on_top` implies `detach`.
-    pub fn normalized(mut self) -> Self {
-        if self.pinned || self.always_on_top {
-            self.detach = true;
+    pub fn is_empty(&self) -> bool {
+        self.movable.is_none()
+            && self.close_on_blur.is_none()
+            && self.always_on_top.is_none()
+            && self.remember_position.is_none()
+            && self.show_copy.is_none()
+            && self.show_pin.is_none()
+            && self.show_settings.is_none()
+            && self.resizable.is_none()
+            && self.min_width.is_none()
+            && self.min_height.is_none()
+    }
+
+    /// Sanitizes persistence slot keys and resizable min dimensions.
+    pub fn sanitized(mut self) -> Self {
+        self.remember_position = self.remember_position.and_then(|rp| match rp {
+            RememberPosition::Bool(b) => Some(RememberPosition::Bool(b)),
+            RememberPosition::Key(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(RememberPosition::Key(trimmed.chars().take(64).collect()))
+                }
+            }
+        });
+        if let Some(w) = self.min_width {
+            self.min_width = Some(w.clamp(220, 1000));
         }
-        if self.pinned {
-            self.always_on_top = true;
+        if let Some(h) = self.min_height {
+            self.min_height = Some(h.clamp(160, 800));
         }
-        self.pinned = self.always_on_top;
+        if self.resizable == Some(true) {
+            self.movable = Some(true);
+        }
         self
     }
 
-    pub fn should_detach(&self) -> bool {
-        self.detach || self.pinned || self.always_on_top
+    pub fn is_resizable(&self) -> bool {
+        self.resizable.unwrap_or(false)
+    }
+
+    pub fn remember_position_key(&self) -> Option<&str> {
+        match &self.remember_position {
+            Some(RememberPosition::Bool(true)) => Some("default"),
+            Some(RememberPosition::Key(k)) if !k.trim().is_empty() => Some(k.trim()),
+            _ => None,
+        }
     }
 
     pub fn is_always_on_top(&self) -> bool {
-        self.pinned || self.always_on_top
+        self.always_on_top.unwrap_or(false)
+    }
+
+    pub fn is_close_on_blur(&self) -> bool {
+        self.close_on_blur.unwrap_or(!self.is_always_on_top())
+    }
+
+    pub fn is_movable(&self) -> bool {
+        self.movable.unwrap_or(
+            self.is_resizable()
+                || self.remember_position_key().is_some()
+                || !self.is_close_on_blur()
+                || self.is_always_on_top(),
+        )
+    }
+
+    pub fn uses_panel_window(&self) -> bool {
+        self.is_movable() || !self.is_close_on_blur() || self.is_always_on_top()
     }
 
     pub fn allow_copy_button(&self, default_visible: bool) -> bool {
         self.show_copy.unwrap_or(default_visible)
     }
 
-    /// Defaults to `false` on transient bubbles (opt-in via `showPin: true`),
-    /// and `true` inside detached windows so the user can toggle always-on-top
+    /// Defaults to `false` on lightweight bubbles (opt-in via `showPin: true`),
+    /// and `true` inside panel/detached windows so the user can toggle always-on-top
     /// unless explicitly hidden with `showPin: false`.
     pub fn allow_pin_button(&self, detached: bool) -> bool {
-        self.show_pin.unwrap_or(detached || self.should_detach())
+        self.show_pin
+            .unwrap_or(detached || self.uses_panel_window())
+    }
+
+    pub fn allow_settings_button(&self) -> bool {
+        self.show_settings.unwrap_or(false)
     }
 }
 
@@ -171,6 +243,8 @@ pub enum Effect {
         height: u16,
         window: BubbleWindowOpts,
     },
+    /// Show a declarative structured UI panel (`mioclip.showUI`).
+    ShowCard(Box<card::ResultCardDoc>),
     /// A tick or a cross.
     ShowStatus {
         ok: bool,
@@ -200,6 +274,7 @@ struct PerformOutcome {
     show_preview: bool,
     show_window: BubbleWindowOpts,
     show_image: Option<ImagePayload>,
+    show_card: Option<card::ResultCardDoc>,
     show_settings: bool,
     failure_status: bool,
 }
@@ -246,9 +321,14 @@ pub enum ExecError {
 pub type LiveShowCallback =
     std::sync::Arc<dyn Fn(String, bool, bool, bool, BubbleWindowOpts) + Send + Sync>;
 
+/// Callback invoked when JS calls declarative UI APIs (`showUI`, `patchUI`, `setUIState`, `toast`, `pushUI`, `popUI`).
+/// The second argument is `single_entry_ignore_missing` for V1 single-node `patchUI(id, patch)` compat.
+pub type LiveCardCallback = std::sync::Arc<dyn Fn(ui::UiUpdate, bool) + Send + Sync>;
+
 #[derive(Clone)]
 struct ExtensionScope {
     storage_dir: Option<std::path::PathBuf>,
+    sync_storage_dir: Option<std::path::PathBuf>,
     data_dir: Option<std::path::PathBuf>,
     extension_id: String,
 }
@@ -257,6 +337,8 @@ std::thread_local! {
     static ACTIVE_CANCEL: std::cell::RefCell<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>> =
         const { std::cell::RefCell::new(None) };
     static ACTIVE_LIVE_SHOW: std::cell::RefCell<Option<LiveShowCallback>> =
+        const { std::cell::RefCell::new(None) };
+    static ACTIVE_LIVE_CARD: std::cell::RefCell<Option<LiveCardCallback>> =
         const { std::cell::RefCell::new(None) };
     static ACTIVE_EXTENSION_SCOPE: std::cell::RefCell<Option<ExtensionScope>> =
         const { std::cell::RefCell::new(None) };
@@ -291,9 +373,37 @@ pub(crate) fn emit_live_show(
     });
 }
 
-/// Runs `f` with a per-extension local storage and data directory scope active on the current worker thread.
+/// Runs `f` with a live structured-card update callback active on the current worker thread.
+pub fn with_live_card<R>(cb: LiveCardCallback, f: impl FnOnce() -> R) -> R {
+    struct Guard(Option<LiveCardCallback>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            ACTIVE_LIVE_CARD.with(|slot| {
+                *slot.borrow_mut() = self.0.take();
+            });
+        }
+    }
+    let prev = ACTIVE_LIVE_CARD.with(|slot| slot.replace(Some(cb)));
+    let _guard = Guard(prev);
+    f()
+}
+
+pub(crate) fn has_live_card() -> bool {
+    ACTIVE_LIVE_CARD.with(|slot| slot.borrow().is_some())
+}
+
+pub(crate) fn emit_live_card(update: ui::UiUpdate, single_entry_ignore_missing: bool) {
+    ACTIVE_LIVE_CARD.with(|slot| {
+        if let Some(cb) = slot.borrow().as_ref() {
+            cb(update, single_entry_ignore_missing);
+        }
+    });
+}
+
+/// Runs `f` with a per-extension local/sync storage and data directory scope active on the current worker thread.
 pub fn with_extension_scope<R>(
     storage_dir: Option<std::path::PathBuf>,
+    sync_storage_dir: Option<std::path::PathBuf>,
     data_dir: Option<std::path::PathBuf>,
     extension_id: String,
     f: impl FnOnce() -> R,
@@ -308,6 +418,7 @@ pub fn with_extension_scope<R>(
     }
     let next = Some(ExtensionScope {
         storage_dir,
+        sync_storage_dir,
         data_dir,
         extension_id,
     });
@@ -323,7 +434,7 @@ pub fn with_storage_scope<R>(
     f: impl FnOnce() -> R,
 ) -> R {
     let data_dir = storage_dir.as_ref().map(|d| d.join("data"));
-    with_extension_scope(storage_dir, data_dir, extension_id, f)
+    with_extension_scope(storage_dir, None, data_dir, extension_id, f)
 }
 
 pub(crate) fn current_storage_target() -> Option<(std::path::PathBuf, String)> {
@@ -331,6 +442,16 @@ pub(crate) fn current_storage_target() -> Option<(std::path::PathBuf, String)> {
         slot.borrow()
             .as_ref()
             .and_then(|s| s.storage_dir.clone().map(|d| (d, s.extension_id.clone())))
+    })
+}
+
+pub(crate) fn current_sync_storage_target() -> Option<(std::path::PathBuf, String)> {
+    ACTIVE_EXTENSION_SCOPE.with(|slot| {
+        slot.borrow().as_ref().and_then(|s| {
+            s.sync_storage_dir
+                .clone()
+                .map(|d| (d, s.extension_id.clone()))
+        })
     })
 }
 
@@ -388,6 +509,9 @@ pub fn run(action: &CompiledAction, inv: &Invocation<'_>) -> Result<Effect, Exec
     }
     if outcome.failure_status {
         return Ok(Effect::ShowStatus { ok: false });
+    }
+    if let Some(doc) = outcome.show_card {
+        return Ok(Effect::ShowCard(Box::new(doc)));
     }
     if let Some(img) = outcome.show_image {
         return Ok(Effect::ShowImage {
@@ -489,6 +613,7 @@ fn perform(action: &CompiledAction, inv: &Invocation<'_>) -> Result<PerformOutco
                 show_preview: out.show_preview,
                 show_window: out.show_window,
                 show_image: out.show_image,
+                show_card: out.show_card,
                 show_settings: out.show_settings,
                 failure_status: out.failure_status,
             })
@@ -515,6 +640,10 @@ fn perform(action: &CompiledAction, inv: &Invocation<'_>) -> Result<PerformOutco
                     show_large: large,
                     show_preview: preview,
                     show_window: window,
+                    ..Default::default()
+                }),
+                Effect::ShowCard(doc) => Ok(PerformOutcome {
+                    show_card: Some(*doc),
                     ..Default::default()
                 }),
                 Effect::ShowImage {
@@ -652,59 +781,5 @@ mod tests {
                 window: Default::default(),
             }
         );
-    }
-
-    #[test]
-    fn bubble_window_opts_normalize_and_defaults_work() {
-        let detached = BubbleWindowOpts {
-            detach: true,
-            ..Default::default()
-        }
-        .normalized();
-        assert!(detached.should_detach());
-        assert!(!detached.is_always_on_top());
-        assert!(detached.allow_copy_button(true));
-        assert!(!detached.allow_copy_button(false));
-        assert!(detached.allow_pin_button(false));
-        assert!(detached.allow_pin_button(true));
-
-        let plain = BubbleWindowOpts::default();
-        assert!(!plain.allow_pin_button(false));
-        assert!(plain.allow_pin_button(true));
-        assert!(
-            BubbleWindowOpts {
-                show_pin: Some(true),
-                ..Default::default()
-            }
-            .allow_pin_button(false)
-        );
-        assert!(
-            !BubbleWindowOpts {
-                detach: true,
-                show_pin: Some(false),
-                ..Default::default()
-            }
-            .allow_pin_button(true)
-        );
-
-        let pinned = BubbleWindowOpts {
-            pinned: true,
-            ..Default::default()
-        }
-        .normalized();
-        assert!(pinned.should_detach());
-        assert!(pinned.is_always_on_top());
-
-        let top_only = BubbleWindowOpts {
-            always_on_top: true,
-            show_copy: Some(false),
-            show_pin: Some(false),
-            ..Default::default()
-        }
-        .normalized();
-        assert!(top_only.should_detach());
-        assert!(top_only.is_always_on_top());
-        assert!(!top_only.allow_copy_button(true));
-        assert!(!top_only.allow_pin_button(true));
     }
 }

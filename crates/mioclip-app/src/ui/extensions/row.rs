@@ -831,6 +831,7 @@ mod tests {
             default_icon: None,
             description: None,
             fields: Vec::new(),
+            has_settings_ui: false,
             app_filter: None,
         })
     }

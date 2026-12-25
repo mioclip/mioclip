@@ -2,7 +2,7 @@
 
 use std::{collections::HashMap, rc::Rc};
 
-use nsh_base::{button, theme};
+use nsh_base::{PopoverEvent, button, popover, theme};
 use nsh_core::{element::input, prelude::*};
 
 use crate::{
@@ -22,6 +22,13 @@ use crate::{
 
 use super::{extension_glyph, extension_source_badge};
 
+#[derive(Clone, PartialEq)]
+enum ModalSubView {
+    Main,
+    Source(ExtensionSourceView),
+    AppFilter,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn extension_settings_modal(
     ext_by_id: Memo<Rc<HashMap<String, Rc<ExtensionItem>>>>,
@@ -35,11 +42,11 @@ pub(super) fn extension_settings_modal(
     delete_target: Signal<Option<(String, String)>>,
     on_change: crate::ui::ChangeCallback,
 ) -> impl IntoElement {
-    let source_view = signal(None::<ExtensionSourceView>);
+    let subview = signal(ModalSubView::Main);
     let active_source_file = signal(None::<String>);
     let close_modal = move || {
         settings_modal_id.set(None);
-        source_view.set(None);
+        subview.set(ModalSubView::Main);
         active_source_file.set(None);
         drafts.set(HashMap::new());
         option_error.set(None);
@@ -64,51 +71,73 @@ pub(super) fn extension_settings_modal(
             let installer = installer.clone();
             let on_refresh = on_refresh.clone();
             let on_change = on_change.clone();
-            dynamic(move || {
-                if let Some(src) = source_view.get() {
-                    return render_source_viewer_card(
-                        src,
-                        backend.clone(),
-                        installer.clone(),
-                        source_view,
-                        active_source_file,
-                        on_change.clone(),
-                    )
-                    .into_element();
-                }
-                let Some(ext_rc) = modal_ext.get() else {
-                    return view().into_element();
-                };
-                let ext = (*ext_rc).clone();
-                let initial_app_filter =
-                    ext_by_id.with_untracked(|m| m.get(&ext.id).and_then(|e| e.app_filter.clone()));
-                let _ = crate::i18n::language();
-                if ext.folder {
-                    render_folder_modal_card(
-                        ext,
-                        picker_state,
-                        settings_modal_id,
-                        drafts,
-                        option_error,
-                        on_change.clone(),
-                    )
-                    .into_element()
-                } else {
-                    render_extension_modal_card(
+            dynamic(move || match subview.get() {
+                ModalSubView::Source(src) => render_source_viewer_card(
+                    src,
+                    backend.clone(),
+                    installer.clone(),
+                    subview,
+                    active_source_file,
+                    on_change.clone(),
+                )
+                .into_element(),
+                ModalSubView::AppFilter => {
+                    let Some(ext_rc) = modal_ext.get() else {
+                        return view().into_element();
+                    };
+                    let ext = (*ext_rc).clone();
+                    let initial_app_filter = ext_by_id
+                        .with_untracked(|m| m.get(&ext.id).and_then(|e| e.app_filter.clone()));
+                    let _ = crate::i18n::language();
+                    render_app_filter_card(
                         ext,
                         initial_app_filter,
                         backend.clone(),
-                        installer.clone(),
-                        on_refresh.clone(),
-                        source_view,
-                        picker_state,
+                        subview,
+                        active_source_file,
                         settings_modal_id,
                         drafts,
                         option_error,
-                        delete_target,
                         on_change.clone(),
                     )
                     .into_element()
+                }
+                ModalSubView::Main => {
+                    let Some(ext_rc) = modal_ext.get() else {
+                        return view().into_element();
+                    };
+                    let ext = (*ext_rc).clone();
+                    let _ = crate::i18n::language();
+                    if ext.folder {
+                        render_folder_modal_card(
+                            ext,
+                            picker_state,
+                            subview,
+                            active_source_file,
+                            settings_modal_id,
+                            drafts,
+                            option_error,
+                            on_change.clone(),
+                        )
+                        .into_element()
+                    } else {
+                        render_extension_modal_card(
+                            ext,
+                            ext_by_id,
+                            backend.clone(),
+                            installer.clone(),
+                            on_refresh.clone(),
+                            subview,
+                            active_source_file,
+                            picker_state,
+                            settings_modal_id,
+                            drafts,
+                            option_error,
+                            delete_target,
+                            on_change.clone(),
+                        )
+                        .into_element()
+                    }
                 }
             })
         },
@@ -118,11 +147,12 @@ pub(super) fn extension_settings_modal(
 #[allow(clippy::too_many_arguments)]
 fn render_extension_modal_card(
     ext: ExtensionItem,
-    initial_app_filter: Option<ExtensionAppFilterView>,
+    ext_by_id: Memo<Rc<HashMap<String, Rc<ExtensionItem>>>>,
     backend: Rc<dyn AppBackend>,
     installer: InstallerController,
     on_refresh: Rc<dyn Fn()>,
-    source_view: Signal<Option<ExtensionSourceView>>,
+    subview: Signal<ModalSubView>,
+    active_source_file: Signal<Option<String>>,
     picker_state: IconPickerState,
     settings_modal_id: Signal<Option<String>>,
     drafts: Signal<HashMap<String, String>>,
@@ -150,13 +180,16 @@ fn render_extension_modal_card(
 
     let id_del = ext.id.clone();
     let name_del = ext.name.clone();
-    let id_src = ext.id.clone();
-    let backend_src = backend.clone();
-    let inst_src = installer.clone();
-    let id_dup = ext.id.clone();
-    let backend_dup = backend.clone();
-    let inst_dup = installer.clone();
-    let refresh_dup = on_refresh;
+    let more_menu = render_more_menu_popover(
+        ext.id.clone(),
+        ext.builtin,
+        ext_by_id,
+        backend.clone(),
+        installer.clone(),
+        on_refresh,
+        subview,
+        settings_modal_id,
+    );
 
     let id_toggle = ext.id.clone();
     let on_toggle = on_change.clone();
@@ -233,38 +266,7 @@ fn render_extension_modal_card(
                         move || inst_upd.update_one(id_upd.clone(), name_upd.clone()),
                     )
                 }))
-                .child((!ext.builtin).then(|| {
-                    icon_button(
-                        IconName::Code,
-                        t_owned("查看源码"),
-                        false,
-                        false,
-                        false,
-                        move || match backend_src.extension_source(&id_src) {
-                            Ok(src) => source_view.set(Some(src)),
-                            Err(err) => inst_src.set_error(err),
-                        },
-                    )
-                    .test_id("modal-view-source")
-                }))
-                .child((!ext.builtin).then(|| {
-                    icon_button(
-                        IconName::Copy,
-                        t_owned("创建副本"),
-                        false,
-                        false,
-                        false,
-                        move || match backend_dup.duplicate_extension(&id_dup) {
-                            Ok(new_id) => {
-                                refresh_dup();
-                                settings_modal_id.set(Some(new_id));
-                                inst_dup.set_info(t_owned("已创建扩展副本").to_string());
-                            }
-                            Err(err) => inst_dup.set_error(err),
-                        },
-                    )
-                    .test_id("modal-duplicate-ext")
-                }))
+                .child(more_menu)
                 .child((!ext.builtin).then(|| {
                     icon_button(
                         IconName::Trash,
@@ -285,31 +287,35 @@ fn render_extension_modal_card(
                 )),
         );
 
-    let ext_id_filter = ext.id.clone();
-    let backend_filter = backend.clone();
-    let on_change_filter = on_change.clone();
-
-    let body = scroll().max_h(px(440.0)).child(
-        view()
-            .p_4()
-            .gap_3()
-            .child(super::options::render_options_panel(
-                ext,
-                backend,
-                installer,
-                picker_state,
-                settings_modal_id,
-                drafts,
-                option_error,
-                on_change,
-            ))
-            .child(render_app_filter_section(
-                ext_id_filter,
-                initial_app_filter,
-                backend_filter,
-                on_change_filter,
-            )),
-    );
+    let mut body_col = view().p_4().gap_3();
+    if ext.has_settings_ui {
+        if let Some(desc) = ext.description.as_deref().filter(|s| !s.is_empty()) {
+            body_col = body_col.child(
+                text(t_owned(desc))
+                    .text_size(px(13.0))
+                    .text_color(text_muted),
+            );
+        }
+        body_col = body_col.child(render_custom_settings_ui(
+            ext.id.clone(),
+            backend.clone(),
+            settings_modal_id,
+            option_error,
+        ));
+    }
+    if !ext.has_settings_ui || !ext.fields.is_empty() {
+        body_col = body_col.child(super::options::render_options_panel(
+            ext,
+            backend,
+            installer,
+            picker_state,
+            settings_modal_id,
+            drafts,
+            option_error,
+            on_change,
+        ));
+    }
+    let body = scroll().max_h(px(460.0)).child(body_col);
 
     let footer = view()
         .flex_row()
@@ -328,6 +334,8 @@ fn render_extension_modal_card(
                 false,
                 move || {
                     settings_modal_id.set(None);
+                    subview.set(ModalSubView::Main);
+                    active_source_file.set(None);
                     drafts.set(HashMap::new());
                     option_error.set(None);
                 },
@@ -351,6 +359,548 @@ fn render_extension_modal_card(
         .child(header)
         .child(body)
         .child(footer)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_more_menu_popover(
+    ext_id: String,
+    builtin: bool,
+    ext_by_id: Memo<Rc<HashMap<String, Rc<ExtensionItem>>>>,
+    backend: Rc<dyn AppBackend>,
+    installer: InstallerController,
+    on_refresh: Rc<dyn Fn()>,
+    subview: Signal<ModalSubView>,
+    settings_modal_id: Signal<Option<String>>,
+) -> impl IntoElement {
+    let more_open = signal(false);
+    let id_badge = ext_id.clone();
+    let id_summary = ext_id.clone();
+    let id_src = ext_id.clone();
+    let id_dup = ext_id;
+    let backend_src = backend.clone();
+    let inst_src = installer.clone();
+    let backend_dup = backend;
+    let inst_dup = installer;
+    let refresh_dup = on_refresh;
+
+    let has_app_filter = computed(move || {
+        ext_by_id.with(|m| {
+            m.get(&id_badge)
+                .and_then(|e| e.app_filter.as_ref())
+                .is_some_and(|f| f.mode != "all" && !f.apps.is_empty())
+        })
+    });
+    let app_filter_summary = computed(move || {
+        ext_by_id.with(|m| {
+            let f = m.get(&id_summary).and_then(|e| e.app_filter.as_ref())?;
+            if f.mode == "all" || f.apps.is_empty() {
+                return None;
+            }
+            let n = f.apps.len();
+            Some(SharedString::from(if f.mode == "exclude" {
+                if english() {
+                    format!("Excl. {n}")
+                } else {
+                    format!("排除 {n}")
+                }
+            } else if english() {
+                format!("Only {n}")
+            } else {
+                format!("仅 {n}")
+            }))
+        })
+    });
+
+    let trigger_btn = button()
+        .test_id("modal-more-btn")
+        .accessibility_label(move || Some(t_owned("更多")))
+        .tooltip(button_tooltip(t_owned("更多")))
+        .w_8()
+        .h_8()
+        .items_center()
+        .justify_center()
+        .rounded_lg()
+        .hover(|s| {
+            s.bg(AdaptiveColor::new(
+                rgb(0x000000).opacity(0.06),
+                rgb(0xFFFFFF).opacity(0.10),
+            ))
+        })
+        .active(|s| s.opacity(0.6))
+        .focus_visible(|s| s.bg(move || theme().muted))
+        .child(icon(IconName::MoreHorizontal, 15.0, 1.8, move || {
+            if more_open.get() || has_app_filter.get() {
+                theme().primary
+            } else {
+                theme().muted_foreground
+            }
+        }));
+
+    let mut menu = view()
+        .test_id("modal-more-menu")
+        .w_full()
+        .gap(px(2.0))
+        .child(
+            button()
+                .test_id("modal-app-filter")
+                .w_full()
+                .h(px(30.0))
+                .px(px(8.0))
+                .rounded(px(6.0))
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .hover(|s| s.bg(move || theme().muted))
+                .active(|s| s.opacity(0.8))
+                .on_press(move || {
+                    more_open.set(false);
+                    subview.set(ModalSubView::AppFilter);
+                })
+                .child(icon(IconName::AppWindow, 14.0, 1.8, move || {
+                    if has_app_filter.get() {
+                        theme().primary
+                    } else {
+                        theme().muted_foreground
+                    }
+                }))
+                .child(
+                    text(|| t_owned("生效应用"))
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .text_size(px(12.5))
+                        .text_color(text_primary)
+                        .number_of_lines(1),
+                )
+                .child(when(
+                    move || app_filter_summary.get().is_some(),
+                    move || {
+                        view()
+                            .px(px(6.0))
+                            .h(px(18.0))
+                            .rounded_full()
+                            .items_center()
+                            .justify_center()
+                            .bg(AdaptiveColor::new(
+                                rgb(0x000000).opacity(0.06),
+                                rgb(0xFFFFFF).opacity(0.10),
+                            ))
+                            .child(
+                                text(move || app_filter_summary.get().unwrap_or_default())
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(move || theme().primary),
+                            )
+                    },
+                ))
+                .child(icon(IconName::ChevronRight, 12.0, 1.8, text_muted)),
+        );
+
+    if !builtin {
+        menu = menu
+            .child(
+                button()
+                    .test_id("modal-view-source")
+                    .w_full()
+                    .h(px(30.0))
+                    .px(px(8.0))
+                    .rounded(px(6.0))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .hover(|s| s.bg(move || theme().muted))
+                    .active(|s| s.opacity(0.8))
+                    .on_press(move || {
+                        more_open.set(false);
+                        match backend_src.extension_source(&id_src) {
+                            Ok(src) => subview.set(ModalSubView::Source(src)),
+                            Err(err) => inst_src.set_error(err),
+                        }
+                    })
+                    .child(icon(IconName::Code, 14.0, 1.8, move || {
+                        theme().muted_foreground
+                    }))
+                    .child(
+                        text(|| t_owned("查看源码"))
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .text_size(px(12.5))
+                            .text_color(text_primary)
+                            .number_of_lines(1),
+                    )
+                    .child(icon(IconName::ChevronRight, 12.0, 1.8, text_muted)),
+            )
+            .child(
+                button()
+                    .test_id("modal-duplicate-ext")
+                    .w_full()
+                    .h(px(30.0))
+                    .px(px(8.0))
+                    .rounded(px(6.0))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .hover(|s| s.bg(move || theme().muted))
+                    .active(|s| s.opacity(0.8))
+                    .on_press(move || {
+                        more_open.set(false);
+                        match backend_dup.duplicate_extension(&id_dup) {
+                            Ok(new_id) => {
+                                refresh_dup();
+                                settings_modal_id.set(Some(new_id));
+                                inst_dup.set_info(t_owned("已创建扩展副本").to_string());
+                            }
+                            Err(err) => inst_dup.set_error(err),
+                        }
+                    })
+                    .child(icon(IconName::Copy, 14.0, 1.8, move || {
+                        theme().muted_foreground
+                    }))
+                    .child(
+                        text(|| t_owned("创建副本"))
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .text_size(px(12.5))
+                            .text_color(text_primary)
+                            .number_of_lines(1),
+                    ),
+            );
+    }
+
+    popover()
+        .open(move || Some(more_open.get()))
+        .on_open_change(move |ev: &PopoverEvent| {
+            if let PopoverEvent::OpenChange(next, _) = ev {
+                more_open.set(*next);
+            }
+        })
+        .placement(Placement::Bottom)
+        .align(Align::End)
+        .offset(px(4.0))
+        .margin(px(8.0))
+        .close_on_escape(true)
+        .close_on_press_outside(true)
+        .popup_style(|s| {
+            s.w(px(216.0))
+                .p(px(5.0))
+                .rounded(px(10.0))
+                .bg(move || theme().popover)
+                .border_1()
+                .border_color(move || theme().border)
+                .shadow_lg()
+                .overflow_hidden()
+        })
+        .trigger(trigger_btn)
+        .child(menu)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_app_filter_card(
+    ext: ExtensionItem,
+    initial_app_filter: Option<ExtensionAppFilterView>,
+    backend: Rc<dyn AppBackend>,
+    subview: Signal<ModalSubView>,
+    active_source_file: Signal<Option<String>>,
+    settings_modal_id: Signal<Option<String>>,
+    drafts: Signal<HashMap<String, String>>,
+    option_error: Signal<Option<String>>,
+    on_change: crate::ui::ChangeCallback,
+) -> View {
+    view()
+        .test_id("ext-app-filter-view")
+        .w(px(500.0))
+        .max_w(relative(0.92))
+        .rounded(px(12.0))
+        .border_1()
+        .border_color(AdaptiveColor::new(
+            rgb(0x000000).opacity(0.12),
+            rgb(0xFFFFFF).opacity(0.16),
+        ))
+        .bg(move || theme().popover)
+        .shadow_2xl()
+        .overflow_hidden()
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .px_4()
+                .py_3()
+                .border_b_1()
+                .border_color(move || theme().border)
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .child(
+                            choice(
+                                Some(IconName::ChevronLeft),
+                                || t_owned("返回"),
+                                false,
+                                false,
+                                move || subview.set(ModalSubView::Main),
+                            )
+                            .test_id("app-filter-back-btn"),
+                        )
+                        .child(icon(IconName::AppWindow, 15.0, 2.0, text_primary))
+                        .child(
+                            text(SharedString::from(format!(
+                                "{} · {}",
+                                t_owned("生效应用"),
+                                t_owned(&ext.name)
+                            )))
+                            .text_size(px(14.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(text_primary)
+                            .number_of_lines(1),
+                        ),
+                ),
+        )
+        .child(
+            scroll().max_h(px(460.0)).child(
+                view()
+                    .p_4()
+                    .gap_3()
+                    .child(
+                        text(|| {
+                            SharedString::from(tr(
+                                "限制此扩展仅在指定应用中生效，或在某些应用中隐藏。",
+                                "Limit this extension to specific apps, or exclude apps where it shouldn't appear.",
+                            ))
+                        })
+                        .text_size(px(12.0))
+                        .text_color(text_muted),
+                    )
+                    .child(render_app_filter_section(
+                        ext.id,
+                        initial_app_filter,
+                        backend,
+                        on_change,
+                    )),
+            ),
+        )
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .px_4()
+                .py_3()
+                .border_t_1()
+                .border_color(move || theme().border)
+                .child(
+                    text(|| {
+                        SharedString::from(tr("更改自动保存", "Changes save automatically"))
+                    })
+                    .text_size(px(11.0))
+                    .text_color(text_muted)
+                    .number_of_lines(1),
+                )
+                .child(
+                    choice(
+                        None,
+                        || t_owned("关闭"),
+                        false,
+                        false,
+                        move || {
+                            settings_modal_id.set(None);
+                            subview.set(ModalSubView::Main);
+                            active_source_file.set(None);
+                            drafts.set(HashMap::new());
+                            option_error.set(None);
+                        },
+                    )
+                    .test_id("settings-modal-close"),
+                ),
+        )
+}
+
+fn next_settings_session_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(900_000);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+fn render_custom_settings_ui(
+    ext_id: String,
+    backend: Rc<dyn AppBackend>,
+    settings_modal_id: Signal<Option<String>>,
+    option_error: Signal<Option<String>>,
+) -> View {
+    use crate::backend::CardStreamEvent;
+    use crate::ui::card_view::{CardCallbacks, CardSessionHandle, render_card_session};
+    use mioclip_exec::ui::{CardNode, NodeCommon, ResultCardDoc, WindowId};
+
+    let session_id = next_settings_session_id();
+    let loading_doc = ResultCardDoc {
+        blocks: vec![CardNode::Text {
+            common: NodeCommon::default(),
+            text: "正在加载自定义设置界面…".to_owned(),
+            tone: Some("muted".to_owned()),
+            size: Some("sm".to_owned()),
+            weight: None,
+            mono: false,
+        }],
+        ..Default::default()
+    };
+    let session = CardSessionHandle::new(WindowId(session_id), loading_doc);
+
+    // Initial stateless load of `exports.settingsUI()`.
+    {
+        let rx = backend.open_extension_settings_ui(&ext_id, session_id);
+        let sess_init = session.clone();
+        let modal_chk = settings_modal_id;
+        let expected_id = ext_id.clone();
+        spawn(async move {
+            while let Ok(ev) = rx.recv().await {
+                if modal_chk.try_get().flatten().as_deref() != Some(expected_id.as_str()) {
+                    break;
+                }
+                match ev {
+                    CardStreamEvent::Envelope(env) => {
+                        sess_init.apply_envelope(*env);
+                    }
+                    CardStreamEvent::Error(msg) => {
+                        if !msg.is_empty() {
+                            let _ = option_error.try_set(Some(msg));
+                        }
+                    }
+                    CardStreamEvent::Done => break,
+                }
+            }
+        });
+    }
+
+    let b_copy = backend.clone();
+    let b_paste = backend.clone();
+    let b_speak = backend.clone();
+    let b_audio = backend.clone();
+    let b_url = backend.clone();
+    let b_ev = backend;
+    let sess_ev = session.clone();
+    let ext_id_ev = ext_id;
+
+    let cbs = CardCallbacks {
+        on_copy: Rc::new(move |txt| {
+            let _ = b_copy.copy_text(&txt);
+        }),
+        on_paste: Rc::new(move |txt| {
+            let _ = b_paste.paste_text(&txt);
+        }),
+        on_speak: Rc::new(move |txt, lang| {
+            let _ = b_speak.speak_text(&txt, lang.as_deref());
+        }),
+        on_audio: Rc::new(move |url| {
+            let _ = b_audio.play_audio_url(&url);
+        }),
+        on_open_url: Rc::new(move |url| {
+            let _ = b_url.open_external_url(&url);
+        }),
+        on_close: Rc::new(move || {
+            let _ = settings_modal_id.try_set(None);
+        }),
+        on_event_for_view: Rc::new(move |vid, vgen, _src, ev| {
+            let rx = b_ev.dispatch_extension_settings_event(&ext_id_ev, session_id, vid, vgen, ev);
+            let sess_d = sess_ev.clone();
+            let modal_chk = settings_modal_id;
+            let expected_id = ext_id_ev.clone();
+            spawn(async move {
+                while let Ok(stream_ev) = rx.recv().await {
+                    if modal_chk.try_get().flatten().as_deref() != Some(expected_id.as_str()) {
+                        break;
+                    }
+                    match stream_ev {
+                        CardStreamEvent::Envelope(env) => {
+                            sess_d.apply_envelope(*env);
+                        }
+                        CardStreamEvent::Error(msg) => {
+                            if !msg.is_empty() {
+                                let _ = option_error.try_set(Some(msg));
+                            }
+                        }
+                        CardStreamEvent::Done => break,
+                    }
+                }
+            });
+        }),
+        ..Default::default()
+    };
+
+    let s_back_vis = session.clone();
+    let s_back_title = session.clone();
+    let s_back_act = session.clone();
+    view()
+        .test_id("ext-custom-settings-ui")
+        .w_full()
+        .gap(px(8.0))
+        .child(when(
+            move || s_back_vis.stack_depth_sig.get() > 1,
+            move || {
+                let s_pop = s_back_act.clone();
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        button()
+                            .test_id("ext-custom-settings-back")
+                            .h(px(24.0))
+                            .px(px(8.0))
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(move || theme().border)
+                            .flex_row()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(4.0))
+                            .on_press(move || {
+                                let _ = s_pop.pop_view_user();
+                            })
+                            .child(icon(IconName::ChevronLeft, 13.0, 1.9, text_primary))
+                            .child(
+                                text(t_owned("返回"))
+                                    .text_size(px(12.0))
+                                    .text_color(text_primary),
+                            ),
+                    )
+                    .child(when(
+                        move || {
+                            s_back_title
+                                .top_meta_sig
+                                .with(|m| m.title.as_deref().is_some_and(|t| !t.is_empty()))
+                        },
+                        move || {
+                            text(move || {
+                                s_back_title
+                                    .top_meta_sig
+                                    .with(|m| m.title.clone().unwrap_or_default())
+                            })
+                            .text_size(px(13.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(text_primary)
+                            .number_of_lines(1)
+                        },
+                    ))
+            },
+        ))
+        .child(render_card_session(
+            session,
+            String::new(),
+            false,
+            Some(380.0),
+            cbs,
+        ))
+        .child(when(
+            move || option_error.get().is_some(),
+            move || {
+                text(move || option_error.get().unwrap_or_default())
+                    .text_size(px(11.5))
+                    .text_color(move || theme().destructive)
+            },
+        ))
 }
 
 fn normalize_proc_name(raw: &str) -> String {
@@ -418,9 +968,6 @@ fn render_app_filter_section(
     let backend_pick = backend;
 
     view()
-        .pt_3()
-        .border_t_1()
-        .border_color(move || theme().border)
         .gap(px(8.0))
         .child(
             view()
@@ -709,7 +1256,7 @@ fn render_source_viewer_card(
     src: ExtensionSourceView,
     backend: Rc<dyn AppBackend>,
     installer: InstallerController,
-    source_view: Signal<Option<ExtensionSourceView>>,
+    subview: Signal<ModalSubView>,
     active_source_file: Signal<Option<String>>,
     on_change: crate::ui::ChangeCallback,
 ) -> View {
@@ -791,7 +1338,7 @@ fn render_source_viewer_card(
                                 false,
                                 move || {
                                     active_source_file.set(None);
-                                    source_view.set(None);
+                                    subview.set(ModalSubView::Main);
                                 },
                             )
                             .test_id("source-back-btn"),
@@ -826,7 +1373,7 @@ fn render_source_viewer_card(
                                     on_change("refresh", "", true);
                                     match backend_reload.extension_source(&ext_id_reload) {
                                         Ok(fresh) => {
-                                            source_view.set(Some(fresh));
+                                            subview.set(ModalSubView::Source(fresh));
                                             inst_reload.set_info(t_owned("已重新加载").to_string());
                                         }
                                         Err(err) => inst_reload.set_error(err),
@@ -926,9 +1473,12 @@ fn render_source_viewer_card(
         )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_folder_modal_card(
     folder: ExtensionItem,
     picker_state: IconPickerState,
+    subview: Signal<ModalSubView>,
+    active_source_file: Signal<Option<String>>,
     settings_modal_id: Signal<Option<String>>,
     drafts: Signal<HashMap<String, String>>,
     option_error: Signal<Option<String>>,
@@ -1073,6 +1623,8 @@ fn render_folder_modal_card(
                 false,
                 move || {
                     settings_modal_id.set(None);
+                    subview.set(ModalSubView::Main);
+                    active_source_file.set(None);
                     drafts.set(HashMap::new());
                     option_error.set(None);
                 },

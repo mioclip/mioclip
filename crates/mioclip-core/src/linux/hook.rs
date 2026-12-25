@@ -610,6 +610,11 @@ fn build_mouse_event(
             crate::win::window_rect(crate::win::to_hwnd(resolved_hwnd))
         };
         (cursor, resolved_hwnd, resolved_hwnd, win_rect, fg, fg_rect)
+    } else if matches!(kind, MouseEventKind::Wheel | MouseEventKind::OtherDown)
+        && BAR_ACTIVE.load(Ordering::Relaxed)
+    {
+        let (hit_hwnd, _) = crate::win::hit_test_window(point);
+        (0, hit_hwnd, hit_hwnd, Rect::default(), 0, Rect::default())
     } else {
         (0, 0, 0, Rect::default(), 0, Rect::default())
     };

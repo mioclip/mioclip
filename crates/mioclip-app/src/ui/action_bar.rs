@@ -187,6 +187,7 @@ pub struct ResultBubbleState {
     pub image_size: Option<(f32, f32)>,
     pub bubble_id: u64,
     pub window: mioclip_exec::BubbleWindowOpts,
+    pub card: Option<mioclip_exec::card::ResultCardDoc>,
     pub work_area: Option<[f32; 4]>,
 }
 
@@ -1063,6 +1064,21 @@ pub fn result_bubble_size_for(state: &ResultBubbleState, detached: bool) -> (f32
         return (104.0, 35.0);
     }
     if state.ok
+        && let Some(card) = &state.card
+    {
+        let mut w = card.width.unwrap_or(420.0).clamp(240.0, 720.0);
+        let mut h = card.max_height.unwrap_or(500.0).clamp(180.0, 640.0);
+        if let Some([wl, _, wr, _]) = state.work_area {
+            let avail_w = (wr - wl) - BAR_PAD_X * 2.0 - 24.0;
+            w = w.min(avail_w.max(240.0));
+        }
+        if let Some([_, wt, _, wb]) = state.work_area {
+            let avail_h = (wb - wt) - BAR_PAD_TOP - BAR_PAD_BOTTOM - 24.0;
+            h = h.min(avail_h.max(180.0));
+        }
+        return (w, h);
+    }
+    if state.ok
         && (state.image_svg.is_some()
             || state.image_data_uri.is_some()
             || state.image_file_path.is_some())
@@ -1328,6 +1344,65 @@ pub fn result_bubble(
         false,
         None,
         None,
+        None,
+        None,
+        None,
+        Rc::new(on_copy),
+        Rc::new(on_paste),
+        Some(Rc::new(on_pin)),
+        None,
+        Rc::new(on_close),
+        anim,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn result_bubble_with_card(
+    state: ResultBubbleState,
+    card_doc_sig: Option<Signal<mioclip_exec::card::ResultCardDoc>>,
+    card_cbs: Option<crate::ui::card_view::CardCallbacks>,
+    on_copy: impl Fn(ResultCopyPayload) + 'static,
+    on_paste: impl Fn(String) + 'static,
+    on_pin: impl Fn(ResultBubbleState) + 'static,
+    on_close: impl Fn() + 'static,
+    anim: Option<&Motion>,
+) -> View {
+    render_result_bubble_inner(
+        state,
+        false,
+        None,
+        None,
+        card_doc_sig,
+        None,
+        card_cbs,
+        Rc::new(on_copy),
+        Rc::new(on_paste),
+        Some(Rc::new(on_pin)),
+        None,
+        Rc::new(on_close),
+        anim,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn result_bubble_with_session(
+    state: ResultBubbleState,
+    card_session: Option<crate::ui::card_view::CardSessionHandle>,
+    card_cbs: Option<crate::ui::card_view::CardCallbacks>,
+    on_copy: impl Fn(ResultCopyPayload) + 'static,
+    on_paste: impl Fn(String) + 'static,
+    on_pin: impl Fn(ResultBubbleState) + 'static,
+    on_close: impl Fn() + 'static,
+    anim: Option<&Motion>,
+) -> View {
+    render_result_bubble_inner(
+        state,
+        false,
+        None,
+        None,
+        None,
+        card_session,
+        card_cbs,
         Rc::new(on_copy),
         Rc::new(on_paste),
         Some(Rc::new(on_pin)),
@@ -1351,6 +1426,67 @@ pub fn pinned_result_bubble(
         true,
         Some(feedback),
         Some(always_on_top),
+        None,
+        None,
+        None,
+        Rc::new(on_copy),
+        Rc::new(on_paste),
+        None,
+        Some(Rc::new(on_toggle_top)),
+        Rc::new(on_close),
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn pinned_card_bubble(
+    state: ResultBubbleState,
+    feedback: Signal<Option<SharedString>>,
+    always_on_top: Signal<bool>,
+    on_toggle_top: impl Fn() + 'static,
+    card_doc_sig: Signal<mioclip_exec::card::ResultCardDoc>,
+    card_cbs: crate::ui::card_view::CardCallbacks,
+    on_copy: impl Fn(ResultCopyPayload) + 'static,
+    on_paste: impl Fn(String) + 'static,
+    on_close: impl Fn() + 'static,
+) -> View {
+    render_result_bubble_inner(
+        state,
+        true,
+        Some(feedback),
+        Some(always_on_top),
+        Some(card_doc_sig),
+        None,
+        Some(card_cbs),
+        Rc::new(on_copy),
+        Rc::new(on_paste),
+        None,
+        Some(Rc::new(on_toggle_top)),
+        Rc::new(on_close),
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn pinned_card_session(
+    state: ResultBubbleState,
+    feedback: Signal<Option<SharedString>>,
+    always_on_top: Signal<bool>,
+    on_toggle_top: impl Fn() + 'static,
+    card_session: crate::ui::card_view::CardSessionHandle,
+    card_cbs: crate::ui::card_view::CardCallbacks,
+    on_copy: impl Fn(ResultCopyPayload) + 'static,
+    on_paste: impl Fn(String) + 'static,
+    on_close: impl Fn() + 'static,
+) -> View {
+    render_result_bubble_inner(
+        state,
+        true,
+        Some(feedback),
+        Some(always_on_top),
+        None,
+        Some(card_session),
+        Some(card_cbs),
         Rc::new(on_copy),
         Rc::new(on_paste),
         None,
@@ -1366,6 +1502,9 @@ fn render_result_bubble_inner(
     detached: bool,
     feedback: Option<Signal<Option<SharedString>>>,
     always_on_top: Option<Signal<bool>>,
+    card_doc_sig: Option<Signal<mioclip_exec::card::ResultCardDoc>>,
+    card_session_opt: Option<crate::ui::card_view::CardSessionHandle>,
+    card_cbs: Option<crate::ui::card_view::CardCallbacks>,
     on_copy: Rc<dyn Fn(ResultCopyPayload)>,
     on_paste: Rc<dyn Fn(String)>,
     on_pin: Option<Rc<dyn Fn(ResultBubbleState)>>,
@@ -1454,6 +1593,384 @@ fn render_result_bubble_inner(
                     .letter_spacing(px(-0.13))
                     .text_color(move || theme().destructive),
             )
+    } else if state.ok
+        && let Some(card_initial) = state.card.clone()
+    {
+        let session = card_session_opt.unwrap_or_else(|| {
+            let doc_sig = card_doc_sig.unwrap_or_else(|| signal(card_initial.clone()));
+            let s = crate::ui::card_view::CardSessionHandle::new(
+                mioclip_exec::ui::WindowId(state.bubble_id),
+                doc_sig.get_untracked(),
+            );
+            let seen_doc = stored(doc_sig.get_untracked());
+            let s_sync = s.clone();
+            effect(move || {
+                let next = doc_sig.get();
+                let changed = seen_doc
+                    .try_with(|prev| {
+                        if *prev != next {
+                            *prev = next.clone();
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .unwrap_or(false);
+                if changed {
+                    s_sync.sync_top_doc_preserving_identity(next);
+                }
+            });
+            s
+        });
+        let fallback_cbs = card_cbs.unwrap_or_else(|| {
+            let on_cp = Rc::clone(&on_copy);
+            let on_ps = Rc::clone(&on_paste);
+            let on_cl = Rc::clone(&on_close);
+            let on_pn = on_pin.clone();
+            let on_tg = on_toggle_top.clone();
+            let st_pn = state_for_pin.clone();
+            let sess_pn = session.clone();
+            crate::ui::card_view::CardCallbacks {
+                on_copy: Rc::new(move |t| on_cp(ResultCopyPayload::Text(t))),
+                on_paste: Rc::new(move |t| on_ps(t)),
+                on_pin: Rc::new(move || {
+                    if let Some(tg) = &on_tg {
+                        tg();
+                    } else if let Some(cb) = &on_pn {
+                        let mut snap = st_pn.clone();
+                        snap.card = Some(sess_pn.top_doc_snapshot());
+                        cb(snap);
+                    }
+                }),
+                on_close: Rc::new(move || on_cl()),
+                ..Default::default()
+            }
+        });
+        let is_resizable = detached && state.window.is_resizable();
+        let source_for_card = card_initial
+            .source
+            .clone()
+            .unwrap_or_else(|| state.text.clone());
+        let on_open_settings_cb = Rc::clone(&fallback_cbs.on_open_settings);
+        let card_body = if is_resizable {
+            crate::ui::card_view::render_card_session_fill(
+                session.clone(),
+                source_for_card,
+                detached,
+                fallback_cbs,
+            )
+        } else {
+            let max_body_h = if card_initial.frameless {
+                Some((card_h - 46.0).max(80.0))
+            } else {
+                Some((card_h - 57.0).max(80.0))
+            };
+            crate::ui::card_view::render_card_session(
+                session.clone(),
+                source_for_card,
+                detached,
+                max_body_h,
+                fallback_cbs,
+            )
+        };
+        let pin_state_card = state_for_pin.clone();
+        let sess_for_pin = session.clone();
+        let sess_for_copy = session.clone();
+        let sess_for_title = session.clone();
+        let sess_for_back = session.clone();
+        let sess_for_back_vis = session.clone();
+        let on_copy_card = Rc::clone(&on_copy);
+        let on_pin_card = on_pin.clone();
+        let on_tog_card = on_toggle_top.clone();
+        let on_close_card = Rc::clone(&on_close);
+        let default_copy_card = card_initial.copy_text.is_some()
+            || card_initial
+                .source
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            || !state.text.trim().is_empty();
+        let has_copy_txt = state.window.allow_copy_button(default_copy_card);
+        let copy_fallback = state.text.clone();
+        let card_title_fallback = result_lbl;
+        let pinned_lbl_c = pinned_lbl.clone();
+        let detached_lbl_c = detached_lbl.clone();
+        let header_title_fn = move || {
+            let meta = sess_for_title.top_meta_sig.get();
+            if detached {
+                if sess_for_title.stack_depth_sig.get() > 1
+                    && let Some(t) = meta.title
+                {
+                    return SharedString::from(t);
+                }
+                if always_on_top.is_some_and(|s| s.get()) {
+                    pinned_lbl_c.clone()
+                } else {
+                    detached_lbl_c.clone()
+                }
+            } else {
+                meta.title
+                    .map(SharedString::from)
+                    .unwrap_or_else(|| card_title_fallback.clone())
+            }
+        };
+        let back_tip: SharedString = if en { "Back" } else { "返回" }.into();
+        let back_btn_el = when(
+            move || sess_for_back_vis.stack_depth_sig.get() > 1,
+            move || {
+                let s_b = sess_for_back.clone();
+                bubble_icon_btn(
+                    IconName::ChevronLeft,
+                    back_tip.clone(),
+                    "result-back-btn",
+                    move || {
+                        s_b.pop_view_user();
+                    },
+                )
+            },
+        );
+        let pin_btn_el = if !allow_pin_btn {
+            None
+        } else if detached {
+            always_on_top
+                .zip(on_tog_card)
+                .map(|(sig, tg)| pin_toggle_btn(sig, false, tg))
+        } else {
+            on_pin_card.map(|cb| {
+                bubble_icon_btn(IconName::Pin, pin_tip, "result-pin-btn", move || {
+                    let mut snap = pin_state_card.clone();
+                    snap.card = Some(sess_for_pin.top_doc_snapshot());
+                    cb(snap);
+                })
+            })
+        };
+        let show_settings_btn = state.window.allow_settings_button();
+        let settings_tip: SharedString = if en { "Settings" } else { "设置" }.into();
+        let card_icon_opt = card_initial.icon.clone();
+        let top_controls = view()
+            .flex_row()
+            .items_center()
+            .gap(px(2.0))
+            .flex_shrink_0()
+            .child(has_copy_txt.then(|| {
+                bubble_icon_btn(IconName::Copy, copy_tip, "result-copy-btn", move || {
+                    let meta = sess_for_copy.top_meta_snapshot();
+                    let cp_str = meta
+                        .copy_text
+                        .or(meta.source)
+                        .unwrap_or_else(|| copy_fallback.clone());
+                    on_copy_card(ResultCopyPayload::Text(cp_str));
+                })
+            }))
+            .child(show_settings_btn.then(|| {
+                bubble_icon_btn(
+                    IconName::Settings,
+                    settings_tip,
+                    "result-settings-btn",
+                    move || on_open_settings_cb(),
+                )
+            }))
+            .child(pin_btn_el)
+            .child(bubble_icon_btn(
+                IconName::X,
+                close_tip,
+                "result-close-btn",
+                move || on_close_card(),
+            ));
+
+        if card_initial.frameless {
+            let mut shell = view().test_id("result-bubble").relative();
+            if is_resizable {
+                shell = shell.w_full().h_full().min_w(px(220.0)).min_h(px(160.0));
+            } else {
+                shell = shell.w(px(card_w)).max_h(px(card_h));
+            }
+            shell
+                .rounded(px(14.0))
+                .bg(AdaptiveColor::new(
+                    rgb(0xFFFFFF).opacity(0.97),
+                    rgb(0x1E1E20).opacity(0.96),
+                ))
+                .border_1()
+                .border_color(AdaptiveColor::new(
+                    rgb(0x000000).opacity(0.09),
+                    rgb(0xFFFFFF).opacity(0.14),
+                ))
+                .shadow_xl()
+                .overflow_hidden()
+                .child(
+                    view()
+                        .flex_shrink_0()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .px(px(10.0))
+                        .pt(px(6.0))
+                        .gap(px(6.0))
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .overflow_hidden()
+                                .h(px(22.0))
+                                .flex_row()
+                                .items_center()
+                                .gap(px(5.0))
+                                .window_drag(detached)
+                                .child(back_btn_el)
+                                .child(card_icon_opt.as_deref().map(|ic| {
+                                    crate::ui::card_view::render_icon_or_svg(
+                                        ic,
+                                        18.0,
+                                        AdaptiveColor::rgb(0x007AFF, 0x0A84FF),
+                                    )
+                                }))
+                                .child((detached && card_icon_opt.is_none()).then(|| {
+                                    icon(IconName::Pin, 11.5, 2.0, move || {
+                                        if always_on_top.is_some_and(|s| s.get()) {
+                                            theme().primary
+                                        } else {
+                                            theme().muted_foreground
+                                        }
+                                    })
+                                }))
+                                .child(
+                                    text(move || {
+                                        feedback.and_then(|sig| sig.get()).unwrap_or_else(|| {
+                                            if detached && card_icon_opt.is_none() {
+                                                header_title_fn()
+                                            } else {
+                                                SharedString::from("")
+                                            }
+                                        })
+                                    })
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(move || {
+                                        if feedback.and_then(|sig| sig.get()).is_some() {
+                                            theme().primary
+                                        } else {
+                                            theme().muted_foreground
+                                        }
+                                    })
+                                    .number_of_lines(1)
+                                    .truncate(),
+                                ),
+                        )
+                        .child(top_controls),
+                )
+                .child({
+                    let mut body_wrap = view()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .min_h(px(0.0))
+                        .flex_shrink_1()
+                        .px(px(12.0))
+                        .pb(px(12.0))
+                        .pt(px(4.0))
+                        .child(card_body);
+                    if is_resizable {
+                        body_wrap = body_wrap.flex_1();
+                    }
+                    body_wrap
+                })
+        } else {
+            let mut shell = view().test_id("result-bubble");
+            if is_resizable {
+                shell = shell.w_full().h_full().min_w(px(220.0)).min_h(px(160.0));
+            } else {
+                shell = shell.w(px(card_w)).max_h(px(card_h));
+            }
+            shell
+                .rounded(px(14.0))
+                .bg(AdaptiveColor::new(
+                    rgb(0xFFFFFF).opacity(0.97),
+                    rgb(0x1E1E20).opacity(0.96),
+                ))
+                .border_1()
+                .border_color(AdaptiveColor::new(
+                    rgb(0x000000).opacity(0.09),
+                    rgb(0xFFFFFF).opacity(0.14),
+                ))
+                .shadow_xl()
+                .overflow_hidden()
+                .child(
+                    view()
+                        .flex_shrink_0()
+                        .h(px(34.0))
+                        .px(px(10.0))
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .border_b_1()
+                        .border_color(move || theme().border.opacity(0.6))
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .overflow_hidden()
+                                .h_full()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(5.0))
+                                .window_drag(detached)
+                                .child(back_btn_el)
+                                .child(card_icon_opt.as_deref().map(|ic| {
+                                    crate::ui::card_view::render_icon_or_svg(
+                                        ic,
+                                        16.0,
+                                        AdaptiveColor::rgb(0x007AFF, 0x0A84FF),
+                                    )
+                                }))
+                                .child((detached && card_icon_opt.is_none()).then(|| {
+                                    icon(IconName::Pin, 12.0, 2.0, move || {
+                                        if always_on_top.is_some_and(|s| s.get()) {
+                                            theme().primary
+                                        } else {
+                                            theme().muted_foreground
+                                        }
+                                    })
+                                }))
+                                .child(
+                                    text(move || {
+                                        feedback
+                                            .and_then(|sig| sig.get())
+                                            .unwrap_or_else(&header_title_fn)
+                                    })
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(move || {
+                                        if feedback.and_then(|sig| sig.get()).is_some() {
+                                            theme().primary
+                                        } else {
+                                            theme().muted_foreground
+                                        }
+                                    })
+                                    .number_of_lines(1)
+                                    .truncate(),
+                                ),
+                        )
+                        .child(top_controls),
+                )
+                .child({
+                    let mut body_wrap = view()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .min_h(px(0.0))
+                        .flex_shrink_1()
+                        .px(px(12.0))
+                        .py(px(10.0))
+                        .child(card_body);
+                    if is_resizable {
+                        body_wrap = body_wrap.flex_1();
+                    }
+                    body_wrap
+                })
+        }
     } else if is_large {
         let on_copy_lg = Rc::clone(&on_copy);
         let on_pin_lg = on_pin.clone();
@@ -3057,6 +3574,132 @@ pub fn selection_bar_overlay(
     on_pin_result: impl Fn(ResultBubbleState) + 'static,
     on_close_result: impl Fn() + 'static,
 ) -> View {
+    selection_bar_overlay_with_card(
+        actions,
+        result,
+        None,
+        None,
+        open_path,
+        loading_pill_active,
+        controller,
+        click_feedback,
+        tooltip_speed,
+        bar_size,
+        ui_scale,
+        on_action,
+        on_cancel,
+        on_copy_result,
+        on_paste_result,
+        on_pin_result,
+        on_close_result,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn selection_bar_overlay_with_session(
+    actions: Signal<ActionBarState>,
+    result: Signal<Option<ResultBubbleState>>,
+    card_session: Option<crate::ui::card_view::CardSessionHandle>,
+    card_cbs: Option<crate::ui::card_view::CardCallbacks>,
+    open_path: Signal<Vec<usize>>,
+    loading_pill_active: Signal<bool>,
+    controller: SelectionBarController,
+    click_feedback: impl Fn() -> u8 + 'static,
+    tooltip_speed: impl Fn() -> u8 + 'static,
+    bar_size: impl Fn() -> u8 + 'static,
+    ui_scale: impl Fn() -> f32 + 'static,
+    on_action: impl Fn(u32) + 'static,
+    on_cancel: impl Fn() + 'static,
+    on_copy_result: impl Fn(ResultCopyPayload) + 'static,
+    on_paste_result: impl Fn(String) + 'static,
+    on_pin_result: impl Fn(ResultBubbleState) + 'static,
+    on_close_result: impl Fn() + 'static,
+) -> View {
+    selection_bar_overlay_inner(
+        actions,
+        result,
+        None,
+        card_session,
+        card_cbs,
+        open_path,
+        loading_pill_active,
+        controller,
+        click_feedback,
+        tooltip_speed,
+        bar_size,
+        ui_scale,
+        on_action,
+        on_cancel,
+        on_copy_result,
+        on_paste_result,
+        on_pin_result,
+        on_close_result,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn selection_bar_overlay_with_card(
+    actions: Signal<ActionBarState>,
+    result: Signal<Option<ResultBubbleState>>,
+    card_doc_sig: Option<Signal<mioclip_exec::card::ResultCardDoc>>,
+    card_cbs: Option<crate::ui::card_view::CardCallbacks>,
+    open_path: Signal<Vec<usize>>,
+    loading_pill_active: Signal<bool>,
+    controller: SelectionBarController,
+    click_feedback: impl Fn() -> u8 + 'static,
+    tooltip_speed: impl Fn() -> u8 + 'static,
+    bar_size: impl Fn() -> u8 + 'static,
+    ui_scale: impl Fn() -> f32 + 'static,
+    on_action: impl Fn(u32) + 'static,
+    on_cancel: impl Fn() + 'static,
+    on_copy_result: impl Fn(ResultCopyPayload) + 'static,
+    on_paste_result: impl Fn(String) + 'static,
+    on_pin_result: impl Fn(ResultBubbleState) + 'static,
+    on_close_result: impl Fn() + 'static,
+) -> View {
+    selection_bar_overlay_inner(
+        actions,
+        result,
+        card_doc_sig,
+        None,
+        card_cbs,
+        open_path,
+        loading_pill_active,
+        controller,
+        click_feedback,
+        tooltip_speed,
+        bar_size,
+        ui_scale,
+        on_action,
+        on_cancel,
+        on_copy_result,
+        on_paste_result,
+        on_pin_result,
+        on_close_result,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn selection_bar_overlay_inner(
+    actions: Signal<ActionBarState>,
+    result: Signal<Option<ResultBubbleState>>,
+    card_doc_sig: Option<Signal<mioclip_exec::card::ResultCardDoc>>,
+    card_session: Option<crate::ui::card_view::CardSessionHandle>,
+    card_cbs: Option<crate::ui::card_view::CardCallbacks>,
+    open_path: Signal<Vec<usize>>,
+    loading_pill_active: Signal<bool>,
+    controller: SelectionBarController,
+    click_feedback: impl Fn() -> u8 + 'static,
+    tooltip_speed: impl Fn() -> u8 + 'static,
+    bar_size: impl Fn() -> u8 + 'static,
+    ui_scale: impl Fn() -> f32 + 'static,
+    on_action: impl Fn(u32) + 'static,
+    on_cancel: impl Fn() + 'static,
+    on_copy_result: impl Fn(ResultCopyPayload) + 'static,
+    on_paste_result: impl Fn(String) + 'static,
+    on_pin_result: impl Fn(ResultBubbleState) + 'static,
+    on_close_result: impl Fn() + 'static,
+) -> View {
     let click_feedback: Rc<dyn Fn() -> u8> = Rc::new(click_feedback);
     let tooltip_speed: Rc<dyn Fn() -> u8> = Rc::new(tooltip_speed);
     let bar_size: Rc<dyn Fn() -> u8> = Rc::new(bar_size);
@@ -3392,6 +4035,8 @@ pub fn selection_bar_overlay(
                 let on_ps = on_paste_result.clone();
                 let on_pn = on_pin_result.clone();
                 let on_cl = on_close_result.clone();
+                let card_cbs_dyn = card_cbs.clone();
+                let card_sess_dyn = card_session.clone();
                 dynamic(move || {
                     let cur_scale = sc_fn();
                     if let Some(res) = result.get() {
@@ -3401,14 +4046,29 @@ pub fn selection_bar_overlay(
                         let cl = on_cl.clone();
                         let align_bottom = res.place == BarPlace::Above;
                         let (cw, ch) = result_bubble_size(&res);
-                        let bubble = result_bubble(
-                            res,
-                            move |payload| cp(payload),
-                            move |txt| ps(txt),
-                            move |pinned_res| pn(pinned_res),
-                            move || cl(),
-                            Some(&bar_motion),
-                        );
+                        let bubble = if let Some(sess) = card_sess_dyn.clone() {
+                            result_bubble_with_session(
+                                res,
+                                Some(sess),
+                                card_cbs_dyn.clone(),
+                                move |payload| cp(payload),
+                                move |txt| ps(txt),
+                                move |pinned_res| pn(pinned_res),
+                                move || cl(),
+                                Some(&bar_motion),
+                            )
+                        } else {
+                            result_bubble_with_card(
+                                res,
+                                card_doc_sig,
+                                card_cbs_dyn.clone(),
+                                move |payload| cp(payload),
+                                move |txt| ps(txt),
+                                move |pinned_res| pn(pinned_res),
+                                move || cl(),
+                                Some(&bar_motion),
+                            )
+                        };
                         let scaled_bubble = if (cur_scale - 1.0).abs() < 0.001 {
                             bubble.into_element()
                         } else {
@@ -3735,6 +4395,7 @@ mod tests {
             image_size: None,
             bubble_id: 0,
             window: Default::default(),
+            card: None,
             work_area: Some([0.0, 0.0, 1920.0, 1080.0]),
         };
         let (w, h) = result_bubble_size(&state);

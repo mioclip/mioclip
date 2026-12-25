@@ -129,6 +129,8 @@ pub struct ExtensionItem {
     #[serde(default)]
     pub fields: Vec<ExtensionField>,
     #[serde(default)]
+    pub has_settings_ui: bool,
+    #[serde(default)]
     pub app_filter: Option<ExtensionAppFilterView>,
 }
 
@@ -484,8 +486,10 @@ pub struct ResultPayload {
     pub image_height: Option<u16>,
     #[serde(default)]
     pub bubble_id: u64,
-    #[serde(flatten)]
+    #[serde(default)]
     pub window: mioclip_exec::BubbleWindowOpts,
+    #[serde(default)]
+    pub card: Option<mioclip_exec::card::ResultCardDoc>,
     #[serde(default)]
     pub work_area: Option<[f32; 4]>,
 }
