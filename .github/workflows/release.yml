@@ -112,10 +112,8 @@ jobs:
           retention-days: 3
 
   build-macos-arm64:
-    # Temporarily disabled until macOS release is ready
-    if: false
     name: macOS (arm64)
-    runs-on: macos-15
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
         with:
@@ -147,7 +145,9 @@ jobs:
 
       - name: Run workspace tests
         shell: bash
-        run: cargo test --workspace
+        run: |
+          cargo test --workspace --exclude mioclip-exec
+          cargo test -p mioclip-exec -- --test-threads=1
 
       - name: Build and package macOS arm64 bundle, DMG, and updater tarball
         shell: bash
@@ -168,7 +168,7 @@ jobs:
 
   publish-release:
     name: Manifest & Release
-    needs: [build-windows-x64]
+    needs: [build-windows-x64, build-macos-arm64]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -285,6 +285,8 @@ jobs:
           files: |
             release-assets/*.exe
             release-assets/*.zip
+            release-assets/*.dmg
+            release-assets/*.tar.gz
             release-assets/latest.json
             release-assets/latest.json.sig
             release-assets/notes.*.md
