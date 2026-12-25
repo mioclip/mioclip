@@ -12,6 +12,9 @@ pub(super) fn macos_choose_file_script(filters: &str) -> String {
         .filter(|e| !e.eq_ignore_ascii_case("exe"))
         .filter(|e| !e.is_empty() && e.chars().all(|c| c.is_ascii_alphanumeric()))
         .collect();
+    if exts.len() == 1 && exts[0] == "app" {
+        return r#"POSIX path of (choose file of type {"com.apple.application-bundle"} default location (POSIX file "/Applications"))"#.to_owned();
+    }
     if exts.is_empty() {
         return "POSIX path of (choose file)".to_owned();
     }
@@ -298,7 +301,11 @@ impl AppBackend for LiveBackend {
         let owned = text.to_owned();
         let (policy, source_hwnd) = {
             let mut m = MODEL.lock().unwrap();
-            let src = m.source;
+            let src = if m.source != 0 {
+                m.source
+            } else {
+                m.last_source
+            };
             #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
             let policy = if src != 0 {
                 let snap = win::window_snapshot(win::to_hwnd(src), None);
@@ -312,12 +319,34 @@ impl AppBackend for LiveBackend {
             (policy, src)
         };
         std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(40));
+            #[cfg(target_os = "macos")]
+            {
+                let target = win::to_hwnd(source_hwnd);
+                if source_hwnd > 0 && !win::is_current_process_window(target) {
+                    let _ = win::activate_window(target);
+                    let deadline =
+                        std::time::Instant::now() + std::time::Duration::from_millis(150);
+                    while std::time::Instant::now() < deadline {
+                        if win::foreground_window() == Some(target) {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(30));
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(40));
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                std::thread::sleep(std::time::Duration::from_millis(40));
+            }
             #[cfg(windows)]
             unsafe {
                 use windows::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow};
                 let _ = AllowSetForegroundWindow(ASFW_ANY);
             }
+            #[cfg(not(target_os = "macos"))]
             let _ = source_hwnd;
             let empty_opts = std::collections::HashMap::new();
             let inv = mioclip_exec::Invocation {

@@ -1419,7 +1419,20 @@ fn render_app_filter_section(
                                     .font_family("monospace")
                                     .text_color(move || theme().foreground)
                                     .placeholder_color(Hsla::from(rgb(0x8E8E93)))
-                                    .placeholder(|| t_owned("例如 code.exe").to_string())
+                                    .placeholder(|| {
+                                        #[cfg(target_os = "macos")]
+                                        {
+                                            crate::i18n::tr(
+                                                "例如 safari / code",
+                                                "e.g. safari / code",
+                                            )
+                                            .to_string()
+                                        }
+                                        #[cfg(not(target_os = "macos"))]
+                                        {
+                                            t_owned("例如 code.exe").to_string()
+                                        }
+                                    })
                                     .value(move || draft.get())
                                     .on_change(move |v: &str| draft.set(v.to_owned()))
                                     .on_submit(move |_: &str| {

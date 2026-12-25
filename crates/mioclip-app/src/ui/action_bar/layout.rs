@@ -423,12 +423,20 @@ pub fn compute_overlay_layout_scaled(
 ) -> OverlayLayout {
     let m = BarMetrics::for_size_scaled(bar_size, ui_scale);
     let pill_w = bar_width_for(&state.labels, m);
-    let pill_left = (state.x - f64::from(pill_w) / 2.0).round() as f32;
+    let mut pill_left = (state.x - f64::from(pill_w) / 2.0).round() as f32;
+    let mut min_left = (state.x - f64::from(CONFIRM_PILL_MIN_WIDTH) / 2.0).round() as f32;
+    if let Some([wl, _wt, wr, _wb]) = state.work_area {
+        let min_x_bound = wl + SCREEN_MARGIN;
+        pill_left = pill_left.clamp(min_x_bound, (wr - SCREEN_MARGIN - pill_w).max(min_x_bound));
+        min_left = min_left.clamp(
+            min_x_bound,
+            (wr - SCREEN_MARGIN - CONFIRM_PILL_MIN_WIDTH).max(min_x_bound),
+        );
+    }
     let pill_top = state.y.round() as f32;
     let pill_right = pill_left + pill_w;
     let pill_bottom = pill_top + m.bar_h;
 
-    let min_left = (state.x - f64::from(CONFIRM_PILL_MIN_WIDTH) / 2.0).round() as f32;
     let min_right = min_left + CONFIRM_PILL_MIN_WIDTH;
 
     let mut min_x = pill_left.min(min_left);

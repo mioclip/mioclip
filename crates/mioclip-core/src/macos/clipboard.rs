@@ -10,10 +10,10 @@ use objc2::rc::autoreleasepool;
 use objc2::runtime::{AnyClass, AnyObject, Bool};
 
 use crate::macos::ffi::{
-    CGEventCreateKeyboardEvent, CGEventPost, CGEventSetFlags, CGEventSetIntegerValueField, CfGuard,
-    K_CG_EVENT_FLAG_MASK_COMMAND, K_CG_EVENT_FLAG_MASK_CONTROL, K_CG_EVENT_FLAG_MASK_SHIFT,
-    K_CG_EVENT_SOURCE_USER_DATA, K_CG_HID_EVENT_TAP, MIOCLIP_SYNTHETIC_EVENT_TAG, ns_string,
-    ns_to_string,
+    CGEventCreateKeyboardEvent, CGEventPost, CGEventSetFlags, CGEventSetIntegerValueField,
+    CGEventSourceCreate, CfGuard, K_CG_EVENT_FLAG_MASK_COMMAND, K_CG_EVENT_FLAG_MASK_CONTROL,
+    K_CG_EVENT_FLAG_MASK_SHIFT, K_CG_EVENT_SOURCE_STATE_PRIVATE, K_CG_EVENT_SOURCE_USER_DATA,
+    K_CG_HID_EVENT_TAP, MIOCLIP_SYNTHETIC_EVENT_TAG, ns_string, ns_to_string,
 };
 use crate::manifest::CopyShortcut;
 
@@ -85,6 +85,58 @@ pub fn write_text(text: &str) -> bool {
         unsafe {
             let _: isize = msg_send![pb, clearContents];
             let ok: Bool = msg_send![pb, setString: val, forType: uti];
+            ok.as_bool()
+        }
+    })
+}
+
+/// Writes plain text tagged with `org.nspasteboard.TransientType` and scoped to the
+/// current Mac so clipboard managers and Universal Clipboard ignore temporary pastes.
+pub fn write_transient_text(text: &str) -> bool {
+    autoreleasepool(|_| {
+        let pb = general_pasteboard();
+        let Some(item_cls) = AnyClass::get(c"NSPasteboardItem") else {
+            return false;
+        };
+        let Some(arr_cls) = AnyClass::get(c"NSMutableArray") else {
+            return false;
+        };
+        let Some(data_cls) = AnyClass::get(c"NSData") else {
+            return false;
+        };
+        if pb.is_null() {
+            return false;
+        }
+        let uti = ns_string(UTI_TEXT);
+        let val = ns_string(text);
+        let transient_uti = ns_string(UTI_TRANSIENT);
+        let empty_data: *mut AnyObject = unsafe { msg_send![data_cls, data] };
+        if uti.is_null() || val.is_null() || transient_uti.is_null() || empty_data.is_null() {
+            return false;
+        }
+        let raw_item: *mut AnyObject = unsafe { msg_send![item_cls, alloc] };
+        if raw_item.is_null() {
+            return false;
+        }
+        let item: *mut AnyObject = unsafe { msg_send![raw_item, init] };
+        if item.is_null() {
+            return false;
+        }
+        let list: *mut AnyObject = unsafe { msg_send![arr_cls, array] };
+        if list.is_null() {
+            unsafe {
+                let _: () = msg_send![item, release];
+            }
+            return false;
+        }
+        unsafe {
+            let _: Bool = msg_send![item, setString: val, forType: uti];
+            let _: Bool = msg_send![item, setData: empty_data, forType: transient_uti];
+            let _: () = msg_send![list, addObject: item];
+            let _: () = msg_send![item, release];
+            // NS_PASTEBOARD_CONTENTS_CURRENT_HOST_ONLY = 1
+            let _: isize = msg_send![pb, prepareForNewContentsWithOptions: 1usize];
+            let ok: Bool = msg_send![pb, writeObjects: list];
             ok.as_bool()
         }
     })
@@ -252,6 +304,7 @@ fn build_pasteboard_items(items: &[SavedItem]) -> *mut AnyObject {
 /// Snapshot of every item and UTI representation on `NSPasteboard.generalPasteboard`.
 pub struct ClipboardBackup {
     items: Vec<SavedItem>,
+    skipped_large: bool,
 }
 
 impl ClipboardBackup {
@@ -267,10 +320,14 @@ impl ClipboardBackup {
             }
             let pb_items: *mut AnyObject = unsafe { msg_send![pb, pasteboardItems] };
             if pb_items.is_null() {
-                return Some(Self { items: Vec::new() });
+                return Some(Self {
+                    items: Vec::new(),
+                    skipped_large: false,
+                });
             }
             let item_count: usize = unsafe { msg_send![pb_items, count] };
             let mut items = Vec::with_capacity(item_count);
+            let mut skipped_large = false;
             for i in 0..item_count {
                 let item: *mut AnyObject = unsafe { msg_send![pb_items, objectAtIndex: i] };
                 if item.is_null() {
@@ -294,6 +351,13 @@ impl ClipboardBackup {
                         continue;
                     }
                     let data: *mut AnyObject = unsafe { msg_send![item, dataForType: ty_obj] };
+                    if !data.is_null() {
+                        let len: usize = unsafe { msg_send![data, length] };
+                        if len > MAX_BACKUP_ITEM_BYTES {
+                            skipped_large = true;
+                            continue;
+                        }
+                    }
                     if let Some(bytes) = ns_data_to_bytes(data, MAX_BACKUP_ITEM_BYTES) {
                         entries.push((ty, bytes));
                     }
@@ -302,11 +366,18 @@ impl ClipboardBackup {
                     items.push(SavedItem { entries });
                 }
             }
-            Some(Self { items })
+            Some(Self {
+                items,
+                skipped_large,
+            })
         })
     }
 
     pub fn restore(&self, provoked: Option<&str>) {
+        if self.items.is_empty() && self.skipped_large {
+            tracing::debug!("skipping clipboard restore because large original item was skipped");
+            return;
+        }
         if let Some(expected) = provoked
             && read_text().as_deref() != Some(expected)
         {
@@ -343,8 +414,12 @@ pub(crate) fn synthesize_copy(_pid: i32, shortcut: CopyShortcut) {
         CopyShortcut::CtrlShiftC => K_CG_EVENT_FLAG_MASK_CONTROL | K_CG_EVENT_FLAG_MASK_SHIFT,
         CopyShortcut::CtrlC | CopyShortcut::CtrlInsert => K_CG_EVENT_FLAG_MASK_COMMAND,
     };
-    let down = unsafe { CGEventCreateKeyboardEvent(ptr::null(), K_VK_ANSI_C, true) };
-    let up = unsafe { CGEventCreateKeyboardEvent(ptr::null(), K_VK_ANSI_C, false) };
+    // Use a private event source so physically held modifiers (e.g. Shift+click or
+    // freshly-released hotkey chords) never leak into our synthetic Cmd+C.
+    let src = CfGuard::new(unsafe { CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_PRIVATE) });
+    let src_ptr = src.as_ref().map_or(ptr::null(), |s| s.as_ptr());
+    let down = unsafe { CGEventCreateKeyboardEvent(src_ptr, K_VK_ANSI_C, true) };
+    let up = unsafe { CGEventCreateKeyboardEvent(src_ptr, K_VK_ANSI_C, false) };
     if let (Some(d), Some(u)) = (CfGuard::new(down), CfGuard::new(up)) {
         unsafe {
             CGEventSetFlags(d.as_ptr().cast_mut(), flags);

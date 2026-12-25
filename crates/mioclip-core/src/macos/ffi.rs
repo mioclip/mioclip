@@ -96,6 +96,7 @@ pub const K_CG_SESSION_EVENT_TAP: CGEventTapLocation = 1;
 pub const K_CG_HID_EVENT_TAP: CGEventTapLocation = 0;
 pub const K_CG_HEAD_INSERT_EVENT_TAP: CGEventTapPlacement = 0;
 pub const K_CG_EVENT_TAP_OPTION_LISTEN_ONLY: CGEventTapOptions = 1;
+pub const K_CG_EVENT_SOURCE_STATE_PRIVATE: CGEventSourceStateID = -1;
 pub const K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION_STATE: CGEventSourceStateID = 0;
 
 pub const K_CG_EVENT_LEFT_MOUSE_DOWN: CGEventType = 1;
@@ -183,6 +184,8 @@ unsafe extern "C" {
 
     pub fn CFGetTypeID(cf: CFTypeRef) -> CFTypeID;
     pub fn CFStringGetTypeID() -> CFTypeID;
+    pub fn CFURLGetTypeID() -> CFTypeID;
+    pub fn CFURLGetString(an_url: CFTypeRef) -> CFStringRef;
     pub fn CFArrayGetTypeID() -> CFTypeID;
     pub fn CFNumberGetTypeID() -> CFTypeID;
     pub fn CFDictionaryGetTypeID() -> CFTypeID;
@@ -219,6 +222,7 @@ unsafe extern "C" {
     pub fn CGEventGetIntegerValueField(event: CGEventRef, field: CGEventField) -> i64;
     pub fn CGEventSetIntegerValueField(event: CGEventRef, field: CGEventField, value: i64);
     pub fn CGEventCreate(source: CGEventSourceRef) -> CGEventRef;
+    pub fn CGEventSourceCreate(state_id: CGEventSourceStateID) -> CGEventSourceRef;
     pub fn CGEventCreateKeyboardEvent(
         source: CGEventSourceRef,
         virtual_key: CGKeyCode,
@@ -237,6 +241,11 @@ unsafe extern "C" {
         option: CGWindowListOption,
         relative_to_window: CGWindowID,
     ) -> CFArrayRef;
+}
+
+#[link(name = "Carbon", kind = "framework")]
+unsafe extern "C" {
+    pub fn IsSecureEventInputEnabled() -> bool;
 }
 
 #[link(name = "ApplicationServices", kind = "framework")]
@@ -350,6 +359,23 @@ pub fn cf_to_string(ptr: CFTypeRef) -> Option<String> {
         let cstr = CStr::from_ptr(buf.as_ptr().cast::<c_char>());
         Some(cstr.to_string_lossy().into_owned())
     }
+}
+
+pub fn cf_to_url_string(ptr: CFTypeRef) -> Option<String> {
+    if ptr.is_null() {
+        return None;
+    }
+    unsafe {
+        let tid = CFGetTypeID(ptr);
+        if tid == CFStringGetTypeID() {
+            return cf_to_string(ptr);
+        }
+        if tid == CFURLGetTypeID() {
+            let s = CFURLGetString(ptr);
+            return cf_to_string(s);
+        }
+    }
+    None
 }
 
 pub fn cf_to_string_or_number(ptr: CFTypeRef) -> Option<String> {

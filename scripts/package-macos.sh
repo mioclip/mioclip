@@ -152,6 +152,7 @@ plist_data = {
     "LSMinimumSystemVersion": "13.0",
     "NSHighResolutionCapable": True,
     "NSSupportsAutomaticGraphicsSwitching": True,
+    "NSAppleEventsUsageDescription": "MioClip uses automation to interact with browsers and run AppleScript extensions.",
     "CFBundleLocalizations": ["en", "zh"],
     "CFBundleURLTypes": [
         {

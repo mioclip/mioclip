@@ -152,7 +152,13 @@ pub(super) fn build_open_detached_bubble(
                     let target_work_area = crate::backend::screens::ScreenLayout::current()
                         .work_area_for_logical_point((saved.x, saved.y))
                         .or(res.work_area);
-                    #[cfg(not(windows))]
+                    #[cfg(target_os = "macos")]
+                    let target_work_area = mioclip_core::win::monitor_work_area(
+                        (saved.x.round() as i32, saved.y.round() as i32),
+                        1.0,
+                    )
+                    .or(res.work_area);
+                    #[cfg(not(any(windows, target_os = "macos")))]
                     let target_work_area = res.work_area;
                     (wx, wy) = clamp_bubble_origin(
                         (saved.x - BAR_PAD_X).round(),
@@ -194,6 +200,10 @@ pub(super) fn build_open_detached_bubble(
                 pin_attrs.focusable = Some(true);
                 pin_attrs.movable = Some(res.window.movable.unwrap_or(true));
                 pin_attrs.resizable = Some(is_resizable);
+                #[cfg(target_os = "macos")]
+                {
+                    pin_attrs.workspaces = Some(nsh_core::desktop::Workspaces::All);
+                }
                 if is_resizable {
                     let min_w = (res.window.min_width.unwrap_or(300) as f32 * cur_ui_scale).round()
                         + BAR_PAD_X * 2.0;

@@ -852,7 +852,21 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
         }
         if silent_launch {
             let sub_text = if shortcut_enabled && !hotkey.is_empty() {
-                format!("{} {}", t("划词即刻弹出，或按"), hotkey)
+                #[cfg(target_os = "macos")]
+                let display_hotkey = hotkey
+                    .split('+')
+                    .map(|part| match part.trim() {
+                        "Win" | "Cmd" | "Command" => "⌘",
+                        "Alt" | "Opt" | "Option" => "⌥",
+                        "Ctrl" | "Control" => "⌃",
+                        "Shift" => "⇧",
+                        other => other,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("+");
+                #[cfg(not(target_os = "macos"))]
+                let display_hotkey = hotkey.clone();
+                format!("{} {}", t("划词即刻弹出，或按"), display_hotkey)
             } else if auto_on {
                 t("选中文本即刻弹出工具条").to_owned()
             } else if hold_on {

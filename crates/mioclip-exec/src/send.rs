@@ -218,7 +218,6 @@ mod imp {
 #[cfg(target_os = "macos")]
 mod imp {
     use std::ffi::{c_long, c_void};
-    use std::ptr;
     use std::thread::sleep;
 
     use mioclip_ext::keycombo::{Chord, Key, KeyStep, Modifiers};
@@ -232,6 +231,7 @@ mod imp {
     type CGKeyCode = u16;
 
     const K_CG_HID_EVENT_TAP: CGEventTapLocation = 0;
+    const K_CG_EVENT_SOURCE_STATE_PRIVATE: CGEventSourceStateID = -1;
     const K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION_STATE: CGEventSourceStateID = 0;
     const K_CG_EVENT_FLAG_MASK_SHIFT: CGEventFlags = 0x0002_0000;
     const K_CG_EVENT_FLAG_MASK_CONTROL: CGEventFlags = 0x0004_0000;
@@ -247,6 +247,7 @@ mod imp {
 
     #[link(name = "CoreGraphics", kind = "framework")]
     unsafe extern "C" {
+        fn CGEventSourceCreate(state_id: CGEventSourceStateID) -> CGEventSourceRef;
         fn CGEventSourceFlagsState(state_id: CGEventSourceStateID) -> CGEventFlags;
         fn CGEventCreateKeyboardEvent(
             source: CGEventSourceRef,
@@ -307,8 +308,13 @@ mod imp {
     }
 
     fn post_key(keycode: CGKeyCode, flags: CGEventFlags, unicode: Option<&[u16]>) -> bool {
-        let down = unsafe { CGEventCreateKeyboardEvent(ptr::null(), keycode, true) };
-        let up = unsafe { CGEventCreateKeyboardEvent(ptr::null(), keycode, false) };
+        // Use a private event source so physically held modifiers never leak into synthetic keys.
+        let src = unsafe { CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_PRIVATE) };
+        let down = unsafe { CGEventCreateKeyboardEvent(src, keycode, true) };
+        let up = unsafe { CGEventCreateKeyboardEvent(src, keycode, false) };
+        if !src.is_null() {
+            unsafe { CFRelease(src) };
+        }
         if down.is_null() || up.is_null() {
             if !down.is_null() {
                 unsafe { CFRelease(down) };
@@ -336,6 +342,7 @@ mod imp {
                 CGEventKeyboardSetUnicodeString(up, u.len() as c_long, u.as_ptr());
             }
             CGEventPost(K_CG_HID_EVENT_TAP, down);
+            sleep(std::time::Duration::from_millis(5));
             CGEventPost(K_CG_HID_EVENT_TAP, up);
             CFRelease(down);
             CFRelease(up);

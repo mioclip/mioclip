@@ -658,6 +658,11 @@ pub fn write_text(text: &str) -> bool {
     wl_copy(None, text.as_bytes())
 }
 
+/// Put transient plain text on the clipboard (delegates to [`write_text`] on Linux).
+pub fn write_transient_text(text: &str) -> bool {
+    write_text(text)
+}
+
 pub fn write_image(_rgba: &[u8], _width: u32, _height: u32, png_bytes: Option<&[u8]>) -> bool {
     let Some(png) = png_bytes.filter(|b| !b.is_empty()) else {
         return false;

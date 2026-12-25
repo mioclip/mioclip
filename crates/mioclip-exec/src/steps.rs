@@ -232,7 +232,7 @@ fn paste_text(text: &str, restore_pasteboard: bool, inv: &Invocation<'_>) -> Res
     // Read-only; `write` below is what clears the clipboard before putting the
     // result on it.
     let backup = ClipboardBackup::snapshot();
-    write(text)?;
+    write_transient(text)?;
     press_paste(inv);
     sleep(paste_settle_delay(inv));
     if let Some(backup) = backup {
@@ -246,6 +246,14 @@ fn paste_text(text: &str, restore_pasteboard: bool, inv: &Invocation<'_>) -> Res
 
 fn write(text: &str) -> Result<(), ExecError> {
     if clipboard::write_text(text) {
+        Ok(())
+    } else {
+        Err(ExecError::ClipboardWrite)
+    }
+}
+
+fn write_transient(text: &str) -> Result<(), ExecError> {
+    if clipboard::write_transient_text(text) {
         Ok(())
     } else {
         Err(ExecError::ClipboardWrite)

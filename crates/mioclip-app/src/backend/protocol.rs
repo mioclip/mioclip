@@ -96,9 +96,9 @@ pub fn take_initial_links() -> Vec<String> {
                 return Some(trimmed);
             }
             let lower = trimmed.to_ascii_lowercase();
-            let supported_ext = lower
-                .rsplit_once('.')
-                .is_some_and(|(_, ext)| matches!(ext, "mioclipextz" | "popclipextz" | "json"));
+            let supported_ext = lower.rsplit_once('.').is_some_and(|(_, ext)| {
+                matches!(ext, "mioclipextz" | "popclipextz" | "miocliprules" | "json")
+            });
             supported_ext.then_some(trimmed)
         })
         .collect()

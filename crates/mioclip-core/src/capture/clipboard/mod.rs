@@ -34,6 +34,7 @@ mod session;
 pub use backup::ClipboardBackup;
 pub use session::{
     extract_cf_html_fragment, read_html, read_text, write_file_drop, write_image, write_text,
+    write_transient_text,
 };
 pub(crate) use session::{holder_name, holder_window, note_slow_holder};
 

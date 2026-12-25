@@ -247,7 +247,16 @@ where
                 .gap_1()
                 .child(choice(
                     Some(IconName::Folder),
-                    move || SharedString::from(tr("选择 .exe 文件…", "Choose .exe…")),
+                    move || {
+                        #[cfg(target_os = "macos")]
+                        {
+                            SharedString::from(tr("选择应用…", "Choose app…"))
+                        }
+                        #[cfg(not(target_os = "macos"))]
+                        {
+                            SharedString::from(tr("选择 .exe 文件…", "Choose .exe…"))
+                        }
+                    },
                     false,
                     false,
                     move || {
@@ -255,15 +264,54 @@ where
                         let add = add_from_browse.clone();
                         owner.run(|| {
                             spawn(async move {
+                                #[cfg(target_os = "macos")]
+                                let picked = b.pick_file_path("[\"app\"]".to_owned()).await;
+                                #[cfg(not(target_os = "macos"))]
                                 let picked = b.pick_file_path("[\"exe\"]".to_owned()).await;
                                 let trimmed = picked.trim();
                                 if trimmed.is_empty() {
                                     return;
                                 }
-                                if !trimmed.to_ascii_lowercase().ends_with(".exe") {
-                                    return;
+                                #[cfg(target_os = "macos")]
+                                {
+                                    let path = std::path::Path::new(trimmed);
+                                    let extracted = if path
+                                        .extension()
+                                        .and_then(|e| e.to_str())
+                                        .is_some_and(|e| e.eq_ignore_ascii_case("app"))
+                                    {
+                                        std::process::Command::new("defaults")
+                                            .args([
+                                                "read",
+                                                &path.join("Contents/Info.plist").to_string_lossy(),
+                                                "CFBundleExecutable",
+                                            ])
+                                            .output()
+                                            .ok()
+                                            .filter(|o| o.status.success())
+                                            .map(|o| {
+                                                String::from_utf8_lossy(&o.stdout).trim().to_owned()
+                                            })
+                                            .filter(|s| !s.is_empty())
+                                            .or_else(|| {
+                                                path.file_stem()
+                                                    .and_then(|s| s.to_str())
+                                                    .map(str::to_owned)
+                                            })
+                                    } else {
+                                        path.file_name().and_then(|s| s.to_str()).map(str::to_owned)
+                                    };
+                                    if let Some(name) = extracted.filter(|s| !s.is_empty()) {
+                                        add(name.to_ascii_lowercase());
+                                    }
                                 }
-                                add(trimmed.to_owned());
+                                #[cfg(not(target_os = "macos"))]
+                                {
+                                    if !trimmed.to_ascii_lowercase().ends_with(".exe") {
+                                        return;
+                                    }
+                                    add(trimmed.to_owned());
+                                }
                             });
                         });
                     },

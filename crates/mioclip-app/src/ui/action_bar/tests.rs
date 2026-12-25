@@ -390,3 +390,50 @@ fn overflow_collapse_count_width_and_action_lookup() {
     assert!(menu_bar_width_for(&last.submenu, m) <= 220.0);
     assert!(last.submenu.last().unwrap().id == u32::MAX);
 }
+
+#[test]
+fn main_pill_clamps_horizontally_within_work_area() {
+    let mk_offer = |title: &str, icon: &str| ActionOffer {
+        title: title.into(),
+        icon: Some(icon.into()),
+        separator: false,
+        deferred_wait: false,
+        has_submenu: false,
+        primary_action: false,
+        submenu: Vec::new(),
+    };
+    let labels = vec![
+        mk_offer("Copy", "copy"),
+        mk_offer("Search", "search"),
+        mk_offer("Cut", "scissors"),
+        mk_offer("Paste", "clipboard"),
+        mk_offer("Translate", "languages"),
+        mk_offer("More", "dots"),
+    ];
+    let left_edge = ActionBarState {
+        x: 10.0,
+        y: 200.0,
+        rev: 1,
+        place: BarPlace::Below,
+        labels: labels.clone(),
+        work_area: Some([0.0, 25.0, 1280.0, 720.0]),
+    };
+    let lo_left = compute_overlay_layout(&left_edge, &[]);
+    assert!(
+        lo_left.win_x + lo_left.pill_x >= SCREEN_MARGIN,
+        "pill clipped left: {}",
+        lo_left.win_x + lo_left.pill_x
+    );
+
+    let right_edge = ActionBarState {
+        x: 1270.0,
+        ..left_edge
+    };
+    let lo_right = compute_overlay_layout(&right_edge, &[]);
+    assert!(
+        lo_right.win_x + lo_right.pill_x + lo_right.pill_w <= 1280.0 - SCREEN_MARGIN,
+        "pill clipped right: {} + {}",
+        lo_right.win_x + lo_right.pill_x,
+        lo_right.pill_w
+    );
+}

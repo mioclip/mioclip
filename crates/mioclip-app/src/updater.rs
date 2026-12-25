@@ -151,12 +151,24 @@ pub struct NshUpdaterDriver {
     pending: Arc<Mutex<PendingInstall>>,
 }
 
+fn installation_root_for_exe(exe: &std::path::Path, is_macos: bool) -> Option<&std::path::Path> {
+    if is_macos {
+        let bundle = exe.parent()?.parent()?.parent()?;
+        bundle
+            .extension()
+            .is_some_and(|e| e == "app")
+            .then_some(bundle)
+    } else {
+        exe.parent()
+    }
+}
+
 fn standalone_installation() -> Option<Installation> {
     if cfg!(debug_assertions) {
         return None;
     }
     let exe = std::env::current_exe().ok()?;
-    let root = exe.parent()?;
+    let root = installation_root_for_exe(&exe, cfg!(target_os = "macos"))?;
     Installation::directory(root, &exe)
 }
 
@@ -1129,5 +1141,25 @@ mod tests {
                 assert_eq!(u.progress.get_untracked(), UpdateProgress::default());
             });
         });
+    }
+
+    #[test]
+    fn installation_root_resolves_macos_app_bundle() {
+        use std::path::Path;
+        assert_eq!(
+            installation_root_for_exe(
+                Path::new("/Applications/MioClip.app/Contents/MacOS/MioClip"),
+                true
+            ),
+            Some(Path::new("/Applications/MioClip.app"))
+        );
+        assert_eq!(
+            installation_root_for_exe(Path::new("/usr/local/bin/MioClip"), true),
+            None
+        );
+        assert_eq!(
+            installation_root_for_exe(Path::new("/opt/mioclip/MioClip"), false),
+            Some(Path::new("/opt/mioclip"))
+        );
     }
 }

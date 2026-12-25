@@ -255,6 +255,11 @@ pub fn write_text(text: &str) -> bool {
     true
 }
 
+/// Put transient plain text on the clipboard (delegates to [`write_text`] on Windows).
+pub fn write_transient_text(text: &str) -> bool {
+    write_text(text)
+}
+
 /// Builds a Windows `CF_DIB` payload (`BITMAPINFOHEADER` + bottom-up BGRA pixels)
 /// alpha-composited onto `#FFFFFF` so transparent images paste cleanly everywhere.
 pub(crate) fn build_cf_dib(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {

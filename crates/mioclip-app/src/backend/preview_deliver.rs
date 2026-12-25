@@ -591,6 +591,9 @@ pub(super) fn deliver(event: Message) {
     m.buttons = top_buttons;
     m.button_roots = button_roots;
     m.source = s.hwnd;
+    if s.hwnd != 0 {
+        m.last_source = s.hwnd;
+    }
     mioclip_core::hook::MouseHook::set_bar_active(true);
     m.stats.record_popup(trigger, stats::LocalNow::now());
     tracing::debug!(

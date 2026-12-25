@@ -420,6 +420,10 @@ fn macos_choose_file_script_filters_safely() {
         super::macos_choose_file_script(r#"["png", "bad\"inject"]"#),
         r#"POSIX path of (choose file of type {"png"})"#
     );
+    assert_eq!(
+        super::macos_choose_file_script(r#"["app"]"#),
+        r#"POSIX path of (choose file of type {"com.apple.application-bundle"} default location (POSIX file "/Applications"))"#
+    );
 }
 
 #[test]

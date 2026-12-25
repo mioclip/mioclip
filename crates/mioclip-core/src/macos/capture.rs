@@ -16,8 +16,8 @@ use crate::macos::ffi::{
     AXUIElementCreateSystemWide, AXUIElementIsAttributeSettable, AXValueCreate, AXValueGetValue,
     CFArrayGetCount, CFArrayGetTypeID, CFArrayGetValueAtIndex, CFGetTypeID, CFRange, CFRetain,
     CFStringCreateWithSubstring, CFStringGetLength, CFStringGetTypeID, CFTypeRef, CGRect, CfGuard,
-    K_AX_ERROR_SUCCESS, K_AX_VALUE_CFRANGE_TYPE, K_AX_VALUE_CGRECT_TYPE, ax_copy_attr,
-    ax_copy_string, cf_string, cf_to_string, cf_to_string_or_number,
+    IsSecureEventInputEnabled, K_AX_ERROR_SUCCESS, K_AX_VALUE_CFRANGE_TYPE, K_AX_VALUE_CGRECT_TYPE,
+    ax_copy_attr, ax_copy_bool, ax_copy_string, cf_string, cf_to_string, cf_to_string_or_number,
 };
 use crate::manifest::CompiledRules;
 use crate::types::{CaptureMethod, Point, PosLevel, Selection};
@@ -107,16 +107,28 @@ impl Engine {
         };
 
         let pid = hwnd.0 as i32;
+        if unsafe { IsSecureEventInputEnabled() } {
+            tracing::debug!(
+                process = %process,
+                "capture skipped: macOS Secure Event Input is enabled"
+            );
+            return None;
+        }
+        if let Some(focused) = ax_focused_element(pid)
+            && ax_is_secure_element(focused.as_ptr().cast_mut())
+        {
+            tracing::debug!(
+                process = %process,
+                "capture skipped: focused element is AXSecureTextField"
+            );
+            return None;
+        }
         if trigger.kind == TriggerKind::Hold {
             let is_editable = match profile.editable {
                 crate::manifest::EditablePolicy::Never => false,
                 crate::manifest::EditablePolicy::Always => true,
-                _ => {
-                    ax_focused_element(pid)
-                        .map(|el| ax_element_is_editable(el.as_ptr().cast_mut()))
-                        .unwrap_or(false)
-                        || win::edit_menu_enabled(pid, win::EditMenuItem::Paste) == Some(true)
-                }
+                _ => ax_focused_element(pid)
+                    .is_some_and(|el| ax_element_is_editable(el.as_ptr().cast_mut())),
             };
             if !is_editable {
                 tracing::debug!(
@@ -254,12 +266,10 @@ impl Engine {
         let is_editable = match profile.editable {
             crate::manifest::EditablePolicy::Never => false,
             crate::manifest::EditablePolicy::Always => true,
-            _ => {
-                ax_focused_element(pid)
-                    .map(|el| ax_element_is_editable(el.as_ptr().cast_mut()))
-                    .unwrap_or(false)
-                    || win::edit_menu_enabled(pid, win::EditMenuItem::Paste) == Some(true)
-            }
+            _ => match ax_focused_element(pid) {
+                Some(el) => ax_element_is_editable(el.as_ptr().cast_mut()),
+                None => win::edit_menu_enabled(pid, win::EditMenuItem::Cut) == Some(true),
+            },
         };
 
         Some(Selection {
@@ -423,21 +433,68 @@ fn ax_find_selected_text(focused: &CfGuard) -> Option<(CfGuard, String)> {
     None
 }
 
-fn ax_element_is_editable(el: *mut std::ffi::c_void) -> bool {
-    if let Some(role) = ax_copy_string(el, "AXRole")
-        && matches!(
-            role.as_str(),
-            "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField"
-        )
-    {
-        return true;
+fn ax_is_secure_element(el: *mut std::ffi::c_void) -> bool {
+    let mut current = CfGuard::new(unsafe { CFRetain(el) });
+    for _ in 0..3 {
+        let Some(cur) = current else {
+            return false;
+        };
+        if ax_copy_string(cur.as_ptr().cast_mut(), "AXSubrole").as_deref()
+            == Some("AXSecureTextField")
+        {
+            return true;
+        }
+        current = ax_copy_attr(cur.as_ptr().cast_mut(), "AXParent");
     }
-    let Some(attr) = cf_string("AXValue") else {
+    false
+}
+
+fn ax_element_is_editable(el: *mut std::ffi::c_void) -> bool {
+    let Some(value_attr) = cf_string("AXValue") else {
         return false;
     };
-    let mut settable = false;
-    let err = unsafe { AXUIElementIsAttributeSettable(el, attr.as_ptr(), &mut settable) };
-    err == K_AX_ERROR_SUCCESS && settable
+    let mut current = CfGuard::new(unsafe { CFRetain(el) });
+    for depth in 0..3 {
+        let Some(cur) = current else {
+            return false;
+        };
+        let ptr = cur.as_ptr().cast_mut();
+        let role = ax_copy_string(ptr, "AXRole");
+        if depth > 0
+            && matches!(
+                role.as_deref(),
+                Some("AXWindow" | "AXApplication" | "AXScrollArea")
+            )
+        {
+            return false;
+        }
+        if let Some(editable) = ax_copy_bool(ptr, "AXEditable") {
+            return editable;
+        }
+        let mut settable = false;
+        let err =
+            unsafe { AXUIElementIsAttributeSettable(ptr, value_attr.as_ptr(), &mut settable) };
+        if err == K_AX_ERROR_SUCCESS {
+            if settable {
+                return true;
+            }
+            if depth == 0
+                && !matches!(
+                    role.as_deref(),
+                    Some("AXStaticText" | "AXGroup" | "AXWebArea")
+                )
+            {
+                return false;
+            }
+        } else if depth == 0 && matches!(role.as_deref(), Some("AXComboBox" | "AXSearchField")) {
+            return true;
+        }
+        if matches!(role.as_deref(), Some("AXWebArea")) {
+            return false;
+        }
+        current = ax_copy_attr(ptr, "AXParent");
+    }
+    false
 }
 
 fn ax_bounds_for(el: *mut std::ffi::c_void, range_attr: &str, bounds_attr: &str) -> Option<CGRect> {
@@ -774,6 +831,9 @@ fn capture_via_ax(
     let focused_guard = ax_focused_element(pid)?;
     let (matched_guard, raw) = ax_find_selected_text(&focused_guard)?;
     let el = matched_guard.as_ptr().cast_mut();
+    if ax_is_secure_element(el) {
+        return None;
+    }
     let cleaned = text::clean(&raw);
     if !text::is_meaningful(&cleaned) {
         return None;
@@ -782,9 +842,7 @@ fn capture_via_ax(
         crate::manifest::EditablePolicy::Never => false,
         crate::manifest::EditablePolicy::Always => true,
         _ => {
-            ax_element_is_editable(el)
-                || ax_element_is_editable(focused_guard.as_ptr().cast_mut())
-                || win::edit_menu_enabled(pid, win::EditMenuItem::Paste) == Some(true)
+            ax_element_is_editable(el) || ax_element_is_editable(focused_guard.as_ptr().cast_mut())
         }
     };
     let (pos_level, start_top, start_bottom, end_top, end_bottom) = if let Some((st, sb, et, eb)) =

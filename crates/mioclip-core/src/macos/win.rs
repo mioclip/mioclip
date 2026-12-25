@@ -19,9 +19,9 @@ use crate::macos::ffi::{
     CGEventGetLocation, CGPoint, CGWindowListCopyWindowInfo, CfGuard, K_AX_ERROR_SUCCESS,
     K_CG_NULL_WINDOW_ID, K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS,
     K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY, ax_copy_attr, ax_copy_bool, ax_copy_i32, ax_copy_rect,
-    ax_copy_string, cf_dict_f64, cf_dict_i32, cf_string, kAXTrustedCheckOptionPrompt,
-    kCFBooleanTrue, kCFTypeDictionaryKeyCallBacks, kCFTypeDictionaryValueCallBacks, ns_string,
-    ns_to_string,
+    ax_copy_string, cf_dict_f64, cf_dict_i32, cf_string, cf_to_url_string,
+    kAXTrustedCheckOptionPrompt, kCFBooleanTrue, kCFTypeDictionaryKeyCallBacks,
+    kCFTypeDictionaryValueCallBacks, ns_string, ns_to_string,
 };
 use crate::types::{Point, Rect};
 
@@ -446,20 +446,64 @@ pub fn active_browser_url_with(
     if pid <= 0 || !accessibility_trusted() {
         return None;
     }
-    let doc_from_el = |el: *mut std::ffi::c_void| -> Option<String> {
-        let doc = ax_copy_string(el, "AXDocument")?;
-        let trimmed = doc.trim();
-        (trimmed.starts_with("http://") || trimmed.starts_with("https://"))
-            .then(|| trimmed.to_string())
+    let url_from_el = |el: *mut std::ffi::c_void| -> Option<String> {
+        for attr in ["AXURL", "AXDocument"] {
+            let Some(val) = ax_copy_attr(el, attr) else {
+                continue;
+            };
+            let Some(raw) = cf_to_url_string(val.as_ptr()) else {
+                continue;
+            };
+            let trimmed = raw.trim();
+            if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+                return Some(trimmed.to_string());
+            }
+        }
+        None
     };
     if let Some(win_el) = ax_focused_window(pid)
-        && let Some(url) = doc_from_el(win_el.as_ptr().cast_mut())
+        && let Some(url) = url_from_el(win_el.as_ptr().cast_mut())
     {
         return Some(url);
     }
     let app_el = CfGuard::new(unsafe { AXUIElementCreateApplication(pid) })?;
     let focused = ax_copy_attr(app_el.as_ptr().cast_mut(), "AXFocusedUIElement")?;
-    doc_from_el(focused.as_ptr().cast_mut())
+    if let Some(url) = url_from_el(focused.as_ptr().cast_mut()) {
+        return Some(url);
+    }
+    // Walk up ancestors to reach `AXWebArea` in Safari, Chrome, Edge, Arc, and Firefox.
+    let mut current = focused;
+    for _ in 0..12 {
+        let Some(parent) = ax_copy_attr(current.as_ptr().cast_mut(), "AXParent") else {
+            break;
+        };
+        if let Some(url) = url_from_el(parent.as_ptr().cast_mut()) {
+            return Some(url);
+        }
+        current = parent;
+    }
+    None
+}
+
+/// Brings the macOS application owning `hwnd` (PID) back to the foreground.
+pub fn activate_window(hwnd: NativeWindow) -> bool {
+    let pid = hwnd.0 as i32;
+    if pid <= 0 {
+        return false;
+    }
+    autoreleasepool(|_| {
+        let Some(cls) = AnyClass::get(c"NSRunningApplication") else {
+            return false;
+        };
+        let app: *mut AnyObject =
+            unsafe { msg_send![cls, runningApplicationWithProcessIdentifier: pid] };
+        if app.is_null() {
+            return false;
+        }
+        // NSApplicationActivateIgnoringOtherApps = 1 << 1
+        let ok: objc2::runtime::Bool = unsafe { msg_send![app, activateWithOptions: 2usize] };
+        ok.as_bool()
+    })
 }
 
 fn woken_map() -> &'static Mutex<HashMap<i32, Instant>> {

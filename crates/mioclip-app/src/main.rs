@@ -12,6 +12,7 @@ fn main() -> impl std::process::Termination {
 
     let root = Root::of::<mioclip_app::App>()
         .app_id("com.unifan.mioclip")
+        .url_schemes(["mioclip", "file"])
         .capabilities(mioclip_app::app_capabilities());
 
     run_app(
@@ -61,6 +62,7 @@ fn main() -> impl std::process::Termination {
 
     let root = Root::of::<mioclip_app::App>()
         .app_id("com.unifan.mioclip")
+        .url_schemes(["mioclip", "file"])
         .capabilities(mioclip_app::app_capabilities());
 
     run_app(
@@ -90,6 +92,7 @@ fn main() -> impl std::process::Termination {
 
     let root = Root::of::<mioclip_app::App>()
         .app_id("com.unifan.mioclip")
+        .url_schemes(["mioclip", "file"])
         .capabilities(mioclip_app::app_capabilities());
 
     run_app(
