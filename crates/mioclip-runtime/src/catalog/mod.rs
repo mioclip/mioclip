@@ -897,11 +897,20 @@ pub fn allowed_with_rules(
     true
 }
 
+const POPULATE_MODULE_TIMEOUT_MS: u64 = 120;
+
+#[derive(Default)]
+struct PopulateCache {
+    markdown: Option<Option<String>>,
+    input_json: Option<String>,
+}
+
 fn populate_module_buttons(
     selection: &Selection,
     offer: &Offer,
     source: &mioclip_ext::ScriptSource,
     global_options: &HashMap<String, String>,
+    cache: &mut PopulateCache,
 ) -> Vec<LiveButton> {
     let base_opts = if !offer.options.is_empty() {
         &*offer.options
@@ -914,10 +923,15 @@ fn populate_module_buttons(
         .filter(|(k, _)| !offer.secret_options.contains(*k))
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
-    let md = selection
-        .html
-        .as_deref()
-        .map(mioclip_core::html_to_markdown);
+    let md = cache
+        .markdown
+        .get_or_insert_with(|| {
+            selection
+                .html
+                .as_deref()
+                .map(mioclip_core::html_to_markdown)
+        })
+        .as_deref();
     let app_name = selection
         .process
         .strip_suffix(".exe")
@@ -926,7 +940,7 @@ fn populate_module_buttons(
         full_text: &selection.text,
         matched: &selection.text,
         html: selection.html.as_deref(),
-        markdown: md.as_deref(),
+        markdown: md,
         options: &non_secret_opts,
         boolean_options: Some(&offer.boolean_options),
         number_options: Some(&offer.number_options),
@@ -940,11 +954,15 @@ fn populate_module_buttons(
         paste_shortcut: Default::default(),
         paste_settle_ms: None,
     };
-    let populated = match mioclip_exec::module_rt::populate_module(
+    let input_json = cache
+        .input_json
+        .get_or_insert_with(|| mioclip_exec::module_rt::build_populate_input_json(&inv));
+    let populated = match mioclip_exec::module_rt::populate_module_with_input_json(
         source,
         offer.action.base.as_deref(),
         &inv,
-        50,
+        Some(input_json.as_str()),
+        POPULATE_MODULE_TIMEOUT_MS,
     ) {
         Ok(list) => list,
         Err(e) => {
@@ -995,6 +1013,7 @@ pub fn match_actions(
     options: &HashMap<String, String>,
 ) -> Vec<Option<LiveButton>> {
     let mut raw_entries: Vec<Option<LiveButton>> = Vec::new();
+    let mut populate_cache = PopulateCache::default();
 
     if selection.deferred {
         // When text capture is deferred (non-UIA apps like WeChat/Notepad++),
@@ -1007,7 +1026,8 @@ pub fn match_actions(
             } else if offer.extension_id.starts_with(FOLDER_ID_PREFIX)
                 && offer.folder_children.is_some()
             {
-                let children = match_offer_children(selection, offer, options);
+                let children =
+                    match_offer_children_with_cache(selection, offer, options, &mut populate_cache);
                 if children.iter().any(Option::is_some) {
                     raw_entries.push(Some(LiveButton {
                         target: crate::types::LiveAction::Top(index),
@@ -1041,7 +1061,12 @@ pub fn match_actions(
                     {
                         continue;
                     }
-                    let children = match_offer_children(selection, offer, options);
+                    let children = match_offer_children_with_cache(
+                        selection,
+                        offer,
+                        options,
+                        &mut populate_cache,
+                    );
                     if submenu_should_flatten(offer, options) {
                         raw_entries.extend(children);
                     } else if offer.action.auto_unwrap
@@ -1089,7 +1114,8 @@ pub fn match_actions(
             } else if offer.extension_id.starts_with(FOLDER_ID_PREFIX)
                 && offer.folder_children.is_some()
             {
-                let children = match_offer_children(selection, offer, options);
+                let children =
+                    match_offer_children_with_cache(selection, offer, options, &mut populate_cache);
                 if children.iter().any(Option::is_some) {
                     raw_entries.push(Some(LiveButton {
                         target: crate::types::LiveAction::Top(index),
@@ -1124,13 +1150,24 @@ pub fn match_actions(
                     continue;
                 };
                 if let mioclip_ext::runtime::CompiledKind::Module { source } = &offer.action.kind {
-                    for btn in populate_module_buttons(selection, offer, source, options) {
+                    for btn in populate_module_buttons(
+                        selection,
+                        offer,
+                        source,
+                        options,
+                        &mut populate_cache,
+                    ) {
                         raw_entries.push(Some(btn));
                     }
                     continue;
                 }
                 if is_extension_submenu(offer) {
-                    let children = match_offer_children(selection, offer, options);
+                    let children = match_offer_children_with_cache(
+                        selection,
+                        offer,
+                        options,
+                        &mut populate_cache,
+                    );
                     if submenu_should_flatten(offer, options) {
                         raw_entries.extend(children);
                         continue;
@@ -1187,6 +1224,16 @@ pub fn match_offer_children(
     parent_offer: &Offer,
     global_options: &HashMap<String, String>,
 ) -> Vec<Option<LiveButton>> {
+    let mut populate_cache = PopulateCache::default();
+    match_offer_children_with_cache(selection, parent_offer, global_options, &mut populate_cache)
+}
+
+fn match_offer_children_with_cache(
+    selection: &Selection,
+    parent_offer: &Offer,
+    global_options: &HashMap<String, String>,
+    populate_cache: &mut PopulateCache,
+) -> Vec<Option<LiveButton>> {
     if let Some(folder_offers) = &parent_offer.folder_children {
         let mut raw_out: Vec<Option<LiveButton>> = Vec::new();
         for child_offer in folder_offers {
@@ -1210,7 +1257,12 @@ pub fn match_offer_children(
                 let is_user_folder = child_offer.extension_id.starts_with(FOLDER_ID_PREFIX)
                     && child_offer.folder_children.is_some();
                 if is_user_folder {
-                    let nested = match_offer_children(selection, child_offer, global_options);
+                    let nested = match_offer_children_with_cache(
+                        selection,
+                        child_offer,
+                        global_options,
+                        populate_cache,
+                    );
                     if nested.iter().any(Option::is_some) {
                         raw_out.push(Some(LiveButton {
                             target: crate::types::LiveAction::Inline(Arc::new(child_offer.clone())),
@@ -1231,7 +1283,12 @@ pub fn match_offer_children(
                     {
                         continue;
                     }
-                    let nested = match_offer_children(selection, child_offer, global_options);
+                    let nested = match_offer_children_with_cache(
+                        selection,
+                        child_offer,
+                        global_options,
+                        populate_cache,
+                    );
                     if submenu_should_flatten(child_offer, global_options) {
                         raw_out.extend(nested);
                     } else if child_offer.action.auto_unwrap
@@ -1293,15 +1350,24 @@ pub fn match_offer_children(
                 if let mioclip_ext::runtime::CompiledKind::Module { source } =
                     &child_offer.action.kind
                 {
-                    for btn in
-                        populate_module_buttons(selection, child_offer, source, global_options)
-                    {
+                    for btn in populate_module_buttons(
+                        selection,
+                        child_offer,
+                        source,
+                        global_options,
+                        populate_cache,
+                    ) {
                         raw_out.push(Some(btn));
                     }
                     continue;
                 }
                 if is_extension_submenu(child_offer) {
-                    let nested = match_offer_children(selection, child_offer, global_options);
+                    let nested = match_offer_children_with_cache(
+                        selection,
+                        child_offer,
+                        global_options,
+                        populate_cache,
+                    );
                     if submenu_should_flatten(child_offer, global_options) {
                         raw_out.extend(nested);
                         continue;
@@ -1316,7 +1382,12 @@ pub fn match_offer_children(
                         continue;
                     }
                 } else if child_offer.folder_children.is_some() {
-                    let nested = match_offer_children(selection, child_offer, global_options);
+                    let nested = match_offer_children_with_cache(
+                        selection,
+                        child_offer,
+                        global_options,
+                        populate_cache,
+                    );
                     if !nested.iter().any(Option::is_some) {
                         continue;
                     }

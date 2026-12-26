@@ -1376,3 +1376,78 @@ fn extension_app_filter_persists_to_disk_and_prunes_cleanly() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn multiple_dynamic_modules_populate_cleanly_on_multiline_log_selection() {
+    let root = std::env::temp_dir().join(format!(
+        "mioclip-multi-mod-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(root.clone());
+
+    for (dir_name, id, title) in [
+        ("ModOne.mioclipext", "ext.mod.one", "One"),
+        ("ModTwo.mioclipext", "ext.mod.two", "Two"),
+    ] {
+        let pkg = root.join(dir_name);
+        std::fs::create_dir_all(&pkg).unwrap();
+        std::fs::write(
+            pkg.join("Config.yaml"),
+            format!(
+                "name: {title}\nidentifier: {id}\nmodule: module.js\nentitlements: [dynamic]\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            pkg.join("module.js"),
+            format!(
+                r#"
+exports.actions = (input) => {{
+  if (!input.data || !Array.isArray(input.data.urls) || input.data.urls.length !== 1) return [];
+  if (!Array.isArray(input.data.paths) || input.data.paths.length !== 0) return [];
+  return [{{ title: "{title}", code: () => popclip.showText("{title}") }}];
+}};
+"#
+            ),
+        )
+        .unwrap();
+    }
+
+    let scanned = mioclip_ext::registry::scan_directory(&root).unwrap();
+    assert_eq!(scanned.len(), 2);
+    let offers = compose(&scanned, &HashMap::new(), &HashMap::new());
+    assert_eq!(offers.len(), 2);
+
+    let mut lines = Vec::new();
+    for i in 0..25 {
+        lines.push(format!(
+            "2026-12-26T02:06:{:02}.123Z DEBUG mioclip_core::hook::gesture: sample line {i}",
+            i % 60
+        ));
+    }
+    lines.push("see https://example.com/logs for details".to_owned());
+    lines.push(r"\\nonexistent-server\share\debug.log".to_owned());
+
+    let mut sel = Selection::default();
+    sel.text = lines.join("\n");
+    let matched = match_actions(&sel, &offers, &HashMap::new());
+    let titles: Vec<String> = matched
+        .into_iter()
+        .flatten()
+        .filter_map(|btn| match btn.target {
+            crate::types::LiveAction::ModuleAction(t) => Some(t.title),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(titles, vec!["One", "Two"]);
+}

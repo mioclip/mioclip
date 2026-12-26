@@ -394,6 +394,7 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
             ctrl.cancel_exit();
             let existing = bar_win.try_with(|slot| slot.take()).flatten();
             let had_open = existing.is_some() || untracked(|| bar_open.try_get()).unwrap_or(false);
+            let had_result = untracked(|| result_state.try_get()).flatten().is_some();
             if let Some(wr) = existing {
                 wr.close();
             }
@@ -404,7 +405,11 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
             }
             let _ = result_state.try_set(None);
             let _ = bar_open.try_set(false);
-            if had_open {
+            // Only trim the working set after closing a heavy result card/bubble, not
+            // after closing the lightweight selection action bar: keeping the bar's
+            // small hot working set warm avoids 100-200ms page-fault stalls after idle
+            // while Main Window / Result Card closes still reclaim heavy UI pages.
+            if had_open && had_result {
                 trim_after_close();
             }
         })

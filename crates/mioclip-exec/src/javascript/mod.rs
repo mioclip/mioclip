@@ -167,6 +167,39 @@ fn current_platform() -> &'static str {
     }
 }
 
+fn is_plausible_local_path(expanded: &str) -> bool {
+    if expanded.is_empty()
+        || expanded.len() > 1024
+        || expanded.contains(['\r', '\n', '\0'])
+        || expanded.contains("://")
+        || expanded.starts_with(r"\\")
+        || expanded.starts_with("//")
+    {
+        return false;
+    }
+
+    #[cfg(windows)]
+    {
+        if expanded.contains(['<', '>', '"', '|', '?', '*']) {
+            return false;
+        }
+        let bytes = expanded.as_bytes();
+        let has_drive_prefix =
+            bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+        if let Some(colon_pos) = expanded.find(':')
+            && (!has_drive_prefix || colon_pos != 1 || expanded[2..].contains(':'))
+        {
+            return false;
+        }
+        expanded.contains('\\') || expanded.contains('/') || has_drive_prefix
+    }
+
+    #[cfg(not(windows))]
+    {
+        expanded.contains('/')
+    }
+}
+
 pub(crate) fn build_input_json(inv: &Invocation<'_>) -> serde_json::Value {
     let urls: Vec<String> = mioclip_ext::detect::find_urls(inv.full_text)
         .into_iter()
@@ -175,12 +208,12 @@ pub(crate) fn build_input_json(inv: &Invocation<'_>) -> serde_json::Value {
     let emails: Vec<&str> = mioclip_ext::detect::find_emails(inv.full_text);
     let mut paths: Vec<String> = Vec::new();
     let whole_exp = mioclip_ext::detect::expand_path(clean_path_candidate(inv.full_text));
-    if !whole_exp.trim().is_empty() && mioclip_ext::detect::path_exists(&whole_exp) {
+    if is_plausible_local_path(&whole_exp) && mioclip_ext::detect::path_exists(&whole_exp) {
         paths.push(whole_exp);
     } else if inv.full_text.contains('\n') {
         for line in inv.full_text.lines().take(20) {
             let exp = mioclip_ext::detect::expand_path(clean_path_candidate(line));
-            if !exp.trim().is_empty() && mioclip_ext::detect::path_exists(&exp) {
+            if is_plausible_local_path(&exp) && mioclip_ext::detect::path_exists(&exp) {
                 paths.push(exp);
             }
         }
@@ -573,4 +606,45 @@ pub(super) fn run_outcome(
             failure_status,
         })
     })
+}
+
+#[cfg(test)]
+mod path_probe_tests {
+    use super::is_plausible_local_path;
+
+    #[test]
+    fn rejects_prose_logs_urls_and_unc_paths() {
+        assert!(!is_plausible_local_path(""));
+        assert!(!is_plausible_local_path("   "));
+        assert!(!is_plausible_local_path("plain prose line"));
+        assert!(!is_plausible_local_path(
+            "2026-12-26T02:06:11.443Z DEBUG foo"
+        ));
+        assert!(!is_plausible_local_path("key: value"));
+        assert!(!is_plausible_local_path("https://example.com/a/b"));
+        assert!(!is_plausible_local_path(r"\\server\share\file.txt"));
+        assert!(!is_plausible_local_path("//server/share/file.txt"));
+        assert!(!is_plausible_local_path("line1\nline2"));
+        assert!(!is_plausible_local_path("bad\0path"));
+        assert!(!is_plausible_local_path(&"a/".repeat(600)));
+    }
+
+    #[test]
+    fn accepts_plausible_local_paths() {
+        #[cfg(windows)]
+        {
+            assert!(is_plausible_local_path(r"C:\Users\demo\file.txt"));
+            assert!(is_plausible_local_path("C:/Users/demo/file.txt"));
+            assert!(is_plausible_local_path(r"relative\sub\file.rs"));
+            assert!(is_plausible_local_path("relative/sub/file.rs"));
+            assert!(is_plausible_local_path("C:"));
+            assert!(!is_plausible_local_path(r"C:\bad<name>.txt"));
+            assert!(!is_plausible_local_path(r"C:\bad:stream"));
+        }
+        #[cfg(not(windows))]
+        {
+            assert!(is_plausible_local_path("/usr/local/bin"));
+            assert!(is_plausible_local_path("relative/sub/file.rs"));
+        }
+    }
 }

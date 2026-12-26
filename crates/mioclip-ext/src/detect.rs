@@ -422,7 +422,34 @@ fn collapse_dot_segments(path: &str) -> String {
 }
 
 fn is_candidate_path(expanded: &str) -> bool {
-    !expanded.is_empty() && expanded.len() <= 1024 && !expanded.contains(['\r', '\n'])
+    if expanded.is_empty()
+        || expanded.len() > 1024
+        || expanded.contains(['\r', '\n', '\0'])
+        || expanded.contains("://")
+    {
+        return false;
+    }
+
+    #[cfg(windows)]
+    {
+        if expanded.contains(['<', '>', '"', '|', '?', '*']) {
+            return false;
+        }
+        let bytes = expanded.as_bytes();
+        let has_drive_prefix =
+            bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+        if let Some(colon_pos) = expanded.find(':')
+            && (!has_drive_prefix || colon_pos != 1 || expanded[2..].contains(':'))
+        {
+            return false;
+        }
+        expanded.contains('\\') || expanded.contains('/') || has_drive_prefix
+    }
+
+    #[cfg(not(windows))]
+    {
+        expanded.contains('/')
+    }
 }
 
 /// Whether the text names a file or directory that exists right now.
@@ -773,5 +800,31 @@ mod tests {
             "$MIOCLIP_NO_SUCH_VAR_123/file"
         );
         unsafe { std::env::remove_var(&var) };
+    }
+
+    #[test]
+    fn is_candidate_path_filters_obvious_non_paths() {
+        assert!(!is_candidate_path(""));
+        assert!(!is_candidate_path("plain prose text"));
+        assert!(!is_candidate_path("2026-12-26T10:35:25Z DEBUG foo"));
+        assert!(!is_candidate_path("https://example.com/a/b"));
+        assert!(!is_candidate_path("line1\nline2"));
+        assert!(!is_candidate_path("bad\0path"));
+        assert!(!is_candidate_path(&"a/".repeat(600)));
+
+        #[cfg(windows)]
+        {
+            assert!(is_candidate_path(r"C:\Users\demo\file.txt"));
+            assert!(is_candidate_path(r"\\server\share\doc.txt"));
+            assert!(is_candidate_path("relative/sub/file.rs"));
+            assert!(is_candidate_path("C:"));
+            assert!(!is_candidate_path(r"C:\bad<name>.txt"));
+            assert!(!is_candidate_path(r"C:\bad:stream"));
+        }
+        #[cfg(not(windows))]
+        {
+            assert!(is_candidate_path("/usr/local/bin"));
+            assert!(is_candidate_path("relative/sub/file.rs"));
+        }
     }
 }

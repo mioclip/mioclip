@@ -303,6 +303,7 @@ pub(super) fn deliver(event: Message) {
         m.dismiss();
         return;
     };
+    let deliver_started = std::time::Instant::now();
     let trigger_ok = hotkey
         || if s.is_hold() {
             m.prefs.hold_trigger
@@ -320,7 +321,9 @@ pub(super) fn deliver(event: Message) {
         m.dismiss();
         return;
     }
+    let match_started = std::time::Instant::now();
     let matched_top: Vec<Option<LiveButton>> = catalog::match_actions(&s, &m.actions, &m.options);
+    let match_ms = match_started.elapsed().as_millis() as u64;
     enum TopMeta {
         Offer {
             offer: Box<Offer>,
@@ -608,6 +611,8 @@ pub(super) fn deliver(event: Message) {
         deferred = s.deferred,
         chars = s.text.chars().count(),
         buttons = m.buttons.len(),
+        match_ms,
+        deliver_ms = deliver_started.elapsed().as_millis() as u64,
         rev,
         "deliver showing bar"
     );

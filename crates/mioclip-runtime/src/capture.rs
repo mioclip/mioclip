@@ -230,8 +230,8 @@ fn run(shared: &Shared, sink: fn(Message)) {
         if shared.hotkey_requested.swap(false, Ordering::AcqRel)
             && let Some(selection) = capture_at_cursor(&engine)
         {
-            bar_shown_at = Some(mioclip_core::win::tick_count());
             sink(Message::Show(Box::new(selection), true));
+            bar_shown_at = Some(mioclip_core::win::tick_count());
         }
 
         // The long press lives on a dynamic deadline: only arm a bounded wait
@@ -245,8 +245,8 @@ fn run(shared: &Shared, sink: fn(Message)) {
             && mioclip_core::win::selection_allowed()
             && let Some(selection) = engine.capture(&trigger, false)
         {
-            bar_shown_at = Some(mioclip_core::win::tick_count());
             sink(Message::Show(Box::new(selection), false));
+            bar_shown_at = Some(mioclip_core::win::tick_count());
         }
 
         let hold_wait_ms = if shared.hold_trigger.load(Ordering::Acquire) {
@@ -304,13 +304,16 @@ fn run(shared: &Shared, sink: fn(Message)) {
                     );
                     continue;
                 }
+                let was_shown = bar_shown_at.is_some();
                 bar_shown_at = None;
-                tracing::debug!(
-                    kind = ?raw.kind,
-                    hwnd = raw.hwnd,
-                    happened_at,
-                    "capture dismissing bar from input event"
-                );
+                if was_shown {
+                    tracing::debug!(
+                        kind = ?raw.kind,
+                        hwnd = raw.hwnd,
+                        happened_at,
+                        "capture dismissing bar from input event"
+                    );
+                }
                 sink(Message::Dismiss);
             }
             Some(Event::Trigger(trigger)) => {
@@ -335,8 +338,12 @@ fn run(shared: &Shared, sink: fn(Message)) {
                     since_release_ms = win::tick_count().wrapping_sub(happened_at),
                     "capture finished"
                 );
-                // Stamped before the message is sent, so anything that happens
-                // from here on is genuinely later than the bar.
+                // Stamp after `sink(Message::Show)` completes, not before:
+                // `sink` runs `deliver()` synchronously (including
+                // `match_actions` / `populate_module`), so stamping beforehand
+                // lets any wheel/key/click arriving during `deliver()` pass
+                // `!stale(happened_at, bar_shown_at)` and immediately overwrite
+                // `Show` with `Dismiss` before the UI thread displays the bar.
                 //
                 // Deliberately *not* also checking whether the user clicked
                 // during the capture. That test was here and had to go: on a
@@ -346,8 +353,8 @@ fn run(shared: &Shared, sink: fn(Message)) {
                 // perfectly well. If they did start a new selection, the
                 // trigger for it is right behind this one and its bar replaces
                 // this one a moment later, which is the correct outcome anyway.
-                bar_shown_at = Some(win::tick_count());
                 sink(Message::Show(Box::new(selection), false));
+                bar_shown_at = Some(win::tick_count());
             }
             None => {}
         }

@@ -8,8 +8,10 @@
 //!    QuickJS host environment from [`crate::javascript`], with `async/await`,
 //!    `fetch`, `run`, `spawn`, `showText`, and full options (incl. secrets).
 
-use std::path::Path;
-use std::time::Instant;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::time::{Instant, SystemTime};
 
 use rquickjs::{Context, Runtime};
 use serde::{Deserialize, Serialize};
@@ -21,6 +23,142 @@ use crate::{Effect, ExecError, Invocation, javascript, steps};
 const POPULATE_MEMORY_LIMIT: usize = 16 * 1024 * 1024;
 const MAX_DYNAMIC_ITEMS: usize = 24;
 const MAX_DYNAMIC_DEPTH: usize = 4;
+const MAX_CACHED_POPULATE_VMS: usize = 24;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum PopulateVmKey {
+    File {
+        path: PathBuf,
+        modified: Option<SystemTime>,
+        len: u64,
+    },
+    Inline(String),
+}
+
+struct CachedPopulateVm {
+    // Keep `context` declared before `runtime` so Rust drops the Context first.
+    context: Context,
+    runtime: Runtime,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct PopulateVmCache {
+    entries: HashMap<PopulateVmKey, CachedPopulateVm>,
+    clock: u64,
+}
+
+impl PopulateVmCache {
+    fn take(&mut self, key: &PopulateVmKey) -> Option<CachedPopulateVm> {
+        self.entries.remove(key)
+    }
+
+    fn insert(&mut self, key: PopulateVmKey, mut vm: CachedPopulateVm) {
+        if !self.entries.contains_key(&key)
+            && self.entries.len() >= MAX_CACHED_POPULATE_VMS
+            && let Some(evict_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(k, _)| k.clone())
+        {
+            self.entries.remove(&evict_key);
+        }
+        self.clock = self.clock.wrapping_add(1);
+        vm.last_used = self.clock;
+        self.entries.insert(key, vm);
+    }
+}
+
+thread_local! {
+    static POPULATE_VM_CACHE: RefCell<PopulateVmCache> = RefCell::new(PopulateVmCache::default());
+}
+
+fn resolve_populate_vm_key(
+    source: &ScriptSource,
+    base: Option<&Path>,
+) -> Result<PopulateVmKey, ExecError> {
+    match source {
+        ScriptSource::Inline(code) => Ok(PopulateVmKey::Inline(code.clone())),
+        ScriptSource::File(file_name) => {
+            let path = crate::resolve_script_file(base, file_name)?;
+            let meta = std::fs::metadata(&path).map_err(|e| ExecError::Io(e.to_string()))?;
+            Ok(PopulateVmKey::File {
+                path,
+                modified: meta.modified().ok(),
+                len: meta.len(),
+            })
+        }
+    }
+}
+
+fn parse_dynamic_actions_json(json_str: &str) -> Result<Vec<DynamicModuleAction>, ExecError> {
+    let raw_items: Vec<DynamicModuleAction> = serde_json::from_str(json_str)
+        .map_err(|e| ExecError::JavaScript(format!("invalid module actions JSON: {e}")))?;
+
+    // Merge standalone separator markers onto the next real item.
+    let mut out = Vec::new();
+    let mut pending_sep = false;
+    for mut item in raw_items {
+        if item.separator && !item.has_primary && item.submenu.is_empty() {
+            pending_sep = !out.is_empty();
+            continue;
+        }
+        if pending_sep {
+            item.separator = true;
+            pending_sep = false;
+        }
+        out.push(item);
+    }
+    Ok(out)
+}
+
+fn map_js_call_error(ctx: &rquickjs::Ctx<'_>, e: rquickjs::Error) -> ExecError {
+    let exc = ctx.catch();
+    let msg = exc
+        .as_exception()
+        .and_then(|ex| ex.message())
+        .unwrap_or_else(|| e.to_string());
+    if msg.contains("interrupted") {
+        ExecError::ScriptTimeout
+    } else {
+        ExecError::JavaScript(msg)
+    }
+}
+
+fn invoke_populate_fn(
+    vm: &CachedPopulateVm,
+    input_json: &str,
+    options_json: &str,
+    context_json: &str,
+    modifiers_json: &str,
+    timeout_ms: u64,
+) -> Result<Vec<DynamicModuleAction>, ExecError> {
+    let started = Instant::now();
+    let budget = timeout_ms.max(10);
+    vm.runtime.set_interrupt_handler(Some(Box::new(move || {
+        started.elapsed().as_millis() as u64 > budget
+    })));
+    let res = vm
+        .context
+        .with(|ctx| -> Result<Vec<DynamicModuleAction>, ExecError> {
+            let func: rquickjs::Function = ctx
+                .globals()
+                .get("__mioclip_populate")
+                .map_err(|e| map_js_call_error(&ctx, e))?;
+            let val: rquickjs::Value = func
+                .call((input_json, options_json, context_json, modifiers_json))
+                .map_err(|e| map_js_call_error(&ctx, e))?;
+            let json_str = val
+                .as_string()
+                .ok_or_else(|| ExecError::JavaScript("module populate did not return JSON".into()))?
+                .to_string()
+                .map_err(|e| ExecError::JavaScript(e.to_string()))?;
+            parse_dynamic_actions_json(&json_str)
+        });
+    vm.runtime.set_interrupt_handler(None);
+    res
+}
 
 /// One dynamically generated action or submenu entry returned by a JS module.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -155,6 +293,12 @@ function __mioclip_resolve_submenu(act, input, options, context) {
 }
 "#;
 
+/// Builds the serialized `mioclip.input` JSON once so callers populating
+/// multiple dynamic modules for the same selection can reuse it.
+pub fn build_populate_input_json(inv: &Invocation<'_>) -> String {
+    serde_json::to_string(&javascript::build_input_json(inv)).unwrap_or_else(|_| "{}".into())
+}
+
 /// Evaluates a PopClip JS module at popup time with a strict timeout and no side effects.
 /// Callers must pass only non-secret options in `inv.options`.
 pub fn populate_module(
@@ -163,36 +307,65 @@ pub fn populate_module(
     inv: &Invocation<'_>,
     timeout_ms: u64,
 ) -> Result<Vec<DynamicModuleAction>, ExecError> {
-    let transformed = prepare_module_source(source, base)?;
-    let runtime = Runtime::new().map_err(|e| ExecError::JavaScript(e.to_string()))?;
-    runtime.set_memory_limit(POPULATE_MEMORY_LIMIT);
+    populate_module_with_input_json(source, base, inv, None, timeout_ms)
+}
 
-    let context = Context::full(&runtime).map_err(|e| ExecError::JavaScript(e.to_string()))?;
-    let input_json =
-        serde_json::to_string(&javascript::build_input_json(inv)).unwrap_or_else(|_| "{}".into());
+/// Evaluates a PopClip JS module at popup time, optionally reusing a
+/// precomputed `mioclip.input` JSON string from [`build_populate_input_json`].
+/// Callers must pass only non-secret options in `inv.options`.
+pub fn populate_module_with_input_json(
+    source: &ScriptSource,
+    base: Option<&Path>,
+    inv: &Invocation<'_>,
+    precomputed_input_json: Option<&str>,
+    timeout_ms: u64,
+) -> Result<Vec<DynamicModuleAction>, ExecError> {
+    let key = resolve_populate_vm_key(source, base)?;
+    let input_json = precomputed_input_json
+        .map(str::to_owned)
+        .unwrap_or_else(|| build_populate_input_json(inv));
     let context_json = serde_json::to_string(&javascript::build_context_json(inv, base))
         .unwrap_or_else(|_| "{}".into());
     let modifiers_json = serde_json::to_string(&javascript::build_modifiers_json(inv))
         .unwrap_or_else(|_| "{}".into());
     let options_json =
         serde_json::to_string(&build_typed_options_value(inv)).unwrap_or_else(|_| "{}".into());
-    let module_json = serde_json::to_string(&transformed).unwrap_or_else(|_| "\"\"".into());
 
-    let runner = format!(
-        r#"(function() {{
+    // Remove while executing so the thread-local RefCell is never held across JS
+    // evaluation and any error or timeout automatically evicts the VM.
+    if let Some(vm) = POPULATE_VM_CACHE.with(|cache| cache.borrow_mut().take(&key)) {
+        let actions = invoke_populate_fn(
+            &vm,
+            &input_json,
+            &options_json,
+            &context_json,
+            &modifiers_json,
+            timeout_ms,
+        )?;
+        POPULATE_VM_CACHE.with(|cache| cache.borrow_mut().insert(key, vm));
+        return Ok(actions);
+    }
+
+    let transformed = prepare_module_source(source, base)?;
+    let runtime = Runtime::new().map_err(|e| ExecError::JavaScript(e.to_string()))?;
+    runtime.set_memory_limit(POPULATE_MEMORY_LIMIT);
+    let context = Context::full(&runtime).map_err(|e| ExecError::JavaScript(e.to_string()))?;
+
+    let bootstrap = format!(
+        r#"(function(moduleCode, inJson, optJson, ctxJson, modJson) {{
 var module = {{ exports: {{}} }};
 var exports = module.exports;
-var __mioclip_input = {input_json};
-var __mioclip_options = {options_json};
-var __mioclip_context = {context_json};
-var __mioclip_modifiers = {modifiers_json};
+var __mioclip_input = JSON.parse(inJson);
+var __mioclip_options = JSON.parse(optJson);
+var __mioclip_context = JSON.parse(ctxJson);
+var __mioclip_modifiers = JSON.parse(modJson);
+var __mioclip_loading = true;
+var __mioclip_touched_during_load = false;
 var noop = function() {{ return false; }};
+function __mioclip_mark_touch() {{
+    if (__mioclip_loading) __mioclip_touched_during_load = true;
+}}
 globalThis.mioclip = {{
-    input: __mioclip_input,
-    options: __mioclip_options,
-    context: __mioclip_context,
-    modifiers: __mioclip_modifiers,
-    process: __mioclip_context.process,
     copy: noop, copyText: noop, paste: noop, pasteText: noop,
     readClipboard: function() {{ return ""; }},
     openUrl: noop, openPath: noop, openHtml: noop, pressKey: noop, showText: noop,
@@ -226,15 +399,41 @@ globalThis.mioclip = {{
         }}
     }}
 }};
+Object.defineProperty(globalThis.mioclip, "input", {{
+    enumerable: true,
+    configurable: true,
+    get: function() {{ __mioclip_mark_touch(); return __mioclip_input; }},
+    set: function(v) {{ __mioclip_mark_touch(); __mioclip_input = v; }}
+}});
+Object.defineProperty(globalThis.mioclip, "options", {{
+    enumerable: true,
+    configurable: true,
+    get: function() {{ __mioclip_mark_touch(); return __mioclip_options; }},
+    set: function(v) {{ __mioclip_mark_touch(); __mioclip_options = v; }}
+}});
+Object.defineProperty(globalThis.mioclip, "context", {{
+    enumerable: true,
+    configurable: true,
+    get: function() {{ __mioclip_mark_touch(); return __mioclip_context; }},
+    set: function(v) {{ __mioclip_mark_touch(); __mioclip_context = v; }}
+}});
+Object.defineProperty(globalThis.mioclip, "modifiers", {{
+    enumerable: true,
+    configurable: true,
+    get: function() {{ __mioclip_mark_touch(); return __mioclip_modifiers; }},
+    set: function(v) {{ __mioclip_mark_touch(); __mioclip_modifiers = v; }}
+}});
+Object.defineProperty(globalThis.mioclip, "process", {{
+    enumerable: true,
+    configurable: true,
+    get: function() {{ __mioclip_mark_touch(); return __mioclip_context ? __mioclip_context.process : ""; }}
+}});
 globalThis.mioclip.pasteboard = globalThis.mioclip.clipboard;
 globalThis.popclip = globalThis.mioclip;
 globalThis.pasteboard = globalThis.mioclip.clipboard;
 globalThis.defineExtension = function(def) {{ module.exports = def; return def; }};
 globalThis.console = {{ log: noop, debug: noop, info: noop, warn: noop, error: noop }};
 {MODULE_HELPERS_JS}
-eval({module_json});
-var def = (module.exports && module.exports.default) ? module.exports.default : module.exports;
-var list = __mioclip_normalize_actions(def, __mioclip_input, __mioclip_options, __mioclip_context);
 function resolveTitle(v) {{
     if (typeof v === "string") return v.trim();
     if (v && typeof v === "object" && !Array.isArray(v)) {{
@@ -286,12 +485,12 @@ function collect(arr, prefix, depth) {{
         }}
         if (!hasPrimary && sub.length === 0) continue;
         var title = resolveTitle(it.title);
-        if (!title && def) title = resolveTitle(def.name);
+        if (!title && __mioclip_def) title = resolveTitle(__mioclip_def.name);
         if (!title) title = "Action";
-        var after = typeof it.after === "string" ? it.after : (typeof def.after === "string" ? def.after : null);
+        var after = typeof it.after === "string" ? it.after : (__mioclip_def && typeof __mioclip_def.after === "string" ? __mioclip_def.after : null);
         out.push({{
             title: title,
-            icon: typeof it.icon === "string" ? it.icon : (typeof def.icon === "string" ? def.icon : null),
+            icon: typeof it.icon === "string" ? it.icon : (__mioclip_def && typeof __mioclip_def.icon === "string" ? __mioclip_def.icon : null),
             separator: sep,
             stayVisible: !!it.stayVisible,
             after: after,
@@ -302,8 +501,23 @@ function collect(arr, prefix, depth) {{
     }}
     return out;
 }}
-return JSON.stringify(collect(list, [], 0));
-}})()"#
+eval(moduleCode);
+var __mioclip_def = (module.exports && module.exports.default) ? module.exports.default : module.exports;
+__mioclip_loading = false;
+globalThis.__mioclip_cacheable = !__mioclip_touched_during_load;
+function __mioclip_run_current() {{
+    var list = __mioclip_normalize_actions(__mioclip_def, __mioclip_input, __mioclip_options, __mioclip_context);
+    return JSON.stringify(collect(list, [], 0));
+}}
+globalThis.__mioclip_populate = function(nextInJson, nextOptJson, nextCtxJson, nextModJson) {{
+    __mioclip_input = JSON.parse(nextInJson);
+    __mioclip_options = JSON.parse(nextOptJson);
+    __mioclip_context = JSON.parse(nextCtxJson);
+    __mioclip_modifiers = JSON.parse(nextModJson);
+    return __mioclip_run_current();
+}};
+return __mioclip_run_current();
+}})"#
     );
 
     // Start the interrupt clock right before JS evaluation so host Context/JSON setup
@@ -314,43 +528,49 @@ return JSON.stringify(collect(list, [], 0));
         started.elapsed().as_millis() as u64 > budget
     })));
 
-    context.with(|ctx| -> Result<Vec<DynamicModuleAction>, ExecError> {
-        let val: rquickjs::Value = ctx.eval(runner).map_err(|e| {
-            let exc = ctx.catch();
-            let msg = exc
-                .as_exception()
-                .and_then(|ex| ex.message())
-                .unwrap_or_else(|| e.to_string());
-            if msg.contains("interrupted") {
-                ExecError::ScriptTimeout
-            } else {
-                ExecError::JavaScript(msg)
-            }
-        })?;
-        let json_str = val
-            .as_string()
-            .ok_or_else(|| ExecError::JavaScript("module populate did not return JSON".into()))?
-            .to_string()
-            .map_err(|e| ExecError::JavaScript(e.to_string()))?;
-        let raw_items: Vec<DynamicModuleAction> = serde_json::from_str(&json_str)
-            .map_err(|e| ExecError::JavaScript(format!("invalid module actions JSON: {e}")))?;
+    let res = context.with(
+        |ctx| -> Result<(Vec<DynamicModuleAction>, bool), ExecError> {
+            let init_fn: rquickjs::Function = ctx
+                .eval(bootstrap)
+                .map_err(|e| map_js_call_error(&ctx, e))?;
+            let val: rquickjs::Value = init_fn
+                .call((
+                    transformed.as_str(),
+                    input_json.as_str(),
+                    options_json.as_str(),
+                    context_json.as_str(),
+                    modifiers_json.as_str(),
+                ))
+                .map_err(|e| map_js_call_error(&ctx, e))?;
+            let json_str = val
+                .as_string()
+                .ok_or_else(|| ExecError::JavaScript("module populate did not return JSON".into()))?
+                .to_string()
+                .map_err(|e| ExecError::JavaScript(e.to_string()))?;
+            let actions = parse_dynamic_actions_json(&json_str)?;
+            let cacheable = ctx
+                .globals()
+                .get::<_, bool>("__mioclip_cacheable")
+                .unwrap_or(false);
+            Ok((actions, cacheable))
+        },
+    );
+    runtime.set_interrupt_handler(None);
 
-        // Merge standalone separator markers onto the next real item.
-        let mut out = Vec::new();
-        let mut pending_sep = false;
-        for mut item in raw_items {
-            if item.separator && !item.has_primary && item.submenu.is_empty() {
-                pending_sep = !out.is_empty();
-                continue;
-            }
-            if pending_sep {
-                item.separator = true;
-                pending_sep = false;
-            }
-            out.push(item);
-        }
-        Ok(out)
-    })
+    let (actions, cacheable) = res?;
+    if cacheable {
+        POPULATE_VM_CACHE.with(|cache| {
+            cache.borrow_mut().insert(
+                key,
+                CachedPopulateVm {
+                    context,
+                    runtime,
+                    last_used: 0,
+                },
+            );
+        });
+    }
+    Ok(actions)
 }
 
 fn build_typed_options_value(inv: &Invocation<'_>) -> serde_json::Value {
@@ -1921,5 +2141,103 @@ return JSON.stringify(results.map(function(r) {{ return r && r.ok ? r.text() : "
         let parsed: Vec<String> = serde_json::from_str(out.text.as_deref().unwrap()).unwrap();
         assert_eq!(parsed.len(), 10);
         assert!(parsed.iter().all(|s| s == "ok"));
+    }
+
+    #[test]
+    fn populate_vm_cache_reuses_vm_with_fresh_inputs_and_options() {
+        let src = ScriptSource::Inline(
+            r#"
+var runs = 0;
+exports.actions = (input, options) => {
+  runs += 1;
+  return [{
+    title: `${runs}:${input.text}:${mioclip.input.text}:${options.prefix}:${popclip.options.prefix}`,
+    code: () => {}
+  }];
+};
+"#
+            .into(),
+        );
+        let mut opts1 = HashMap::new();
+        opts1.insert("prefix".to_owned(), "A".to_owned());
+        let first = populate_module(&src, None, &test_inv("one", &opts1), 300).unwrap();
+        assert_eq!(first[0].title, "1:one:one:A:A");
+
+        let mut opts2 = HashMap::new();
+        opts2.insert("prefix".to_owned(), "B".to_owned());
+        let second = populate_module(&src, None, &test_inv("two", &opts2), 300).unwrap();
+        assert_eq!(second[0].title, "2:two:two:B:B");
+    }
+
+    #[test]
+    fn populate_vm_cache_skips_caching_when_top_level_reads_input() {
+        let src = ScriptSource::Inline(
+            r#"
+exports.actions = [{ title: mioclip.input.text, code: () => {} }];
+"#
+            .into(),
+        );
+        let opts = HashMap::new();
+        let first = populate_module(&src, None, &test_inv("first", &opts), 300).unwrap();
+        assert_eq!(first[0].title, "first");
+
+        let second = populate_module(&src, None, &test_inv("second", &opts), 300).unwrap();
+        assert_eq!(second[0].title, "second");
+    }
+
+    #[test]
+    fn populate_vm_cache_invalidates_when_file_changes() {
+        let dir = std::env::temp_dir().join(format!(
+            "mioclip-vm-cache-file-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("module.js");
+        std::fs::write(
+            &file,
+            r#"exports.actions = () => [{ title: "v1", code: () => {} }];"#,
+        )
+        .unwrap();
+
+        let src = ScriptSource::File("module.js".into());
+        let opts = HashMap::new();
+        let first = populate_module(&src, Some(&dir), &test_inv("x", &opts), 300).unwrap();
+        assert_eq!(first[0].title, "v1");
+
+        std::fs::write(
+            &file,
+            r#"exports.actions = () => [{ title: "v2-updated", code: () => {} }];"#,
+        )
+        .unwrap();
+        let second = populate_module(&src, Some(&dir), &test_inv("x", &opts), 300).unwrap();
+        assert_eq!(second[0].title, "v2-updated");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn populate_vm_cache_evicts_after_timeout() {
+        let src = ScriptSource::Inline(
+            r#"
+exports.actions = (input) => {
+  if (input.text === "hang") { while (true) {} }
+  return [{ title: "ok", code: () => {} }];
+};
+"#
+            .into(),
+        );
+        let opts = HashMap::new();
+        let ok1 = populate_module(&src, None, &test_inv("go", &opts), 300).unwrap();
+        assert_eq!(ok1[0].title, "ok");
+
+        let err = populate_module(&src, None, &test_inv("hang", &opts), 50).unwrap_err();
+        assert!(matches!(err, super::ExecError::ScriptTimeout), "{err:?}");
+
+        let ok2 = populate_module(&src, None, &test_inv("go", &opts), 300).unwrap();
+        assert_eq!(ok2[0].title, "ok");
     }
 }
