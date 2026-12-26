@@ -12,7 +12,9 @@ use nsh_core::{
 use serde_json::{Value, json};
 
 use crate::ui::{
-    card_view::{
+    icons::{IconName, icon},
+    surface::{text_muted, text_primary},
+    ui_engine::{
         interaction::ViewCtx,
         render_node_by_key,
         style::{
@@ -20,8 +22,6 @@ use crate::ui::{
             wrap_rect,
         },
     },
-    icons::{IconName, icon},
-    surface::{text_muted, text_primary},
 };
 
 pub(crate) fn render_container_node(
@@ -1036,7 +1036,9 @@ fn render_vertical_children(
                 if ev.gesture.delta.y.0.abs() > 0.1 {
                     let _ = drag_dy_offset.try_with(|v| *v = 0.0);
                 }
-                let start_idx = idx_sig.get_untracked();
+                let Some(start_idx) = untracked(|| idx_sig.try_get()) else {
+                    return;
+                };
                 let step_px = ds_g
                     .row_heights
                     .borrow()
@@ -1045,37 +1047,41 @@ fn render_vertical_children(
                     .unwrap_or(36.0)
                     .max(8.0)
                     + gap_val;
-                ds_g.drag_from_idx.set(Some(start_idx));
-                ds_g.target_idx.set(Some(start_idx));
-                ds_g.drag_dy.set(0.0);
-                ds_g.drag_step_px.set(step_px);
-                ds_g.dragging_key.set(Some(child_key));
+                let _ = ds_g.drag_from_idx.try_set(Some(start_idx));
+                let _ = ds_g.target_idx.try_set(Some(start_idx));
+                let _ = ds_g.drag_dy.try_set(0.0);
+                let _ = ds_g.drag_step_px.try_set(step_px);
+                let _ = ds_g.dragging_key.try_set(Some(child_key));
             })
             .on_responder_move(move |ev: &ResponderEvent| {
-                let start_idx = idx_sig.get_untracked();
+                let Some(start_idx) = untracked(|| idx_sig.try_get()) else {
+                    return;
+                };
                 let scale = crate::ui::surface::ui_scale().max(0.5);
                 let raw_dy =
                     (ev.gesture.delta.y.0 + drag_dy_offset.try_with(|v| *v).unwrap_or(0.0)) / scale;
-                let keys = ch_sig.get_untracked();
+                let Some(keys) = untracked(|| ch_sig.try_get()) else {
+                    return;
+                };
                 let (next_target, clamped_dy, step_px) = {
                     let heights = ds_m.row_heights.borrow();
                     compute_drag_metrics(&keys, start_idx, raw_dy, gap_val, &heights)
                 };
-                ds_m.drag_dy.set(clamped_dy);
-                ds_m.drag_step_px.set(step_px);
-                if ds_m.target_idx.get_untracked() != Some(next_target) {
-                    ds_m.target_idx.set(Some(next_target));
+                let _ = ds_m.drag_dy.try_set(clamped_dy);
+                let _ = ds_m.drag_step_px.try_set(step_px);
+                if untracked(|| ds_m.target_idx.try_get()).flatten() != Some(next_target) {
+                    let _ = ds_m.target_idx.try_set(Some(next_target));
                 }
             })
             .on_responder_release(move |_: &ResponderEvent| {
                 let _ = drag_dy_offset.try_with(|v| *v = 0.0);
-                let start_idx = idx_sig.get_untracked();
-                let to_idx_opt = ds_r.target_idx.get_untracked();
-                ds_r.dragging_key.set(None);
-                ds_r.drag_from_idx.set(None);
-                ds_r.target_idx.set(None);
-                ds_r.drag_dy.set(0.0);
-                if let Some(to_idx) = to_idx_opt
+                let start_idx_opt = untracked(|| idx_sig.try_get());
+                let to_idx_opt = untracked(|| ds_r.target_idx.try_get()).flatten();
+                let _ = ds_r.dragging_key.try_set(None);
+                let _ = ds_r.drag_from_idx.try_set(None);
+                let _ = ds_r.target_idx.try_set(None);
+                let _ = ds_r.drag_dy.try_set(0.0);
+                if let (Some(start_idx), Some(to_idx)) = (start_idx_opt, to_idx_opt)
                     && to_idx != start_idx
                     && let Some((moved_id, order)) = ctx_r.session.reorder_container_child(
                         ctx_r.view_id,
@@ -1103,10 +1109,10 @@ fn render_vertical_children(
             })
             .on_responder_terminate(move |_: &ResponderEvent| {
                 let _ = drag_dy_offset.try_with(|v| *v = 0.0);
-                ds_t.dragging_key.set(None);
-                ds_t.drag_from_idx.set(None);
-                ds_t.target_idx.set(None);
-                ds_t.drag_dy.set(0.0);
+                let _ = ds_t.dragging_key.try_set(None);
+                let _ = ds_t.drag_from_idx.try_set(None);
+                let _ = ds_t.target_idx.try_set(None);
+                let _ = ds_t.drag_dy.try_set(0.0);
             })
             .child(
                 view()

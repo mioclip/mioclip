@@ -48,10 +48,8 @@ fn read_list_items_untracked(
     default_json: &str,
     drafts: Signal<HashMap<String, String>>,
 ) -> Vec<Map<String, Value>> {
-    let raw = drafts
-        .get_untracked()
-        .get(fid)
-        .cloned()
+    let raw = untracked(|| drafts.try_get())
+        .and_then(|m| m.get(fid).cloned())
         .unwrap_or_else(|| default_json.to_owned());
     parse_list_items(&raw)
 }
@@ -62,12 +60,18 @@ fn mutate_list_items(
     drafts: Signal<HashMap<String, String>>,
     f: impl FnOnce(&mut Vec<Map<String, Value>>),
 ) {
-    let mut items = read_list_items_untracked(fid, default_json, drafts);
+    let Some(mut map) = untracked(|| drafts.try_get()) else {
+        return;
+    };
+    let raw = map
+        .get(fid)
+        .cloned()
+        .unwrap_or_else(|| default_json.to_owned());
+    let mut items = parse_list_items(&raw);
     f(&mut items);
     if let Ok(serialized) = serde_json::to_string(&items) {
-        drafts.update(|m| {
-            m.insert(fid.to_owned(), serialized);
-        });
+        map.insert(fid.to_owned(), serialized);
+        let _ = drafts.try_set(map);
     }
 }
 
@@ -408,7 +412,9 @@ pub(super) fn render_list_option(
                                             .insert(icon_id_cb.clone(), Value::String(next_val));
                                     }
                                 });
-                                struct_rev.update(|v| *v += 1);
+                                if let Some(v) = untracked(|| struct_rev.try_get()) {
+                                    let _ = struct_rev.try_set(v.wrapping_add(1));
+                                }
                             }),
                         );
                     })

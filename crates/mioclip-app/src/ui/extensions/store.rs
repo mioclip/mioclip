@@ -124,19 +124,30 @@ impl StoreViewState {
     }
 
     pub fn ensure_loaded(self, backend: &Rc<dyn AppBackend>) {
-        if !self.loaded.get_untracked() {
-            if !self.loading.get_untracked() {
+        let Some(loaded) = untracked(|| self.loaded.try_get()) else {
+            return;
+        };
+        if !loaded {
+            if !untracked(|| self.loading.try_get()).unwrap_or(true) {
                 self.load(backend.clone(), false);
             }
             return;
         }
-        if is_catalog_expired(self.fetched_at_unix.get_untracked()) {
+        if let Some(fetched_at) = untracked(|| self.fetched_at_unix.try_get())
+            && is_catalog_expired(fetched_at)
+        {
             self.refresh_background(backend.clone());
         }
     }
 
     fn refresh_background(self, backend: Rc<dyn AppBackend>) {
-        if self.refreshing.get_untracked() || self.loading.get_untracked() {
+        let Some(refreshing) = untracked(|| self.refreshing.try_get()) else {
+            return;
+        };
+        let Some(loading) = untracked(|| self.loading.try_get()) else {
+            return;
+        };
+        if refreshing || loading {
             return;
         }
         let _ = self.refreshing.try_set(true);
@@ -157,7 +168,10 @@ impl StoreViewState {
     }
 
     pub fn load(self, backend: Rc<dyn AppBackend>, force: bool) {
-        if self.loading.get_untracked() {
+        let Some(loading) = untracked(|| self.loading.try_get()) else {
+            return;
+        };
+        if loading {
             return;
         }
         let _ = self.loading.try_set(true);

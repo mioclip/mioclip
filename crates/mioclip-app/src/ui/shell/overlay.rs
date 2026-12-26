@@ -14,7 +14,7 @@ pub(super) struct OverlayEventCtx {
     pub bar_open: Signal<bool>,
     pub bar_state: Signal<ActionBarState>,
     pub result_state: Signal<Option<ResultBubbleState>>,
-    pub active_card_session: crate::ui::card_view::CardSessionHandle,
+    pub active_card_session: crate::ui::ui_engine::CardSessionHandle,
     pub active_card_bubble_id: Stored<u64>,
     pub last_result: Signal<Option<ResultBubbleState>>,
     pub pinned_windows: Stored<Vec<DetachedBubbleEntry>>,
@@ -407,7 +407,7 @@ pub(super) fn build_apply_toolbar_event(ctx: OverlayEventCtx) -> Rc<dyn Fn(Toolb
                                     let active_sess_ev = active_sess_win.clone();
                                     let active_sess_ov = active_sess_win.clone();
                                     let b_ov_ev_v = b_ov_ev.clone();
-                                    let ov_card_cbs = crate::ui::card_view::CardCallbacks {
+                                    let ov_card_cbs = crate::ui::ui_engine::CardCallbacks {
                                         on_copy: Rc::new(move |txt| {
                                             let _ = b_ov_cp.copy_text(&txt);
                                         }),

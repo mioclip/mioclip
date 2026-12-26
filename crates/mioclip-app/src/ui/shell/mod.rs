@@ -231,7 +231,7 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
 
     let bar_state = signal(ActionBarState::default());
     let result_state = signal(None::<ResultBubbleState>);
-    let active_card_session = crate::ui::card_view::CardSessionHandle::new(
+    let active_card_session = crate::ui::ui_engine::CardSessionHandle::new(
         mioclip_exec::ui::WindowId(0),
         mioclip_exec::card::ResultCardDoc::default(),
     );

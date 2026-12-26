@@ -37,7 +37,7 @@ use nsh_testing::{Headless, windowed_root, windowed_root_with};
 #[test]
 fn card_scroll_viewport_never_clips_below_bubble_and_scroll_node_works() -> Result<(), String> {
     use mioclip_app::ui::action_bar::{BarPlace, ResultBubbleState, result_bubble_with_card};
-    use mioclip_app::ui::card_view::CardCallbacks;
+    use mioclip_app::ui::ui_engine::CardCallbacks;
     use mioclip_exec::card::ResultCardDoc;
     use nsh_core::prelude::*;
 
@@ -332,7 +332,7 @@ fn card_scroll_viewport_never_clips_below_bubble_and_scroll_node_works() -> Resu
 #[test]
 fn card_multiline_input_renders_tall_and_preserves_newlines() -> Result<(), String> {
     use mioclip_app::ui::action_bar::{BarPlace, ResultBubbleState, result_bubble_with_card};
-    use mioclip_app::ui::card_view::CardCallbacks;
+    use mioclip_app::ui::ui_engine::CardCallbacks;
     use mioclip_exec::card::ResultCardDoc;
     use nsh_core::prelude::*;
 
@@ -440,7 +440,7 @@ fn card_multiline_input_renders_tall_and_preserves_newlines() -> Result<(), Stri
 #[test]
 fn card_tabs_list_item_hidden_and_select_options_work() -> Result<(), String> {
     use mioclip_app::ui::action_bar::{BarPlace, ResultBubbleState, result_bubble_with_card};
-    use mioclip_app::ui::card_view::CardCallbacks;
+    use mioclip_app::ui::ui_engine::CardCallbacks;
     use mioclip_exec::card::{CardNodePatch, ResultCardDoc};
     use nsh_base::button;
     use nsh_core::prelude::*;
@@ -720,7 +720,7 @@ fn card_tabs_list_item_hidden_and_select_options_work() -> Result<(), String> {
 
 #[test]
 fn ui_engine_keyed_preservation_and_tristate_visibility() -> Result<(), String> {
-    use mioclip_app::ui::card_view::{CardCallbacks, CardSessionHandle, render_card_session};
+    use mioclip_app::ui::ui_engine::{CardCallbacks, CardSessionHandle, render_card_session};
     use mioclip_exec::ui::{
         BatchMode, ExecutionId, NodePropsPatch, NodeVisibility, ResultCardDoc, UiEnvelope, UiOp,
         UiUpdate, ViewId, WindowId,
@@ -965,7 +965,7 @@ fn ui_engine_keyed_preservation_and_tristate_visibility() -> Result<(), String> 
 #[test]
 fn ui_engine_progress_toast_confirm_and_view_stack() -> Result<(), String> {
     use mioclip_app::ui::action_bar::{BarPlace, ResultBubbleState, result_bubble_with_session};
-    use mioclip_app::ui::card_view::{CardCallbacks, CardSessionHandle};
+    use mioclip_app::ui::ui_engine::{CardCallbacks, CardSessionHandle};
     use mioclip_exec::ui::{
         ExecutionId, PatchField, ResultCardDoc, UiEnvelope, UiOp, UiUpdate, ViewId, WindowId,
     };
@@ -1172,7 +1172,7 @@ fn ui_engine_progress_toast_confirm_and_view_stack() -> Result<(), String> {
 
 #[test]
 fn ui_engine_filter_by_200_items_and_keyboard_nav_zero_js() -> Result<(), String> {
-    use mioclip_app::ui::card_view::{CardCallbacks, CardSessionHandle, render_card_session};
+    use mioclip_app::ui::ui_engine::{CardCallbacks, CardSessionHandle, render_card_session};
     use mioclip_exec::ui::{ResultCardDoc, WindowId};
     use nsh_core::prelude::*;
 
@@ -1254,7 +1254,7 @@ fn ui_engine_filter_by_200_items_and_keyboard_nav_zero_js() -> Result<(), String
 
 #[test]
 fn ui_engine_reactive_style_and_image_src_patch() -> Result<(), String> {
-    use mioclip_app::ui::card_view::{CardCallbacks, CardSessionHandle, render_card_session};
+    use mioclip_app::ui::ui_engine::{CardCallbacks, CardSessionHandle, render_card_session};
     use mioclip_exec::ui::{
         ExecutionId, NodePropsPatch, PatchField, ResultCardDoc, StyleRef, UiEnvelope, UiOp,
         UiUpdate, ViewId, WindowId,

@@ -467,10 +467,12 @@ pub(super) fn store_sources_modal(
                                                         match res {
                                                             Ok(probe) => {
                                                                 let n = probe.item_count;
-                                                                if name_draft
-                                                                    .get_untracked()
-                                                                    .trim()
-                                                                    .is_empty()
+                                                                if untracked(|| {
+                                                                    name_draft.try_get()
+                                                                })
+                                                                .is_some_and(|s| {
+                                                                    s.trim().is_empty()
+                                                                })
                                                                     && let Some(suggested) =
                                                                         probe.suggested_name
                                                                 {

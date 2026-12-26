@@ -14,6 +14,9 @@ use crate::ui::icons::{IconName, icon, resolve_icon_name, valid_inline_svg};
 
 pub(crate) fn parse_hex_color(raw: &str) -> Option<Rgba> {
     let hex = raw.trim().strip_prefix('#')?;
+    if !hex.is_ascii() {
+        return None;
+    }
     match hex.len() {
         3 => {
             let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
@@ -249,4 +252,19 @@ pub(crate) fn render_icon_or_svg(raw_name: &str, size_px: f32, color: AdaptiveCo
     }
     let ic = resolve_icon_name(Some(raw_name)).unwrap_or(IconName::Sparkles);
     icon(ic, size_px, 1.85, color).into_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_hex_color;
+
+    #[test]
+    fn parse_hex_color_rejects_multibyte_three_byte_strings() {
+        assert!(parse_hex_color("#红").is_none());
+        assert!(parse_hex_color("#中").is_none());
+        assert!(parse_hex_color("#éa").is_none());
+        assert!(parse_hex_color("#abc").is_some());
+        assert!(parse_hex_color("#112233").is_some());
+        assert!(parse_hex_color("#11223380").is_some());
+    }
 }

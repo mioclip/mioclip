@@ -18,7 +18,7 @@ use nsh_core::{
 };
 use serde_json::json;
 
-use crate::ui::card_view::{CardCallbacks, CardSessionHandle, render_card_session};
+use crate::ui::ui_engine::{CardCallbacks, CardSessionHandle, render_card_session};
 
 const TEST_WINDOW_ID: WindowId = WindowId(77);
 const TEST_VIEW_ID: ViewId = ViewId(1);

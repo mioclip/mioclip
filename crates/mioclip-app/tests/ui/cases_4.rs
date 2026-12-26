@@ -1354,8 +1354,8 @@ fn accessibility_permission_banner_opens_settings_and_hides_once_granted() -> Re
 #[test]
 fn stranslate_multi_engine_card_layout_and_interactions() -> Result<(), String> {
     use mioclip_app::ui::action_bar::{BarPlace, ResultBubbleState, result_bubble_with_card};
-    use mioclip_app::ui::card_view::CardCallbacks;
     use mioclip_app::ui::theme::apply_appearance;
+    use mioclip_app::ui::ui_engine::CardCallbacks;
     use mioclip_exec::card::{CardNodePatch, ResultCardDoc};
     use nsh_base::button;
     use nsh_core::prelude::*;

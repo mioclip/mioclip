@@ -351,11 +351,16 @@ pub(super) fn render_extension_row(ctx: RowCtx) -> View {
                 if ev.gesture.delta.y.0.abs() > 0.1 {
                     let _ = drag_dy_offset.try_with(|v| *v = 0.0);
                 }
-                drag_g.dragging_id.set(Some(id_g.clone()));
-                drag_g.drop_target.set(None);
+                let _ = drag_g.dragging_id.try_set(Some(id_g.clone()));
+                let _ = drag_g.drop_target.try_set(None);
             })
             .on_responder_move(move |ev: &ResponderEvent| {
-                let start_idx = row_idx_sig.get_untracked();
+                let Some(start_idx) = untracked(|| row_idx_sig.try_get()) else {
+                    return;
+                };
+                if untracked(|| drag_m.dragging_id.try_get()).is_none() {
+                    return;
+                }
                 let scale = crate::ui::surface::ui_scale().max(0.5);
                 let dy =
                     (ev.gesture.delta.y.0 + drag_dy_offset.try_with(|v| *v).unwrap_or(0.0)) / scale;
@@ -364,15 +369,17 @@ pub(super) fn render_extension_row(ctx: RowCtx) -> View {
                         compute_drop_target(&id_m, is_folder, start_idx, dy, rows, by_id)
                     })
                 });
-                if drag_m.drop_target.with_untracked(|cur| *cur != next) {
-                    drag_m.drop_target.set(next);
+                if untracked(|| drag_m.drop_target.try_get()).is_some_and(|cur| cur != next) {
+                    let _ = drag_m.drop_target.try_set(next);
                 }
             })
             .on_responder_release(move |_: &ResponderEvent| {
                 let _ = drag_dy_offset.try_with(|v| *v = 0.0);
-                let target = drag_r.drop_target.get_untracked();
-                drag_r.dragging_id.set(None);
-                drag_r.drop_target.set(None);
+                let Some(target) = untracked(|| drag_r.drop_target.try_get()) else {
+                    return;
+                };
+                let _ = drag_r.dragging_id.try_set(None);
+                let _ = drag_r.drop_target.try_set(None);
                 if let Some(tgt) = target
                     && let Some((parent_id, index)) = rows_memo.with_untracked(|rows| {
                         all_exts_memo.with_untracked(|all| {
@@ -382,10 +389,11 @@ pub(super) fn render_extension_row(ctx: RowCtx) -> View {
                         })
                     })
                 {
-                    if let TreeDropTarget::Into(ref fid) = tgt {
-                        collapsed_r.update(|set| {
-                            set.remove(fid);
-                        });
+                    if let TreeDropTarget::Into(ref fid) = tgt
+                        && let Some(mut set) = untracked(|| collapsed_r.try_get())
+                    {
+                        set.remove(fid);
+                        let _ = collapsed_r.try_set(set);
                     }
                     let payload = serde_json::json!({
                         "id": id_r,
@@ -397,8 +405,8 @@ pub(super) fn render_extension_row(ctx: RowCtx) -> View {
             })
             .on_responder_terminate(move |_: &ResponderEvent| {
                 let _ = drag_dy_offset.try_with(|v| *v = 0.0);
-                drag_t.dragging_id.set(None);
-                drag_t.drop_target.set(None);
+                let _ = drag_t.dragging_id.try_set(None);
+                let _ = drag_t.drop_target.try_set(None);
             });
     }
 

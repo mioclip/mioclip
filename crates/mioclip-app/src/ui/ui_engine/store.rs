@@ -600,8 +600,10 @@ impl CardSessionHandle {
         if let Some((sig, val)) = state_set {
             let _ = sig.try_set(val);
         }
-        if let Some(sig) = form_bump {
-            sig.update(|r| *r += 1);
+        if let Some(sig) = form_bump
+            && let Some(cur) = untracked(|| sig.try_get())
+        {
+            let _ = sig.try_set(cur.wrapping_add(1));
         }
         let _ = self.stack_view_ids_sig.try_set(stack_ids);
         let _ = self.stack_depth_sig.try_set(stack_depth);
@@ -792,8 +794,10 @@ impl CardSessionHandle {
         if let Some((sig, val)) = state_set {
             let _ = sig.try_set(val);
         }
-        if let Some(sig) = form_bump {
-            sig.update(|r| *r += 1);
+        if let Some(sig) = form_bump
+            && let Some(cur) = untracked(|| sig.try_get())
+        {
+            let _ = sig.try_set(cur.wrapping_add(1));
         }
     }
 
@@ -865,8 +869,10 @@ impl CardSessionHandle {
         if let Some((sig, val)) = state_set {
             let _ = sig.try_set(val);
         }
-        if let Some(sig) = form_bump {
-            sig.update(|r| *r += 1);
+        if let Some(sig) = form_bump
+            && let Some(cur) = untracked(|| sig.try_get())
+        {
+            let _ = sig.try_set(cur.wrapping_add(1));
         }
     }
 
@@ -1244,8 +1250,10 @@ impl CardSessionHandle {
             }
             (inner.views.get(&view_id).map(|vs| vs.form_rev_sig), ext_out)
         };
-        if let Some(sig) = rev_sig {
-            sig.update(|r| *r += 1);
+        if let Some(sig) = rev_sig
+            && let Some(cur) = untracked(|| sig.try_get())
+        {
+            let _ = sig.try_set(cur.wrapping_add(1));
         }
         if let Some((sig, rev)) = ext_sig_rev {
             let _ = sig.try_set(rev);
@@ -1262,8 +1270,10 @@ impl CardSessionHandle {
             }
             inner.views.get(&view_id).map(|vs| vs.form_rev_sig)
         };
-        if let Some(sig) = rev_sig {
-            sig.update(|r| *r += 1);
+        if let Some(sig) = rev_sig
+            && let Some(cur) = untracked(|| sig.try_get())
+        {
+            let _ = sig.try_set(cur.wrapping_add(1));
         }
     }
 
@@ -1298,8 +1308,10 @@ impl CardSessionHandle {
         if let Some(s) = tab_sig {
             let _ = s.try_set(idx);
         }
-        if let Some(r) = rev_sig {
-            r.update(|v| *v += 1);
+        if let Some(r) = rev_sig
+            && let Some(cur) = untracked(|| r.try_get())
+        {
+            let _ = r.try_set(cur.wrapping_add(1));
         }
     }
 

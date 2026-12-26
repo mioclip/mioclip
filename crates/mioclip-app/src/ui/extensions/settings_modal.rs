@@ -29,7 +29,7 @@ enum ModalSubView {
     AppFilter,
 }
 
-type ActiveCustomSession = Rc<RefCell<Option<(u64, crate::ui::card_view::CardSessionHandle)>>>;
+type ActiveCustomSession = Rc<RefCell<Option<(u64, crate::ui::ui_engine::CardSessionHandle)>>>;
 
 fn clear_custom_session(slot: &ActiveCustomSession, backend: &Rc<dyn AppBackend>) {
     if let Some((sid, _)) = slot.borrow_mut().take() {
@@ -950,7 +950,7 @@ fn render_custom_settings_ui(
     close_modal_cb: Rc<dyn Fn()>,
 ) -> View {
     use crate::backend::CardStreamEvent;
-    use crate::ui::card_view::{CardCallbacks, CardSessionHandle, render_card_session};
+    use crate::ui::ui_engine::{CardCallbacks, CardSessionHandle, render_card_session};
     use mioclip_exec::ui::{CardNode, NodeCommon, ResultCardDoc, WindowId};
 
     let session_id = next_settings_session_id();

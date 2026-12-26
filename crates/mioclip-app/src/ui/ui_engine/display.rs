@@ -9,15 +9,15 @@ use nsh_base::{MarkdownOptions, TextViewLinks, button, text_view, theme};
 use nsh_core::{element::ImageSrc, prelude::*};
 
 use crate::ui::{
-    card_view::{
+    icons::{IconName, icon},
+    surface::{text_muted, text_primary},
+    ui_engine::{
         interaction::ViewCtx,
         style::{
             apply_reactive_style_and_visibility, font_weight_token, render_icon_or_svg,
             resolve_card_color, resolve_node_style, text_size_px, tone_color, wrap_rect,
         },
     },
-    icons::{IconName, icon},
-    surface::{text_muted, text_primary},
 };
 
 pub(crate) fn render_display_node(

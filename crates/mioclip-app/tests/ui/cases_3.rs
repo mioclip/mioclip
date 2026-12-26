@@ -37,7 +37,7 @@ use nsh_testing::{Headless, windowed_root, windowed_root_with};
 #[test]
 fn result_card_input_types_max_length_shared_actions_and_debounce() -> Result<(), String> {
     use mioclip_app::ui::action_bar::{BarPlace, ResultBubbleState, result_bubble_with_card};
-    use mioclip_app::ui::card_view::CardCallbacks;
+    use mioclip_app::ui::ui_engine::CardCallbacks;
     use mioclip_exec::card::{CardEventPayload, ResultCardDoc};
     use nsh_core::prelude::*;
 
@@ -216,8 +216,8 @@ fn result_card_input_types_max_length_shared_actions_and_debounce() -> Result<()
 #[test]
 fn audit_result_bubble_layout_overflow_and_light_dark_contrast() -> Result<(), String> {
     use mioclip_app::ui::action_bar::{BarPlace, ResultBubbleState, result_bubble_with_card};
-    use mioclip_app::ui::card_view::CardCallbacks;
     use mioclip_app::ui::theme::apply_appearance;
+    use mioclip_app::ui::ui_engine::CardCallbacks;
     use mioclip_exec::card::ResultCardDoc;
     use nsh_core::prelude::*;
 
@@ -699,7 +699,7 @@ fn audit_result_card_anomalies_focus_preservation_and_perf() -> Result<(), Strin
     use std::time::Instant;
 
     use mioclip_app::ui::action_bar::{BarPlace, ResultBubbleState, result_bubble_with_card};
-    use mioclip_app::ui::card_view::CardCallbacks;
+    use mioclip_app::ui::ui_engine::CardCallbacks;
     use mioclip_exec::card::{CardNodePatch, ResultCardDoc};
     use nsh_core::prelude::*;
 
@@ -1101,7 +1101,7 @@ fn result_bubble_window_opts_hide_copy_pin_but_always_keep_close() -> Result<(),
     use mioclip_app::ui::action_bar::{
         BarPlace, ResultBubbleState, result_bubble, result_bubble_with_card,
     };
-    use mioclip_app::ui::card_view::CardCallbacks;
+    use mioclip_app::ui::ui_engine::CardCallbacks;
     use mioclip_exec::{BubbleWindowOpts, card::ResultCardDoc};
     use nsh_core::prelude::*;
 
@@ -1256,7 +1256,7 @@ fn detached_bubble_toggles_always_on_top_and_card_window_actions() -> Result<(),
     use mioclip_app::ui::action_bar::{
         BarPlace, ResultBubbleState, pinned_card_bubble, pinned_result_bubble,
     };
-    use mioclip_app::ui::card_view::CardCallbacks;
+    use mioclip_app::ui::ui_engine::CardCallbacks;
     use mioclip_exec::{BubbleWindowOpts, card::ResultCardDoc};
     use nsh_core::prelude::*;
 

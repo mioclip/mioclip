@@ -11,8 +11,8 @@ use serde_json::Value;
 use crate::{
     i18n::t_owned,
     ui::{
-        card_view::{CardCallbacks, store::CardSessionHandle},
         surface::{text_muted, text_primary},
+        ui_engine::{CardCallbacks, store::CardSessionHandle},
     },
 };
 

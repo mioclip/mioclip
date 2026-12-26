@@ -80,7 +80,7 @@ flowchart LR
     ADP --> L1["Layer 1 · UI Protocol\nmioclip-exec::ui (纯 Rust)\nDocument / NodeCommon / UiOp"]
     L1 --> L2["Layer 2 · UI Runtime\nUiSession / UiEnvelope\nExecutionRegistry / 事务 / 背压"]
     L2 --> L3["Layer 3 · UI Model (纯 Rust)\nNodeStore / FormState / ViewStack\nInteractionState / 配额 / GC"]
-    L3 --> L4["Layer 4 · Native UI (NSH)\ncard_view/ + keyed each()\nElementRef / IME 优先级"]
+    L3 --> L4["Layer 4 · Native UI (NSH)\nui_engine/ + keyed each()\nElementRef / IME 优先级"]
     L4 --> HOST["Desktop Host\nWindow / Clipboard / Audio / URL"]
     L4 -.->|"业务事件"| L2
     L2 -.->|"无状态重入"| JS
@@ -102,7 +102,7 @@ flowchart LR
   - `NodeStore`（扁平节点表、父子索引、`id` 唯一性索引、子树 GC）；
   - `FormState`、`InteractionState`、`ViewState`、`ViewMeta`、`ViewStack`；
   - 总量资源预算核算器。
-- **Layer 4 · Native UI & Interaction（`crates/mioclip-app/src/ui/card_view/`）**
+- **Layer 4 · Native UI & Interaction（`crates/mioclip-app/src/ui/ui_engine/`）**
   - `mod.rs`：渲染入口、窗口与 `ViewStack` 挂载；
   - `style.rs` / `containers.rs` / `display.rs` / `controls.rs` / `interaction.rs`：通过 keyed `each()` 与 `ElementRef` 驱动 NSH 原生控件、快捷键/IME 优先级、`toast`/`confirm`/`filterBy`。
 

@@ -221,8 +221,8 @@ where
         .open(move || Some(open_sig.get()))
         .on_open_change(move |ev: &PopoverEvent| {
             if let PopoverEvent::OpenChange(next, _) = ev {
-                open_sig.set(*next);
-                search_sig.set(String::new());
+                let _ = open_sig.try_set(*next);
+                let _ = search_sig.try_set(String::new());
             }
         })
         .on_open(move || {

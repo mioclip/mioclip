@@ -335,7 +335,7 @@ pub fn action_button(
             if is_pure_submenu || is_any_pending_untracked() {
                 return;
             }
-            pressing.with(|p| *p = true);
+            let _ = pressing.try_with(|p| *p = true);
             if !reduce_motion() {
                 let spec = MotionSpec::new(KeyframeTiming::new(50.0).easing(Easing::EaseOut))
                     .values(MotionChannel::ScaleX, [1.0, 0.88])
@@ -347,7 +347,9 @@ pub fn action_button(
             if is_pure_submenu {
                 return;
             }
-            let was = pressing.with(|p| std::mem::replace(p, false));
+            let was = pressing
+                .try_with(|p| std::mem::replace(p, false))
+                .unwrap_or(false);
             if !was || reduce_motion() {
                 return;
             }
@@ -357,7 +359,7 @@ pub fn action_button(
             let _ = press_motion.play(spec);
         })
         .on_press(move || {
-            pressing.with(|p| *p = false);
+            let _ = pressing.try_with(|p| *p = false);
             if is_pure_submenu {
                 return;
             }
@@ -371,11 +373,13 @@ pub fn action_button(
                 return;
             }
             if show_confirm() && !deferred_wait {
-                confirmed.set(true);
-                let tok = confirm_token.with(|t| {
-                    *t += 1;
-                    *t
-                });
+                let _ = confirmed.try_set(true);
+                let tok = confirm_token
+                    .try_with(|t| {
+                        *t += 1;
+                        *t
+                    })
+                    .unwrap_or(0);
                 spawn(async move {
                     timer(Duration::from_millis(240)).await;
                     if confirm_token.try_with(|t| *t == tok).unwrap_or(false) {

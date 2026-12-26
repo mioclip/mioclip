@@ -9,7 +9,7 @@ pub(super) struct DetachedBubbleEntry {
     pub bubble_id: u64,
     pub win: WindowRef,
     pub state_sig: Signal<ResultBubbleState>,
-    pub card_session: Option<crate::ui::card_view::CardSessionHandle>,
+    pub card_session: Option<crate::ui::ui_engine::CardSessionHandle>,
     pub always_on_top: Signal<bool>,
     pub auto_dismiss: bool,
 }
@@ -217,7 +217,7 @@ pub(super) fn build_open_detached_bubble(
                 let state_sig_entry = owner_pin.run(|| signal(res.clone()));
                 let card_session_entry = res.card.clone().map(|card_init| {
                     owner_pin.run(|| {
-                        crate::ui::card_view::CardSessionHandle::new(
+                        crate::ui::ui_engine::CardSessionHandle::new(
                             mioclip_exec::ui::WindowId(bubble_id_for_entry),
                             card_init,
                         )
@@ -354,7 +354,7 @@ pub(super) fn build_open_detached_bubble(
                                     let sess_for_ev = pinned_session.clone();
                                     let sess_for_ev_v = pinned_session.clone();
                                     let b_ev_v = b_ev.clone();
-                                    let card_cbs = crate::ui::card_view::CardCallbacks {
+                                    let card_cbs = crate::ui::ui_engine::CardCallbacks {
                                         on_copy: Rc::new(move |txt| {
                                             if b_card_cp.copy_text(&txt) {
                                                 flash(t_owned("已复制"));

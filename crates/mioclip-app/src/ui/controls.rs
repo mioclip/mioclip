@@ -178,7 +178,7 @@ pub fn apple_token_picker(
                     })
                     .active(|s| s.opacity(0.75))
                     .on_press(move || {
-                        open.set(false);
+                        let _ = open.try_set(false);
                         on_ins(&tok_val);
                     })
                     .child(label_col)
@@ -209,35 +209,38 @@ pub fn apple_token_picker(
         .on_open_change(move |ev: &PopoverEvent| {
             if let PopoverEvent::OpenChange(next, _) = ev {
                 if *next {
-                    pop_placement.set(Placement::Bottom);
-                    max_list_h.set(280.0);
+                    let _ = pop_placement.try_set(Placement::Bottom);
+                    let _ = max_list_h.try_set(280.0);
                 }
-                open.set(*next);
+                let _ = open.try_set(*next);
             }
         })
         .on_position(move |ev: &PopoverEvent| {
             if let PopoverEvent::Position(placed, bounds, _avail) = ev {
+                let Some(cur_max_h) = untracked(|| max_list_h.try_get()) else {
+                    return;
+                };
                 let win_h = untracked(|| window().height.0);
                 if *placed == Placement::Bottom {
                     let room_below = (win_h - bounds.origin.y.0 - 16.0).max(0.0);
                     let room_above = (bounds.origin.y.0 - 34.0 - 16.0).max(0.0);
                     if room_below < 260.0 && room_above > room_below {
-                        pop_placement.set(Placement::Top);
+                        let _ = pop_placement.try_set(Placement::Top);
                         let h = (room_above - 12.0).clamp(140.0, 290.0);
-                        if (h - max_list_h.get_untracked()).abs() > 1.0 {
-                            max_list_h.set(h);
+                        if (h - cur_max_h).abs() > 1.0 {
+                            let _ = max_list_h.try_set(h);
                         }
                     } else {
                         let h = (room_below - 12.0).clamp(120.0, 290.0);
-                        if (h - max_list_h.get_untracked()).abs() > 1.0 {
-                            max_list_h.set(h);
+                        if (h - cur_max_h).abs() > 1.0 {
+                            let _ = max_list_h.try_set(h);
                         }
                     }
                 } else {
                     let room_above = (bounds.bottom().0 - 16.0).max(0.0);
                     let h = (room_above - 12.0).clamp(120.0, 290.0);
-                    if (h - max_list_h.get_untracked()).abs() > 1.0 {
-                        max_list_h.set(h);
+                    if (h - cur_max_h).abs() > 1.0 {
+                        let _ = max_list_h.try_set(h);
                     }
                 }
             }

@@ -36,7 +36,7 @@ use nsh_testing::{Headless, windowed_root, windowed_root_with};
 
 #[test]
 fn ui_engine_reorderable_list_drag_and_event() -> Result<(), String> {
-    use mioclip_app::ui::card_view::{CardCallbacks, CardSessionHandle, render_card_session};
+    use mioclip_app::ui::ui_engine::{CardCallbacks, CardSessionHandle, render_card_session};
     use mioclip_exec::ui::{ResultCardDoc, WindowId};
     use nsh_core::prelude::*;
 
@@ -173,7 +173,7 @@ fn ui_engine_reorderable_list_drag_and_event() -> Result<(), String> {
 #[test]
 fn detached_resizable_frameless_card_scrolls_blocks_with_pinned_header() -> Result<(), String> {
     use mioclip_app::ui::action_bar::{BarPlace, ResultBubbleState, pinned_card_session};
-    use mioclip_app::ui::card_view::{CardCallbacks, CardSessionHandle};
+    use mioclip_app::ui::ui_engine::{CardCallbacks, CardSessionHandle};
     use mioclip_exec::ui::{ResultCardDoc, WindowId};
     use nsh_core::prelude::*;
 
@@ -314,7 +314,7 @@ fn detached_resizable_frameless_card_scrolls_blocks_with_pinned_header() -> Resu
 
 #[test]
 fn ui_engine_keyboard_nav_shortcuts_ime_and_escape_stack() -> Result<(), String> {
-    use mioclip_app::ui::card_view::{CardCallbacks, CardSessionHandle, render_card_session};
+    use mioclip_app::ui::ui_engine::{CardCallbacks, CardSessionHandle, render_card_session};
     use mioclip_exec::ui::{
         ExecutionId, ResultCardDoc, UiEnvelope, UiOp, UiUpdate, ViewId, WindowId,
     };
@@ -941,7 +941,7 @@ fn card_set_values_clears_input_and_destructive_confirm_enter_does_not_delete() 
 
 #[test]
 fn card_reset_keeps_view_id_one_and_remounts_fresh_ui() -> Result<(), String> {
-    use mioclip_app::ui::card_view::{CardCallbacks, CardSessionHandle, render_card_session};
+    use mioclip_app::ui::ui_engine::{CardCallbacks, CardSessionHandle, render_card_session};
     use mioclip_exec::ui::{
         ExecutionId, ResultCardDoc, UiEnvelope, UiOp, UiUpdate, ViewId, WindowId,
     };

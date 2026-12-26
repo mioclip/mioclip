@@ -193,7 +193,11 @@ pub fn parse_iconify_id(raw: Option<&str>) -> Option<(String, String)> {
     if trimmed.is_empty() {
         return None;
     }
-    let body = if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("iconify:") {
+    let body = if trimmed
+        .as_bytes()
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"iconify:"))
+    {
         &trimmed[8..]
     } else {
         return None;
@@ -215,7 +219,11 @@ fn parse_bare_iconify_pair(raw: &str) -> Option<(String, String)> {
 /// Normalizes `"lucide:sparkles"` or `"iconify:lucide:sparkles"` into `"iconify:lucide:sparkles"`.
 pub fn format_iconify_value(id: &str) -> Option<String> {
     let trimmed = id.trim();
-    let (prefix, name) = if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("iconify:") {
+    let (prefix, name) = if trimmed
+        .as_bytes()
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"iconify:"))
+    {
         parse_bare_iconify_pair(&trimmed[8..])?
     } else {
         parse_bare_iconify_pair(trimmed)?
@@ -917,6 +925,21 @@ mod tests {
         if let Some(dir) = icon_cache_dir() {
             let _ = std::fs::remove_file(cache_file_path_in(&dir, prefix, &name));
         }
+    }
+
+    #[test]
+    fn iconify_parsing_handles_multibyte_utf8_without_panicking() {
+        assert_eq!(parse_iconify_id(Some("text:AI翻译")), None);
+        assert_eq!(parse_iconify_id(Some("中文翻译")), None);
+        assert_eq!(format_iconify_value("text:AI翻译"), None);
+        assert_eq!(
+            parse_iconify_id(Some("iconify:lucide:sparkles")),
+            Some(("lucide".to_owned(), "sparkles".to_owned()))
+        );
+        assert_eq!(
+            format_iconify_value("lucide:sparkles"),
+            Some("iconify:lucide:sparkles".to_owned())
+        );
     }
 
     #[test]

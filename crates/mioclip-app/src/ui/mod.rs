@@ -8,7 +8,6 @@ pub type ChangeCallback = Rc<dyn Fn(&str, &str, bool)>;
 pub mod about;
 pub mod action_bar;
 pub mod backup;
-pub mod card_view;
 pub mod controls;
 pub mod diagnostic_log_modal;
 pub mod extensions;
@@ -28,4 +27,5 @@ pub mod surface;
 #[cfg(debug_assertions)]
 pub mod test_scenes;
 pub mod theme;
+pub mod ui_engine;
 pub mod update_card;

@@ -1313,7 +1313,7 @@ fn result_bubble_markdown_scroll_top_bar_and_pin_callback() -> Result<(), String
 #[test]
 fn result_card_multi_event_select_toggle_canvas_svg_and_patch() -> Result<(), String> {
     use mioclip_app::ui::action_bar::{BarPlace, ResultBubbleState, result_bubble_with_card};
-    use mioclip_app::ui::card_view::CardCallbacks;
+    use mioclip_app::ui::ui_engine::CardCallbacks;
     use mioclip_exec::card::{CardEventPayload, CardNodePatch, ResultCardDoc};
     use nsh_core::prelude::*;
 

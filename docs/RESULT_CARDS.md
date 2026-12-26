@@ -477,7 +477,7 @@ mioclip.showUI({
   - 协议、纯 Rust 状态模型与事务引擎：`crates/mioclip-exec/src/ui/`（`mod.rs`、`schema.rs`、`ops.rs`、`sanitize.rs`、`normalize.rs`、`model/`（`mod.rs`、`patch.rs`、`v1_compat.rs`）、`runtime.rs`、`tests.rs`；保留 `pub use ui as card;` 兼容重导出）
   - 跨平台朗读：`crates/mioclip-exec/src/speak.rs`
   - JS API / `fetchAll` / `onUIAction`：`crates/mioclip-exec/src/javascript/`、`crates/mioclip-exec/src/module_rt.rs`
-  - 原生 NSH keyed `each()` 渲染器：`crates/mioclip-app/src/ui/card_view/`（`mod.rs`、`store.rs`、`style.rs`、`containers.rs`、`display.rs`、`controls.rs`、`interaction.rs`）
+  - 原生 NSH keyed `each()` 渲染器：`crates/mioclip-app/src/ui/ui_engine/`（`mod.rs`、`store.rs`、`style.rs`、`containers.rs`、`display.rs`、`controls.rs`、`interaction.rs`）
   - 气泡壳与 Pin 窗口：`crates/mioclip-app/src/ui/action_bar/`、`crates/mioclip-app/src/ui/shell/`
 
 ---

@@ -428,7 +428,7 @@ pub fn result_bubble(
 pub fn result_bubble_with_card(
     state: ResultBubbleState,
     card_doc_sig: Option<Signal<mioclip_exec::card::ResultCardDoc>>,
-    card_cbs: Option<crate::ui::card_view::CardCallbacks>,
+    card_cbs: Option<crate::ui::ui_engine::CardCallbacks>,
     on_copy: impl Fn(ResultCopyPayload) + 'static,
     on_paste: impl Fn(String) + 'static,
     on_pin: impl Fn(ResultBubbleState) + 'static,
@@ -455,8 +455,8 @@ pub fn result_bubble_with_card(
 #[allow(clippy::too_many_arguments)]
 pub fn result_bubble_with_session(
     state: ResultBubbleState,
-    card_session: Option<crate::ui::card_view::CardSessionHandle>,
-    card_cbs: Option<crate::ui::card_view::CardCallbacks>,
+    card_session: Option<crate::ui::ui_engine::CardSessionHandle>,
+    card_cbs: Option<crate::ui::ui_engine::CardCallbacks>,
     on_copy: impl Fn(ResultCopyPayload) + 'static,
     on_paste: impl Fn(String) + 'static,
     on_pin: impl Fn(ResultBubbleState) + 'static,
@@ -513,7 +513,7 @@ pub fn pinned_card_bubble(
     always_on_top: Signal<bool>,
     on_toggle_top: impl Fn() + 'static,
     card_doc_sig: Signal<mioclip_exec::card::ResultCardDoc>,
-    card_cbs: crate::ui::card_view::CardCallbacks,
+    card_cbs: crate::ui::ui_engine::CardCallbacks,
     on_copy: impl Fn(ResultCopyPayload) + 'static,
     on_paste: impl Fn(String) + 'static,
     on_close: impl Fn() + 'static,
@@ -541,8 +541,8 @@ pub fn pinned_card_session(
     feedback: Signal<Option<SharedString>>,
     always_on_top: Signal<bool>,
     on_toggle_top: impl Fn() + 'static,
-    card_session: crate::ui::card_view::CardSessionHandle,
-    card_cbs: crate::ui::card_view::CardCallbacks,
+    card_session: crate::ui::ui_engine::CardSessionHandle,
+    card_cbs: crate::ui::ui_engine::CardCallbacks,
     on_copy: impl Fn(ResultCopyPayload) + 'static,
     on_paste: impl Fn(String) + 'static,
     on_close: impl Fn() + 'static,
@@ -571,8 +571,8 @@ fn render_result_bubble_inner(
     feedback: Option<Signal<Option<SharedString>>>,
     always_on_top: Option<Signal<bool>>,
     card_doc_sig: Option<Signal<mioclip_exec::card::ResultCardDoc>>,
-    card_session_opt: Option<crate::ui::card_view::CardSessionHandle>,
-    card_cbs: Option<crate::ui::card_view::CardCallbacks>,
+    card_session_opt: Option<crate::ui::ui_engine::CardSessionHandle>,
+    card_cbs: Option<crate::ui::ui_engine::CardCallbacks>,
     on_copy: Rc<dyn Fn(ResultCopyPayload)>,
     on_paste: Rc<dyn Fn(String)>,
     on_pin: Option<Rc<dyn Fn(ResultBubbleState)>>,
@@ -666,7 +666,7 @@ fn render_result_bubble_inner(
     {
         let session = card_session_opt.unwrap_or_else(|| {
             let doc_sig = card_doc_sig.unwrap_or_else(|| signal(card_initial.clone()));
-            let s = crate::ui::card_view::CardSessionHandle::new(
+            let s = crate::ui::ui_engine::CardSessionHandle::new(
                 mioclip_exec::ui::WindowId(state.bubble_id),
                 doc_sig.get_untracked(),
             );
@@ -698,7 +698,7 @@ fn render_result_bubble_inner(
             let on_tg = on_toggle_top.clone();
             let st_pn = state_for_pin.clone();
             let sess_pn = session.clone();
-            crate::ui::card_view::CardCallbacks {
+            crate::ui::ui_engine::CardCallbacks {
                 on_copy: Rc::new(move |t| on_cp(ResultCopyPayload::Text(t))),
                 on_paste: Rc::new(move |t| on_ps(t)),
                 on_pin: Rc::new(move || {
@@ -721,7 +721,7 @@ fn render_result_bubble_inner(
             .unwrap_or_else(|| state.text.clone());
         let on_open_settings_cb = Rc::clone(&fallback_cbs.on_open_settings);
         let card_body = if is_resizable {
-            crate::ui::card_view::render_card_session_fill(
+            crate::ui::ui_engine::render_card_session_fill(
                 session.clone(),
                 source_for_card,
                 detached,
@@ -733,7 +733,7 @@ fn render_result_bubble_inner(
             } else {
                 Some((card_h - 57.0).max(80.0))
             };
-            crate::ui::card_view::render_card_session(
+            crate::ui::ui_engine::render_card_session(
                 session.clone(),
                 source_for_card,
                 detached,
@@ -886,7 +886,7 @@ fn render_result_bubble_inner(
                                 .window_drag(detached)
                                 .child(back_btn_el)
                                 .child(card_icon_opt.as_deref().map(|ic| {
-                                    crate::ui::card_view::render_icon_or_svg(
+                                    crate::ui::ui_engine::render_icon_or_svg(
                                         ic,
                                         18.0,
                                         AdaptiveColor::rgb(0x007AFF, 0x0A84FF),
@@ -986,7 +986,7 @@ fn render_result_bubble_inner(
                                 .window_drag(detached)
                                 .child(back_btn_el)
                                 .child(card_icon_opt.as_deref().map(|ic| {
-                                    crate::ui::card_view::render_icon_or_svg(
+                                    crate::ui::ui_engine::render_icon_or_svg(
                                         ic,
                                         16.0,
                                         AdaptiveColor::rgb(0x007AFF, 0x0A84FF),

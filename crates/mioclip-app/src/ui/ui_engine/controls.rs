@@ -15,16 +15,16 @@ use serde_json::Value;
 use crate::{
     i18n::t_owned,
     ui::{
-        card_view::{
+        controls::{apple_select, apple_switch, button_tooltip},
+        icons::{IconName, icon},
+        surface::{text_muted, text_primary},
+        ui_engine::{
             interaction::ViewCtx,
             style::{
                 apply_reactive_style_and_visibility, render_icon_or_svg, resolve_card_color,
                 resolve_node_style, wrap_rect,
             },
         },
-        controls::{apple_select, apple_switch, button_tooltip},
-        icons::{IconName, icon},
-        surface::{text_muted, text_primary},
     },
 };
 
@@ -430,7 +430,7 @@ pub(crate) fn render_control_node(
                         .hover(|s| s.bg(move || theme().muted))
                         .active(|s| s.opacity(0.8))
                         .on_press(move || {
-                            open.set(false);
+                            let _ = open.try_set(false);
                             if let Some(spec) = &press_spec {
                                 ctx_it.dispatch_spec(spec, "press", "menu", &mid, None, false);
                             }
@@ -464,14 +464,17 @@ pub(crate) fn render_control_node(
                 .on_open_change(move |ev: &PopoverEvent| {
                     if let PopoverEvent::OpenChange(next, _) = ev {
                         if *next {
-                            pop_placement.set(init_placement);
-                            max_list_h.set(280.0);
+                            let _ = pop_placement.try_set(init_placement);
+                            let _ = max_list_h.try_set(280.0);
                         }
-                        open.set(*next);
+                        let _ = open.try_set(*next);
                     }
                 })
                 .on_position(move |ev: &PopoverEvent| {
                     if let PopoverEvent::Position(placed, bounds, _avail) = ev {
+                        let Some(cur_max_h) = untracked(|| max_list_h.try_get()) else {
+                            return;
+                        };
                         let win_h = untracked(|| window().height.0);
                         let item_count = ns_menu
                             .and_then(|s| untracked(|| s.try_get()))
@@ -486,32 +489,32 @@ pub(crate) fn render_control_node(
                         if pmode_pos == "auto" {
                             if *placed == Placement::Bottom {
                                 if room_below < est_h && room_above > room_below {
-                                    pop_placement.set(Placement::Top);
+                                    let _ = pop_placement.try_set(Placement::Top);
                                     let h = (room_above - 8.0).clamp(96.0, 280.0);
-                                    if (h - max_list_h.get_untracked()).abs() > 1.0 {
-                                        max_list_h.set(h);
+                                    if (h - cur_max_h).abs() > 1.0 {
+                                        let _ = max_list_h.try_set(h);
                                     }
                                 } else {
                                     let h = (room_below - 8.0).clamp(96.0, 280.0);
-                                    if (h - max_list_h.get_untracked()).abs() > 1.0 {
-                                        max_list_h.set(h);
+                                    if (h - cur_max_h).abs() > 1.0 {
+                                        let _ = max_list_h.try_set(h);
                                     }
                                 }
                             } else {
                                 let h = (bounds.bottom().0 - 16.0).clamp(96.0, 280.0);
-                                if (h - max_list_h.get_untracked()).abs() > 1.0 {
-                                    max_list_h.set(h);
+                                if (h - cur_max_h).abs() > 1.0 {
+                                    let _ = max_list_h.try_set(h);
                                 }
                             }
                         } else if pmode_pos == "top" {
                             let h = (bounds.bottom().0 - 16.0).clamp(96.0, 280.0);
-                            if (h - max_list_h.get_untracked()).abs() > 1.0 {
-                                max_list_h.set(h);
+                            if (h - cur_max_h).abs() > 1.0 {
+                                let _ = max_list_h.try_set(h);
                             }
                         } else {
                             let h = (room_below - 8.0).clamp(96.0, 280.0);
-                            if (h - max_list_h.get_untracked()).abs() > 1.0 {
-                                max_list_h.set(h);
+                            if (h - cur_max_h).abs() > 1.0 {
+                                let _ = max_list_h.try_set(h);
                             }
                         }
                     }
@@ -1178,7 +1181,10 @@ pub(crate) fn render_control_node(
                         max_len,
                         is_multiline,
                     );
-                    let _ = local_val.try_set((ext_rev_sig.get_untracked(), clean.clone()));
+                    let _ = local_val.try_set((
+                        untracked(|| ext_rev_sig.try_get()).unwrap_or(0),
+                        clean.clone(),
+                    ));
                     ctx_chg.session.set_form_value_local(
                         ctx_chg.view_id,
                         &in_id_chg,
@@ -1230,7 +1236,10 @@ pub(crate) fn render_control_node(
                         max_len,
                         is_multiline,
                     );
-                    let _ = local_val.try_set((ext_rev_sig.get_untracked(), clean.clone()));
+                    let _ = local_val.try_set((
+                        untracked(|| ext_rev_sig.try_get()).unwrap_or(0),
+                        clean.clone(),
+                    ));
                     ctx_sub.session.set_form_value_local(
                         ctx_sub.view_id,
                         &in_id_sub,
