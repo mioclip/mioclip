@@ -1353,3 +1353,28 @@ fn normalize_single_patch_accepts_youdao_children_with_inline_style_and_rejects_
         "unexpected error: {err}"
     );
 }
+
+#[test]
+fn parse_and_patch_reject_deeply_nested_json_before_deserializing() {
+    use crate::ui::normalize::parse_card_doc_json;
+
+    let mut nested = String::new();
+    for _ in 0..60 {
+        nested.push_str(r#"{"a":"#);
+    }
+    nested.push('1');
+    for _ in 0..60 {
+        nested.push('}');
+    }
+    let err = parse_card_doc_json(&nested).unwrap_err();
+    assert!(
+        err.contains("nesting depth exceeds limit"),
+        "unexpected error: {err}"
+    );
+
+    let err_patch = normalize_single_patch_json("root", &nested).unwrap_err();
+    assert!(
+        err_patch.contains("nesting depth exceeds limit"),
+        "unexpected error: {err_patch}"
+    );
+}

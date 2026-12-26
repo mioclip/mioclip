@@ -96,22 +96,29 @@ pub(super) fn register_async_bindings<'js>(
         let tx_w = sleep_async_tx.clone();
         let ac_w = Arc::clone(&sleep_async_cancel);
         let ec_w = sleep_async_ext.clone();
-        std::thread::spawn(move || {
-            let target_end = Instant::now() + wait_dur;
-            loop {
-                if ac_w.load(Ordering::Acquire)
-                    || ec_w.as_ref().is_some_and(|f| f.load(Ordering::Acquire))
-                {
-                    break;
+        let spawned = std::thread::Builder::new()
+            .name("js-async-sleep".to_owned())
+            .spawn(move || {
+                let target_end = Instant::now() + wait_dur;
+                loop {
+                    if ac_w.load(Ordering::Acquire)
+                        || ec_w.as_ref().is_some_and(|f| f.load(Ordering::Acquire))
+                    {
+                        break;
+                    }
+                    let cur = Instant::now();
+                    if cur >= target_end {
+                        break;
+                    }
+                    std::thread::sleep((target_end - cur).min(Duration::from_millis(25)));
                 }
-                let cur = Instant::now();
-                if cur >= target_end {
-                    break;
-                }
-                std::thread::sleep((target_end - cur).min(Duration::from_millis(25)));
-            }
-            let _ = tx_w.send(AsyncTaskResult::Sleep(id));
-        });
+                let _ = tx_w.send(AsyncTaskResult::Sleep(id));
+            });
+        if spawned.is_err() {
+            let mut p = sleep_async_pending.borrow_mut();
+            *p = p.saturating_sub(1);
+            return -1.0;
+        }
         id as f64
     })
     .map_err(|e| ExecError::JavaScript(e.to_string()))?;
@@ -185,7 +192,9 @@ pub(super) fn register_async_bindings<'js>(
                 let ac_w = Arc::clone(&fa_cancel);
                 let ec_w = fa_ext.clone();
                 let log_scope_w = fa_log_scope.clone();
-                std::thread::spawn(move || {
+                let spawned = std::thread::Builder::new()
+                    .name("js-async-fetch".to_owned())
+                    .spawn(move || {
                     let mut cancel_flags = vec![ac_w];
                     if let Some(ec) = ec_w {
                         cancel_flags.push(ec);
@@ -230,6 +239,11 @@ pub(super) fn register_async_bindings<'js>(
                     };
                     let _ = tx_w.send(AsyncTaskResult::Fetch(id, val));
                 });
+                if spawned.is_err() {
+                    let mut p = fa_pending.borrow_mut();
+                    *p = p.saturating_sub(1);
+                    return -1.0;
+                }
                 id as f64
             },
         )
@@ -313,77 +327,84 @@ pub(super) fn register_async_bindings<'js>(
             let data_dir_quota = current_data_dir_quota();
             let cache_dir_quota = current_cache_dir_quota();
             let secret_dir = current_download_secret_dir(data_dir_quota.as_ref());
-            std::thread::spawn(move || {
-                let mut cancel_flags = vec![ac_w];
-                if let Some(ec) = ec_w {
-                    cancel_flags.push(ec);
-                }
-                let Some(_permit) = sem_w.acquire(&cancel_flags) else {
-                    let _ = tx_w.send(AsyncTaskResult::Download(
-                        id,
-                        serde_json::json!({
-                            "status": 0,
-                            "statusText": "Request cancelled",
-                            "ok": false,
-                            "path": "",
-                            "bytes": 0,
-                            "contentType": "",
-                            "cached": false,
-                            "error": "Request cancelled"
-                        }),
-                    ));
-                    return;
-                };
-                let val = match execute_single_download(
-                    &url,
-                    &dest_path,
-                    &fetch_opts,
-                    overwrite,
-                    max_bytes,
-                    effective_timeout,
-                    &cancel_flags,
-                    data_dir_quota.as_ref(),
-                    cache_dir_quota.as_ref(),
-                    secret_dir.as_deref(),
-                ) {
-                    Ok(r) => {
-                        tracing::info!(
-                            url = %log_url,
-                            status = r.status,
-                            bytes = r.bytes,
-                            cached = r.cached,
-                            "async download completed"
-                        );
-                        serde_json::json!({
-                            "status": r.status,
-                            "statusText": r.status_text,
-                            "ok": r.ok,
-                            "path": r.path,
-                            "bytes": r.bytes,
-                            "contentType": r.content_type,
-                            "cached": r.cached
-                        })
+            let spawned = std::thread::Builder::new()
+                .name("js-async-download".to_owned())
+                .spawn(move || {
+                    let mut cancel_flags = vec![ac_w];
+                    if let Some(ec) = ec_w {
+                        cancel_flags.push(ec);
                     }
-                    Err(e) => {
-                        tracing::warn!(url = %log_url, error = %e, "async download error");
-                        mioclip_core::diag_log::warn(
-                            &log_scope_w,
-                            &format!("download failed ({log_url}): {e}"),
-                        );
-                        serde_json::json!({
-                            "status": 500,
-                            "statusText": e,
-                            "ok": false,
-                            "path": "",
-                            "bytes": 0,
-                            "contentType": "",
-                            "cached": false,
-                            "error": e
-                        })
-                    }
-                };
-                let _ = tx_w.send(AsyncTaskResult::Download(id, val));
-            });
+                    let Some(_permit) = sem_w.acquire(&cancel_flags) else {
+                        let _ = tx_w.send(AsyncTaskResult::Download(
+                            id,
+                            serde_json::json!({
+                                "status": 0,
+                                "statusText": "Request cancelled",
+                                "ok": false,
+                                "path": "",
+                                "bytes": 0,
+                                "contentType": "",
+                                "cached": false,
+                                "error": "Request cancelled"
+                            }),
+                        ));
+                        return;
+                    };
+                    let val = match execute_single_download(
+                        &url,
+                        &dest_path,
+                        &fetch_opts,
+                        overwrite,
+                        max_bytes,
+                        effective_timeout,
+                        &cancel_flags,
+                        data_dir_quota.as_ref(),
+                        cache_dir_quota.as_ref(),
+                        secret_dir.as_deref(),
+                    ) {
+                        Ok(r) => {
+                            tracing::info!(
+                                url = %log_url,
+                                status = r.status,
+                                bytes = r.bytes,
+                                cached = r.cached,
+                                "async download completed"
+                            );
+                            serde_json::json!({
+                                "status": r.status,
+                                "statusText": r.status_text,
+                                "ok": r.ok,
+                                "path": r.path,
+                                "bytes": r.bytes,
+                                "contentType": r.content_type,
+                                "cached": r.cached
+                            })
+                        }
+                        Err(e) => {
+                            tracing::warn!(url = %log_url, error = %e, "async download error");
+                            mioclip_core::diag_log::warn(
+                                &log_scope_w,
+                                &format!("download failed ({log_url}): {e}"),
+                            );
+                            serde_json::json!({
+                                "status": 500,
+                                "statusText": e,
+                                "ok": false,
+                                "path": "",
+                                "bytes": 0,
+                                "contentType": "",
+                                "cached": false,
+                                "error": e
+                            })
+                        }
+                    };
+                    let _ = tx_w.send(AsyncTaskResult::Download(id, val));
+                });
+            if spawned.is_err() {
+                let mut p = da_pending.borrow_mut();
+                *p = p.saturating_sub(1);
+                return -1.0;
+            }
             id as f64
         },
     )

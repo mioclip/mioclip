@@ -328,15 +328,19 @@ pub(super) fn register_sync_net_bindings<'js>(
                 if has_localhost {
                     allow_foreground_process();
                 }
+                const MAX_FETCH_ALL_BODY_BYTES: u64 = 2 * 1024 * 1024;
                 let (tx, rx) = std::sync::mpsc::channel::<(usize, serde_json::Value)>();
                 let mut handles = Vec::with_capacity(total);
                 for (idx, req) in capped.into_iter().enumerate() {
                     let tx_i = tx.clone();
+                    let tx_err = tx.clone();
                     let worker_timeout = Duration::from_millis(
                         req.timeout.unwrap_or(15_000).clamp(500, 60_000),
                     )
                     .min(total_remaining);
-                    handles.push(std::thread::spawn(move || {
+                    let spawned = std::thread::Builder::new()
+                        .name("js-fetch-all".to_owned())
+                        .spawn(move || {
                         let agent = crate::http::agent(worker_timeout, false);
                         let method = req
                             .method
@@ -359,7 +363,7 @@ pub(super) fn register_sync_net_bindings<'js>(
                                     Ok(mut r) => {
                                         let status = r.status().as_u16();
                                         let ok = (200..300).contains(&status);
-                                        match r.body_mut().read_to_string() {
+                                        match r.body_mut().with_config().limit(MAX_FETCH_ALL_BODY_BYTES).read_to_string() {
                                             Ok(text) => serde_json::json!({ "status": status, "statusText": "", "ok": ok, "body": text }),
                                             Err(e) => serde_json::json!({ "status": status, "statusText": "", "ok": false, "body": "", "error": e.to_string() }),
                                         }
@@ -378,7 +382,7 @@ pub(super) fn register_sync_net_bindings<'js>(
                                     Ok(mut r) => {
                                         let status = r.status().as_u16();
                                         let ok = (200..300).contains(&status);
-                                        match r.body_mut().read_to_string() {
+                                        match r.body_mut().with_config().limit(MAX_FETCH_ALL_BODY_BYTES).read_to_string() {
                                             Ok(text) => serde_json::json!({ "status": status, "statusText": "", "ok": ok, "body": text }),
                                             Err(e) => serde_json::json!({ "status": status, "statusText": "", "ok": false, "body": "", "error": e.to_string() }),
                                         }
@@ -397,7 +401,7 @@ pub(super) fn register_sync_net_bindings<'js>(
                                     Ok(mut r) => {
                                         let status = r.status().as_u16();
                                         let ok = (200..300).contains(&status);
-                                        match r.body_mut().read_to_string() {
+                                        match r.body_mut().with_config().limit(MAX_FETCH_ALL_BODY_BYTES).read_to_string() {
                                             Ok(text) => serde_json::json!({ "status": status, "statusText": "", "ok": ok, "body": text }),
                                             Err(e) => serde_json::json!({ "status": status, "statusText": "", "ok": false, "body": "", "error": e.to_string() }),
                                         }
@@ -409,7 +413,16 @@ pub(super) fn register_sync_net_bindings<'js>(
                             }
                         };
                         let _ = tx_i.send((idx, resp_val));
-                    }));
+                    });
+                    match spawned {
+                        Ok(h) => handles.push(h),
+                        Err(e) => {
+                            let _ = tx_err.send((
+                                idx,
+                                serde_json::json!({ "status": 0, "statusText": "", "ok": false, "body": "", "error": e.to_string() }),
+                            ));
+                        }
+                    }
                 }
                 drop(tx);
                 let mut ordered = vec![serde_json::Value::Null; total];
@@ -574,7 +587,9 @@ pub(super) fn register_sync_net_bindings<'js>(
                 let quota_w = data_dir_quota.clone();
                 let cache_quota_w = cache_dir_quota.clone();
                 let secret_dir_w = secret_dir.clone();
-                handles.push(std::thread::spawn(move || {
+                if let Ok(h) = std::thread::Builder::new()
+                    .name("js-download-all".to_owned())
+                    .spawn(move || {
                     let mut cancel_flags = vec![batch_c_w];
                     if let Some(ec) = ext_c_w {
                         cancel_flags.push(ec);
@@ -647,7 +662,9 @@ pub(super) fn register_sync_net_bindings<'js>(
                             break;
                         }
                     }
-                }));
+                }) {
+                    handles.push(h);
+                }
             }
             drop(tx);
 

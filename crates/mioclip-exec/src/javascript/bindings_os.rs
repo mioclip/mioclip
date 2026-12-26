@@ -159,11 +159,14 @@ pub(super) fn register_os_and_process_bindings<'js>(
                 };
 
                 let stdin_handle = stdin_text.and_then(|text| {
-                    child.stdin.take().map(|mut stdin| {
-                        std::thread::spawn(move || {
-                            use std::io::Write;
-                            let _ = stdin.write_all(text.as_bytes());
-                        })
+                    child.stdin.take().and_then(|mut stdin| {
+                        std::thread::Builder::new()
+                            .name("js-run-stdin".to_owned())
+                            .spawn(move || {
+                                use std::io::Write;
+                                let _ = stdin.write_all(text.as_bytes());
+                            })
+                            .ok()
                     })
                 });
 
@@ -172,23 +175,29 @@ pub(super) fn register_os_and_process_bindings<'js>(
                 // the direct child exits can never hang the worker thread past deadline/cancel.
                 const MAX_RUN_OUTPUT_BYTES: u64 = 4 * 1024 * 1024;
                 let (out_tx, out_rx) = std::sync::mpsc::channel::<Vec<u8>>();
-                let has_stdout = child.stdout.take().map(|out| {
-                    std::thread::spawn(move || {
-                        use std::io::Read;
-                        let mut b = Vec::new();
-                        let _ = out.take(MAX_RUN_OUTPUT_BYTES).read_to_end(&mut b);
-                        let _ = out_tx.send(b);
-                    });
+                let has_stdout = child.stdout.take().and_then(|out| {
+                    std::thread::Builder::new()
+                        .name("js-run-stdout".to_owned())
+                        .spawn(move || {
+                            use std::io::Read;
+                            let mut b = Vec::new();
+                            let _ = out.take(MAX_RUN_OUTPUT_BYTES).read_to_end(&mut b);
+                            let _ = out_tx.send(b);
+                        })
+                        .ok()
                 });
 
                 let (err_tx, err_rx) = std::sync::mpsc::channel::<Vec<u8>>();
-                let has_stderr = child.stderr.take().map(|err| {
-                    std::thread::spawn(move || {
-                        use std::io::Read;
-                        let mut b = Vec::new();
-                        let _ = err.take(MAX_RUN_OUTPUT_BYTES).read_to_end(&mut b);
-                        let _ = err_tx.send(b);
-                    });
+                let has_stderr = child.stderr.take().and_then(|err| {
+                    std::thread::Builder::new()
+                        .name("js-run-stderr".to_owned())
+                        .spawn(move || {
+                            use std::io::Read;
+                            let mut b = Vec::new();
+                            let _ = err.take(MAX_RUN_OUTPUT_BYTES).read_to_end(&mut b);
+                            let _ = err_tx.send(b);
+                        })
+                        .ok()
                 });
 
                 // Poll child process completion with 10ms ticks until deadline or cancel
@@ -339,10 +348,12 @@ pub(super) fn register_os_and_process_bindings<'js>(
                     #[cfg(windows)]
                     {
                         if let (Some(text), Some(mut stdin)) = (stdin_text, child.stdin.take()) {
-                            std::thread::spawn(move || {
-                                use std::io::Write;
-                                let _ = stdin.write_all(text.as_bytes());
-                            });
+                            let _ = std::thread::Builder::new()
+                                .name("js-spawn-stdin".to_owned())
+                                .spawn(move || {
+                                    use std::io::Write;
+                                    let _ = stdin.write_all(text.as_bytes());
+                                });
                         }
                     }
                     #[cfg(not(windows))]

@@ -19,6 +19,42 @@ const STRUCTURAL_KEYS: &[&str] = &[
     "replace",
 ];
 
+const MAX_RAW_JSON_DEPTH: usize = 40;
+
+fn check_raw_json_depth(raw: &str) -> Result<(), String> {
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for &b in raw.as_bytes() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'{' | b'[' => {
+                depth += 1;
+                if depth > MAX_RAW_JSON_DEPTH {
+                    return Err(format!(
+                        "UI update JSON nesting depth exceeds limit of {MAX_RAW_JSON_DEPTH}"
+                    ));
+                }
+            }
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 fn check_raw_json_budget(raw: &str) -> Result<(), String> {
     if raw.len() > MAX_UPDATE_JSON_BYTES {
         return Err(format!(
@@ -26,7 +62,7 @@ fn check_raw_json_budget(raw: &str) -> Result<(), String> {
             raw.len()
         ));
     }
-    Ok(())
+    check_raw_json_depth(raw)
 }
 
 /// Parses and sanitizes a `ResultCardDoc` JSON payload with pre-parse byte budget enforcement.

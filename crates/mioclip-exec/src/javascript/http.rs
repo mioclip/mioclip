@@ -135,9 +135,14 @@ pub(super) fn run_cancellable_http<T: Send + 'static>(
         return Err("Request cancelled".into());
     }
     let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = tx.send(f());
-    });
+    if let Err(e) = std::thread::Builder::new()
+        .name("js-http-worker".to_owned())
+        .spawn(move || {
+            let _ = tx.send(f());
+        })
+    {
+        return Err(format!("failed to spawn HTTP worker thread: {e}"));
+    }
     loop {
         match rx.recv_timeout(HTTP_CANCEL_POLL) {
             Ok(res) => return res,
