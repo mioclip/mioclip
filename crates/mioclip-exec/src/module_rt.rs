@@ -167,12 +167,6 @@ pub fn populate_module(
     let runtime = Runtime::new().map_err(|e| ExecError::JavaScript(e.to_string()))?;
     runtime.set_memory_limit(POPULATE_MEMORY_LIMIT);
 
-    let started = Instant::now();
-    let budget = timeout_ms.max(10);
-    runtime.set_interrupt_handler(Some(Box::new(move || {
-        started.elapsed().as_millis() as u64 > budget
-    })));
-
     let context = Context::full(&runtime).map_err(|e| ExecError::JavaScript(e.to_string()))?;
     let input_json =
         serde_json::to_string(&javascript::build_input_json(inv)).unwrap_or_else(|_| "{}".into());
@@ -311,6 +305,14 @@ function collect(arr, prefix, depth) {{
 return JSON.stringify(collect(list, [], 0));
 }})()"#
     );
+
+    // Start the interrupt clock right before JS evaluation so host Context/JSON setup
+    // under CPU contention does not eat into the module's execution budget.
+    let started = Instant::now();
+    let budget = timeout_ms.max(10);
+    runtime.set_interrupt_handler(Some(Box::new(move || {
+        started.elapsed().as_millis() as u64 > budget
+    })));
 
     context.with(|ctx| -> Result<Vec<DynamicModuleAction>, ExecError> {
         let val: rquickjs::Value = ctx.eval(runner).map_err(|e| {
@@ -718,13 +720,13 @@ defineExtension({
         let opts = HashMap::new();
         let non_math = test_inv("hello world", &opts);
         assert!(
-            populate_module(&src, None, &non_math, 50)
+            populate_module(&src, None, &non_math, 300)
                 .unwrap()
                 .is_empty()
         );
 
         let math = test_inv("12 * 34", &opts);
-        let actions = populate_module(&src, None, &math, 50).unwrap();
+        let actions = populate_module(&src, None, &math, 300).unwrap();
         assert_eq!(actions.len(), 1);
         assert_eq!(actions[0].title, "= 408");
         assert!(actions[0].has_primary);
@@ -759,7 +761,7 @@ exports.actions = (input) => [{
         );
         let opts = HashMap::new();
         let inv = test_inv("AbC", &opts);
-        let actions = populate_module(&src, None, &inv, 50).unwrap();
+        let actions = populate_module(&src, None, &inv, 300).unwrap();
         assert_eq!(actions.len(), 1);
         assert!(!actions[0].has_primary);
         assert_eq!(actions[0].submenu.len(), 2);
