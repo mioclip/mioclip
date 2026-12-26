@@ -116,27 +116,15 @@ pub(crate) struct Model {
 
 const DEFAULT_DEBUG_FILTER: &str = "mioclip_app=debug,mioclip_runtime=debug,mioclip_core=debug,mioclip_exec=debug,mioclip_ext=info";
 
-struct TeeWriter(Option<Arc<Mutex<File>>>);
+struct AsyncTeeWriter(std::sync::mpsc::SyncSender<Vec<u8>>);
 
-impl Write for TeeWriter {
+impl Write for AsyncTeeWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let _ = io::stderr().write_all(buf);
-        if let Some(file) = &self.0
-            && let Ok(mut guard) = file.lock()
-        {
-            let _ = guard.write_all(buf);
-            let _ = guard.flush();
-        }
+        let _ = self.0.try_send(buf.to_vec());
         Ok(buf.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        let _ = io::stderr().flush();
-        if let Some(file) = &self.0
-            && let Ok(mut guard) = file.lock()
-        {
-            let _ = guard.flush();
-        }
         Ok(())
     }
 }
@@ -162,7 +150,7 @@ pub(crate) fn init_tracing() {
         };
 
         let log_path: Option<PathBuf> = settings::local_dir().map(|dir| dir.join("mioclip.log"));
-        let file = log_path.as_ref().and_then(|path| {
+        let mut file: Option<File> = log_path.as_ref().and_then(|path| {
             if let Some(parent) = path.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
@@ -172,16 +160,93 @@ pub(crate) fn init_tracing() {
                 .truncate(true)
                 .open(path)
                 .ok()
-                .map(|f| Arc::new(Mutex::new(f)))
         });
+
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(1024);
+        let _ = std::thread::Builder::new()
+            .name("mioclip-log-writer".into())
+            .spawn(move || {
+                let mut stderr = io::stderr();
+                let write_chunk =
+                    |chunk: &[u8], stderr: &mut io::Stderr, file: &mut Option<File>| {
+                        let _ = stderr.write_all(chunk);
+                        if let Some(f) = file.as_mut() {
+                            let _ = f.write_all(chunk);
+                        }
+                    };
+                while let Ok(first) = rx.recv() {
+                    write_chunk(&first, &mut stderr, &mut file);
+                    while let Ok(more) = rx.try_recv() {
+                        write_chunk(&more, &mut stderr, &mut file);
+                    }
+                    let _ = stderr.flush();
+                    if let Some(f) = file.as_mut() {
+                        let _ = f.flush();
+                    }
+                }
+            });
 
         let _ = tracing_subscriber::fmt()
             .with_env_filter(filter)
             .with_ansi(false)
-            .with_writer(move || TeeWriter(file.clone()))
+            .with_writer(move || AsyncTeeWriter(tx.clone()))
             .try_init();
 
         tracing::info!(log_file = ?log_path, "MioClip debug tracing initialized");
+    });
+}
+
+static PANIC_HOOK_INIT: Once = Once::new();
+
+pub(crate) fn init_panic_hook() {
+    PANIC_HOOK_INIT.call_once(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let thread = std::thread::current();
+            let thread_name = thread.name().unwrap_or("<unnamed>");
+            let loc = info
+                .location()
+                .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+                .unwrap_or_else(|| "<unknown>".to_owned());
+            let payload = info
+                .payload()
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| info.payload().downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("<non-string panic payload>");
+            let unix_secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let local = stats::LocalNow::now();
+            let bt = std::backtrace::Backtrace::force_capture();
+            let report = format!(
+                "\n=== MioClip PANIC [{:04}-{:02}-{:02} hour={:02} unix={}] ===\nthread: {}\nlocation: {}\nmessage: {}\nbacktrace:\n{}\n",
+                local.year, local.month, local.day, local.hour, unix_secs, thread_name, loc, payload, bt
+            );
+            if let Some(dir) = settings::local_dir() {
+                let _ = std::fs::create_dir_all(&dir);
+                let crash_path = dir.join("mioclip-crash.log");
+                if let Ok(mut f) = OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&crash_path)
+                {
+                    let _ = f.write_all(report.as_bytes());
+                    let _ = f.flush();
+                    let _ = f.sync_all();
+                }
+                let log_path = dir.join("mioclip.log");
+                if log_path.exists()
+                    && let Ok(mut f) = OpenOptions::new().append(true).open(&log_path)
+                {
+                    let _ = f.write_all(report.as_bytes());
+                    let _ = f.flush();
+                    let _ = f.sync_all();
+                }
+            }
+            prev(info);
+        }));
     });
 }
 

@@ -46,7 +46,8 @@ use live::{macos_choose_file_script, parse_filter_extensions};
 #[cfg(test)]
 use model::clear_and_cancel;
 pub(crate) use model::{
-    BarFrame, LayoutSnapshot, MODEL, Model, PopupAnchor, PreparedAction, init_tracing,
+    BarFrame, LayoutSnapshot, MODEL, Model, PopupAnchor, PreparedAction, init_panic_hook,
+    init_tracing,
 };
 use model::{MAX_PENDING_UI_BYTES, MAX_PENDING_UI_ENVELOPES, UI_QUEUE_CV};
 use preview_deliver::*;

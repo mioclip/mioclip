@@ -57,6 +57,7 @@ static APP_INIT: Once = Once::new();
 pub fn ensure_app_initialized() {
     APP_INIT.call_once(|| {
         backend::init_tracing();
+        backend::init_panic_hook();
         backend::protocol::register_if_packaged();
         #[cfg(target_os = "macos")]
         {

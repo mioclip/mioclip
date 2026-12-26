@@ -1289,3 +1289,67 @@ fn replace_top_local_does_not_collide_with_host_execution_ids() {
         EnvelopeOutcome::Applied { .. }
     ));
 }
+
+#[test]
+fn normalize_single_patch_accepts_youdao_children_with_inline_style_and_rejects_map_speak() {
+    let ok_payload = json!({
+        "status": "ok",
+        "children": [
+            { "type": "text", "text": "hello", "size": "lg", "weight": "semibold" },
+            {
+                "type": "row",
+                "children": [{ "type": "text", "text": "CET4", "style": "examTag" }],
+                "gap": "xs",
+                "wrap": true
+            },
+            {
+                "type": "row",
+                "children": [
+                    { "type": "text", "text": "n.", "tone": "muted", "size": "xs", "style": { "minWidth": 26 } },
+                    { "type": "text", "text": "招呼", "size": "sm", "style": { "flex": 1 } }
+                ],
+                "gap": "xs",
+                "align": "start"
+            },
+            {
+                "type": "row",
+                "children": [
+                    { "type": "spacer", "size": 0 },
+                    { "type": "text", "text": "foo", "size": "sm", "style": { "flex": 1 } }
+                ],
+                "gap": "xs",
+                "align": "start"
+            },
+            { "type": "divider" },
+            {
+                "type": "row",
+                "children": [
+                    { "type": "button", "icon": "volume2", "speak": "hello", "tooltip": "朗读词头" },
+                    { "type": "button", "icon": "copy", "copy": "hello\nn. 招呼", "tooltip": "复制释义" }
+                ],
+                "gap": "xs"
+            }
+        ]
+    });
+    let ops = normalize_single_patch_json("youdao", &ok_payload.to_string())
+        .expect("valid youdao patch with inline style should deserialize");
+    assert_eq!(ops.len(), 2);
+
+    let bad_payload = json!({
+        "status": "ok",
+        "children": [
+            {
+                "type": "row",
+                "children": [
+                    { "type": "button", "icon": "volume2", "speak": { "l": { "i": "hello" } }, "tooltip": "朗读词头" }
+                ],
+                "gap": "xs"
+            }
+        ]
+    });
+    let err = normalize_single_patch_json("youdao", &bad_payload.to_string()).unwrap_err();
+    assert!(
+        err.contains("invalid children array: invalid type: map, expected a string"),
+        "unexpected error: {err}"
+    );
+}

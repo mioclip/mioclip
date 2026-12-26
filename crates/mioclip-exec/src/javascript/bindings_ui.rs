@@ -206,7 +206,13 @@ pub(super) fn register_ui_and_log_bindings<'js>(
                 true,
             ),
             Err(e) => {
-                tracing::warn!(id = %id, error = %e, "mioclip.patchUI rejected patch");
+                let preview: String = patch_json.chars().take(240).collect();
+                tracing::warn!(
+                    id = %id,
+                    error = %e,
+                    patch_preview = %preview,
+                    "mioclip.patchUI rejected patch"
+                );
                 false
             }
         }
