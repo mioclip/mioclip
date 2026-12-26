@@ -72,34 +72,43 @@ pub fn enumerate_running_gui_apps(include_all: bool) -> Vec<RunningApp> {
         hwnd: HWND,
         lparam: windows::Win32::Foundation::LPARAM,
     ) -> windows::core::BOOL {
-        let map_ref = unsafe { &mut *(lparam.0 as *mut HashMap<u32, String>) };
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if lparam.0 == 0 {
+                return true.into();
+            }
+            let map_ref = unsafe { &mut *(lparam.0 as *mut HashMap<u32, String>) };
 
-        let mut pid: u32 = 0;
-        unsafe {
-            windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        };
-        if pid == 0 {
-            return true.into();
-        }
+            let mut pid: u32 = 0;
+            unsafe {
+                windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(
+                    hwnd,
+                    Some(&mut pid),
+                );
+            };
+            if pid == 0 {
+                return true.into();
+            }
 
-        let title = window_title(hwnd);
-        if !title.is_empty()
-            && title != "Program Manager"
-            && title != "Windows 输入体验"
-            && title != "Windows Input Experience"
-        {
-            // Prefer longer / more informative titles for the same PID
-            map_ref
-                .entry(pid)
-                .and_modify(|existing| {
-                    if title.len() > existing.len() {
-                        *existing = title.clone();
-                    }
-                })
-                .or_insert(title);
-        }
+            let title = window_title(hwnd);
+            if !title.is_empty()
+                && title != "Program Manager"
+                && title != "Windows 输入体验"
+                && title != "Windows Input Experience"
+            {
+                // Prefer longer / more informative titles for the same PID
+                map_ref
+                    .entry(pid)
+                    .and_modify(|existing| {
+                        if title.len() > existing.len() {
+                            *existing = title.clone();
+                        }
+                    })
+                    .or_insert(title);
+            }
 
-        true.into()
+            true.into()
+        }))
+        .unwrap_or_else(|_| true.into())
     }
 
     let _ = unsafe {

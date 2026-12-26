@@ -109,6 +109,9 @@ pub struct ClipboardBackup {
     formats: Vec<FormatEntry>,
 }
 
+const MAX_BACKUP_FORMAT_BYTES: usize = 8 * 1024 * 1024;
+const MAX_BACKUP_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+
 impl ClipboardBackup {
     /// Snapshot every restorable format, leaving the clipboard untouched.
     ///
@@ -123,6 +126,7 @@ impl ClipboardBackup {
         let _session = ClipboardSession::open()?;
 
         let mut formats = Vec::new();
+        let mut total_bytes = 0usize;
         if unsafe { CountClipboardFormats() } > 0 {
             let mut format = 0u32;
             loop {
@@ -133,7 +137,18 @@ impl ClipboardBackup {
                 if is_skipped_format(format) {
                     continue;
                 }
-                if let Some(entry) = read_format(format) {
+                let limit = MAX_BACKUP_TOTAL_BYTES
+                    .saturating_sub(total_bytes)
+                    .min(MAX_BACKUP_FORMAT_BYTES);
+                if limit == 0 {
+                    tracing::debug!(
+                        total_bytes,
+                        "clipboard backup reached total size cap; skipping remaining formats"
+                    );
+                    break;
+                }
+                if let Some(entry) = read_format(format, limit) {
+                    total_bytes = total_bytes.saturating_add(entry.data.len());
                     formats.push(entry);
                 }
             }
@@ -377,17 +392,17 @@ fn note_lost_restore() {
     }
 }
 
-fn read_format(format: u32) -> Option<FormatEntry> {
+fn read_format(format: u32, max_bytes: usize) -> Option<FormatEntry> {
     // Enhanced metafiles are a GDI handle, not an HGLOBAL, so GlobalSize would
     // report 0 and GlobalLock would be undefined behaviour.
     if format == CF_ENHMETAFILE.0 as u32 {
         let handle = unsafe { GetClipboardData(format) }.ok()?;
         let emf = HENHMETAFILE(handle.0);
-        let size = unsafe { GetEnhMetaFileBits(emf, None) };
-        if size == 0 {
+        let size = unsafe { GetEnhMetaFileBits(emf, None) } as usize;
+        if size == 0 || size > max_bytes {
             return None;
         }
-        let mut data = vec![0u8; size as usize];
+        let mut data = vec![0u8; size];
         unsafe { GetEnhMetaFileBits(emf, Some(&mut data)) };
         return Some(FormatEntry { format, data });
     }
@@ -396,7 +411,7 @@ fn read_format(format: u32) -> Option<FormatEntry> {
     let hglobal = HGLOBAL(handle.0);
     // A non-HGLOBAL handle reports 0 here, which is the safe way to detect one.
     let size = unsafe { GlobalSize(hglobal) };
-    if size == 0 {
+    if size == 0 || size > max_bytes {
         return None;
     }
 

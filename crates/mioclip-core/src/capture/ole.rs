@@ -45,7 +45,7 @@ use std::time::Duration;
 
 use windows::Win32::Foundation::{CLIPBRD_E_CANT_OPEN, HGLOBAL, HWND};
 use windows::Win32::System::Com::{DVASPECT_CONTENT, FORMATETC, IDataObject, TYMED_HGLOBAL};
-use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::System::Ole::{
     CF_UNICODETEXT, OleGetClipboard, OleInitialize, OleUninitialize, ReleaseStgMedium,
 };
@@ -226,9 +226,16 @@ fn with_ole() -> Option<String> {
         tracing::debug!(fetch_ms, "the data object was slow to hand over the text");
     }
 
-    // SAFETY: TYMED_HGLOBAL was the only medium requested, so the union holds
-    // an HGLOBAL. Read before releasing.
-    let text = unsafe { read_hglobal(medium.u.hGlobal) };
+    // Verify the returned medium is actually an HGLOBAL before touching the union.
+    let text = if medium.tymed == TYMED_HGLOBAL.0 as u32 {
+        unsafe { read_hglobal(medium.u.hGlobal) }
+    } else {
+        tracing::debug!(
+            tymed = medium.tymed,
+            "OLE IDataObject::GetData returned unexpected tymed"
+        );
+        None
+    };
 
     // SAFETY: frees the medium exactly once, on every path.
     unsafe { ReleaseStgMedium(&mut medium) };
@@ -322,17 +329,26 @@ unsafe fn read_hglobal(handle: HGLOBAL) -> Option<String> {
     if handle.is_invalid() {
         return None;
     }
+    const MAX_OLE_TEXT_BYTES: usize = 32 * 1024 * 1024;
+    let size_bytes = unsafe { GlobalSize(handle) };
+    let max_units = size_bytes.min(MAX_OLE_TEXT_BYTES) / std::mem::size_of::<u16>();
+    if max_units == 0 {
+        return None;
+    }
     let ptr = unsafe { GlobalLock(handle) } as *const u16;
     if ptr.is_null() {
         return None;
     }
 
-    let mut len = 0usize;
-    while unsafe { *ptr.add(len) } != 0 {
-        len += 1;
-    }
-    let text = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(ptr, len) });
+    let text = if (ptr as usize).is_multiple_of(std::mem::align_of::<u16>()) {
+        // SAFETY: bounded by GlobalSize(handle) and alignment verified above.
+        let slice = unsafe { std::slice::from_raw_parts(ptr, max_units) };
+        let len = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+        Some(String::from_utf16_lossy(&slice[..len]))
+    } else {
+        None
+    };
 
     let _ = unsafe { GlobalUnlock(handle) };
-    Some(text)
+    text
 }

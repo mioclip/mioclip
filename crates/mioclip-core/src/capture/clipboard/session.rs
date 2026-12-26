@@ -4,7 +4,9 @@ use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, GetOpenClipboardWindow, OpenClipboard,
     SetClipboardData,
 };
-use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+use windows::Win32::System::Memory::{
+    GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
+};
 use windows::Win32::System::Ole::{CF_DIB, CF_HDROP, CF_TEXT, CF_UNICODETEXT};
 
 use super::{OPEN_ATTEMPTS, OPEN_RETRY_MS, OPEN_SPIN_ATTEMPTS, sleep_ms};
@@ -176,6 +178,8 @@ pub(super) fn read_text_locked() -> Option<String> {
     text
 }
 
+const MAX_CLIPBOARD_TEXT_BYTES: usize = 32 * 1024 * 1024;
+
 fn read_text_inner() -> Option<String> {
     // Unicode first, ANSI only if it is absent. Which of the two is asked for
     // makes no difference to the cost: against an app that renders on demand,
@@ -185,30 +189,41 @@ fn read_text_inner() -> Option<String> {
     // numbers exactly.
     if let Ok(handle) = unsafe { GetClipboardData(CF_UNICODETEXT.0 as u32) } {
         let hglobal = HGLOBAL(handle.0);
-        let ptr = unsafe { GlobalLock(hglobal) } as *const u16;
-        if !ptr.is_null() {
-            // SAFETY: CF_UNICODETEXT is contractually NUL-terminated UTF-16.
-            let mut len = 0usize;
-            while unsafe { *ptr.add(len) } != 0 {
-                len += 1;
+        let size_bytes = unsafe { GlobalSize(hglobal) };
+        let max_units = size_bytes.min(MAX_CLIPBOARD_TEXT_BYTES) / std::mem::size_of::<u16>();
+        if max_units > 0 {
+            let ptr = unsafe { GlobalLock(hglobal) } as *const u16;
+            if !ptr.is_null() {
+                let text = if (ptr as usize).is_multiple_of(std::mem::align_of::<u16>()) {
+                    // SAFETY: bounded by GlobalSize(hglobal) and alignment verified above.
+                    let slice = unsafe { std::slice::from_raw_parts(ptr, max_units) };
+                    let len = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+                    Some(String::from_utf16_lossy(&slice[..len]))
+                } else {
+                    None
+                };
+                let _ = unsafe { GlobalUnlock(hglobal) };
+                if text.is_some() {
+                    return text;
+                }
             }
-            let text = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(ptr, len) });
-            let _ = unsafe { GlobalUnlock(hglobal) };
-            return Some(text);
         }
     }
 
     let handle = unsafe { GetClipboardData(CF_TEXT.0 as u32) }.ok()?;
     let hglobal = HGLOBAL(handle.0);
+    let max_bytes = unsafe { GlobalSize(hglobal) }.min(MAX_CLIPBOARD_TEXT_BYTES);
+    if max_bytes == 0 {
+        return None;
+    }
     let ptr = unsafe { GlobalLock(hglobal) } as *const u8;
     if ptr.is_null() {
         return None;
     }
-    let mut len = 0usize;
-    while unsafe { *ptr.add(len) } != 0 {
-        len += 1;
-    }
-    let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+    // SAFETY: bounded by GlobalSize(hglobal).
+    let raw = unsafe { std::slice::from_raw_parts(ptr, max_bytes) };
+    let len = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+    let bytes = &raw[..len];
     let wide_len = unsafe { MultiByteToWideChar(CP_ACP, Default::default(), bytes, None) };
     let text = if wide_len > 0 {
         let mut buf = vec![0u16; wide_len as usize];
@@ -321,7 +336,20 @@ fn write_clipboard_bytes(format: u32, bytes: &[u8]) -> bool {
 
 /// Writes an RGBA image to the Windows clipboard as `CF_DIB`, plus optional `"PNG"` format.
 pub fn write_image(rgba: &[u8], width: u32, height: u32, png_bytes: Option<&[u8]>) -> bool {
-    if width == 0 || height == 0 || rgba.len() < (width as usize) * (height as usize) * 4 {
+    if width == 0 || height == 0 || i32::try_from(width).is_err() || i32::try_from(height).is_err()
+    {
+        return false;
+    }
+    let Some(pixel_bytes) = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+    else {
+        return false;
+    };
+    if u32::try_from(pixel_bytes).is_err()
+        || pixel_bytes.checked_add(40).is_none()
+        || rgba.len() < pixel_bytes
+    {
         return false;
     }
     let dib = build_cf_dib(rgba, width, height);
@@ -630,5 +658,12 @@ mod html_tests {
         }
         expected.extend_from_slice(&[0u8, 0u8]);
         assert_eq!(&payload[20..], expected.as_slice());
+    }
+
+    #[test]
+    fn write_image_rejects_overflowing_dimensions() {
+        assert!(!super::write_image(&[], u32::MAX, u32::MAX, None));
+        assert!(!super::write_image(&[], 0, 10, None));
+        assert!(!super::write_image(&[], 10, 0, None));
     }
 }

@@ -9,14 +9,14 @@ use std::thread::JoinHandle;
 
 use crate::hook::gesture::{MouseEventKind, RawMouseEvent};
 use crate::macos::ffi::{
-    CFMachPortCreateRunLoopSource, CFMachPortRef, CFRunLoopAddSource, CFRunLoopGetCurrent,
-    CFRunLoopRef, CFRunLoopRun, CFRunLoopStop, CFRunLoopWakeUp, CGEventFlags, CGEventGetFlags,
-    CGEventGetIntegerValueField, CGEventGetLocation, CGEventMask, CGEventRef, CGEventTapCreate,
-    CGEventTapEnable, CGEventTapProxy, CGEventType, CfGuard, K_CG_EVENT_FLAG_MASK_ALTERNATE,
-    K_CG_EVENT_FLAG_MASK_CONTROL, K_CG_EVENT_FLAG_MASK_SHIFT, K_CG_EVENT_KEY_DOWN,
-    K_CG_EVENT_LEFT_MOUSE_DOWN, K_CG_EVENT_LEFT_MOUSE_DRAGGED, K_CG_EVENT_LEFT_MOUSE_UP,
-    K_CG_EVENT_OTHER_MOUSE_DOWN, K_CG_EVENT_RIGHT_MOUSE_DOWN, K_CG_EVENT_SCROLL_WHEEL,
-    K_CG_EVENT_SOURCE_USER_DATA, K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT,
+    CFMachPortCreateRunLoopSource, CFMachPortRef, CFRelease, CFRetain, CFRunLoopAddSource,
+    CFRunLoopGetCurrent, CFRunLoopRef, CFRunLoopRun, CFRunLoopStop, CFRunLoopWakeUp, CFTypeRef,
+    CGEventFlags, CGEventGetFlags, CGEventGetIntegerValueField, CGEventGetLocation, CGEventMask,
+    CGEventRef, CGEventTapCreate, CGEventTapEnable, CGEventTapProxy, CGEventType, CfGuard,
+    K_CG_EVENT_FLAG_MASK_ALTERNATE, K_CG_EVENT_FLAG_MASK_CONTROL, K_CG_EVENT_FLAG_MASK_SHIFT,
+    K_CG_EVENT_KEY_DOWN, K_CG_EVENT_LEFT_MOUSE_DOWN, K_CG_EVENT_LEFT_MOUSE_DRAGGED,
+    K_CG_EVENT_LEFT_MOUSE_UP, K_CG_EVENT_OTHER_MOUSE_DOWN, K_CG_EVENT_RIGHT_MOUSE_DOWN,
+    K_CG_EVENT_SCROLL_WHEEL, K_CG_EVENT_SOURCE_USER_DATA, K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT,
     K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT, K_CG_EVENT_TAP_OPTION_LISTEN_ONLY,
     K_CG_HEAD_INSERT_EVENT_TAP, K_CG_KEYBOARD_EVENT_KEYCODE, K_CG_SESSION_EVENT_TAP,
     MIOCLIP_SYNTHETIC_EVENT_TAG, kCFRunLoopCommonModes,
@@ -98,7 +98,11 @@ impl Drop for MouseHook {
         if let Ok(mut guard) = SENDER.lock() {
             *guard = None;
         }
-        let addr = self.run_loop.lock().map(|g| *g).unwrap_or(0);
+        let addr = self
+            .run_loop
+            .lock()
+            .map(|mut g| std::mem::replace(&mut *g, 0))
+            .unwrap_or(0);
         if addr != 0 {
             let rl = addr as CFRunLoopRef;
             unsafe {
@@ -108,6 +112,11 @@ impl Drop for MouseHook {
         }
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
+        }
+        if addr != 0 {
+            unsafe {
+                CFRelease(addr as CFTypeRef);
+            }
         }
     }
 }
@@ -156,6 +165,9 @@ fn hook_thread(
 
     let rl = unsafe { CFRunLoopGetCurrent() };
     unsafe {
+        if !rl.is_null() {
+            CFRetain(rl as CFTypeRef);
+        }
         CFRunLoopAddSource(rl, source, kCFRunLoopCommonModes);
         CGEventTapEnable(tap, true);
     }
@@ -164,6 +176,11 @@ fn hook_thread(
         TAP_PTR.store(0, Ordering::Release);
         if let Ok(mut guard) = SENDER.lock() {
             *guard = None;
+        }
+        if !rl.is_null() {
+            unsafe {
+                CFRelease(rl as CFTypeRef);
+            }
         }
         return;
     }
@@ -192,28 +209,31 @@ unsafe extern "C" fn event_tap_callback(
     event: CGEventRef,
     _user_info: *mut c_void,
 ) -> CGEventRef {
-    if event_type == K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT
-        || event_type == K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT
-    {
-        let tap = TAP_PTR.load(Ordering::Acquire) as CFMachPortRef;
-        if !tap.is_null() {
-            unsafe {
-                CGEventTapEnable(tap, true);
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if event_type == K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT
+            || event_type == K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT
+        {
+            let tap = TAP_PTR.load(Ordering::Acquire) as CFMachPortRef;
+            if !tap.is_null() {
+                unsafe {
+                    CGEventTapEnable(tap, true);
+                }
             }
+            return event;
         }
-        return event;
-    }
 
-    CALLBACK_HITS.fetch_add(1, Ordering::Relaxed);
+        CALLBACK_HITS.fetch_add(1, Ordering::Relaxed);
 
-    if let Some(ev) = snapshot(event_type, event)
-        && let Ok(guard) = SENDER.lock()
-        && let Some(tx) = guard.as_ref()
-    {
-        let _ = tx.try_send(ev);
-    }
+        if let Some(ev) = snapshot(event_type, event)
+            && let Ok(guard) = SENDER.lock()
+            && let Some(tx) = guard.as_ref()
+        {
+            let _ = tx.try_send(ev);
+        }
 
-    event
+        event
+    }))
+    .unwrap_or(event)
 }
 
 fn snapshot(event_type: CGEventType, event: CGEventRef) -> Option<RawMouseEvent> {
@@ -282,8 +302,8 @@ fn snapshot(event_type: CGEventType, event: CGEventRef) -> Option<RawMouseEvent>
                 if now_ms.wrapping_sub(last_ms) < DRAG_ACTIVITY_THROTTLE_MS {
                     return None;
                 }
-                let dx = i64::from(point.x - LAST_MOVE_X.load(Ordering::Relaxed));
-                let dy = i64::from(point.y - LAST_MOVE_Y.load(Ordering::Relaxed));
+                let dx = i64::from(point.x) - i64::from(LAST_MOVE_X.load(Ordering::Relaxed));
+                let dy = i64::from(point.y) - i64::from(LAST_MOVE_Y.load(Ordering::Relaxed));
                 if dx * dx + dy * dy < 64 {
                     return None;
                 }
@@ -291,8 +311,8 @@ fn snapshot(event_type: CGEventType, event: CGEventRef) -> Option<RawMouseEvent>
                 LAST_MOVE_Y.store(point.y, Ordering::Relaxed);
                 LAST_MOVE_MS.store(now_ms, Ordering::Relaxed);
             } else {
-                let dx = i64::from(point.x - DOWN_X.load(Ordering::Relaxed));
-                let dy = i64::from(point.y - DOWN_Y.load(Ordering::Relaxed));
+                let dx = i64::from(point.x) - i64::from(DOWN_X.load(Ordering::Relaxed));
+                let dy = i64::from(point.y) - i64::from(DOWN_Y.load(Ordering::Relaxed));
                 if dx * dx + dy * dy < 64 {
                     return None;
                 }

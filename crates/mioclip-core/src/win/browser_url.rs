@@ -60,7 +60,7 @@ pub fn active_browser_url_with(
 
     // 1. Check per-window title + TTL cache (0ms instant return if page title hasn't changed)
     {
-        let cache = BROWSER_URL_CACHE.lock().unwrap();
+        let cache = BROWSER_URL_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = cache.get(&hwnd_key) {
             if entry.window_title == current_title
                 && query_start.duration_since(entry.timestamp) < BROWSER_URL_CACHE_TTL
@@ -75,7 +75,7 @@ pub fn active_browser_url_with(
 
     // 3. Store in cache (guarded against concurrent older writes) & keep bounded to MAX_SIZE
     {
-        let mut cache = BROWSER_URL_CACHE.lock().unwrap();
+        let mut cache = BROWSER_URL_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         let should_insert = match cache.get(&hwnd_key) {
             Some(existing) => existing.timestamp <= query_start,
             None => true,

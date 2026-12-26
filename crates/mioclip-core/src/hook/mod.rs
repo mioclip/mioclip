@@ -193,44 +193,50 @@ mod windows_impl {
     }
 
     unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-        if code == HC_ACTION as i32
-            && BAR_ACTIVE.load(Ordering::Relaxed)
-            && matches!(wparam.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN)
-        {
-            // SAFETY: for HC_ACTION the hook contract guarantees lparam points at a
-            // KBDLLHOOKSTRUCT that stays valid for the duration of this call.
-            let info = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
-            // Ignore synthetic/injected events (LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED)
-            // so MioClip's own SendInput Ctrl+C/V/X never dismisses the bar.
-            let is_injected = (info.flags.0 & (LLKHF_INJECTED.0 | 0x02)) != 0;
-            if !is_injected
-                && is_dismiss_key(info.vkCode)
-                && let Some(tx) = SENDER.get()
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if code == HC_ACTION as i32
+                && lparam.0 != 0
+                && BAR_ACTIVE.load(Ordering::Relaxed)
+                && matches!(wparam.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN)
             {
-                let _ = tx.try_send(RawMouseEvent::key_down(info.time));
+                // SAFETY: for HC_ACTION the hook contract guarantees lparam points at a
+                // KBDLLHOOKSTRUCT that stays valid for the duration of this call.
+                let info = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
+                // Ignore synthetic/injected events (LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED)
+                // so MioClip's own SendInput Ctrl+C/V/X never dismisses the bar.
+                let is_injected = (info.flags.0 & (LLKHF_INJECTED.0 | 0x02)) != 0;
+                if !is_injected
+                    && is_dismiss_key(info.vkCode)
+                    && let Some(tx) = SENDER.get()
+                {
+                    let _ = tx.try_send(RawMouseEvent::key_down(info.time));
+                }
             }
-        }
+        }));
 
         unsafe { CallNextHookEx(None, code, wparam, lparam) }
     }
 
     unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-        if code == HC_ACTION as i32 {
-            CALLBACK_HITS.fetch_add(1, Ordering::Relaxed);
-        }
-
-        if code == HC_ACTION as i32
-            && let Some(tx) = SENDER.get()
-        {
-            // SAFETY: for HC_ACTION the hook contract guarantees lparam points at an
-            // MSLLHOOKSTRUCT that stays valid for the duration of this call.
-            let info = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
-
-            if let Some(ev) = snapshot(wparam.0 as u32, info) {
-                // Non-blocking by design; see QUEUE_SIZE.
-                let _ = tx.try_send(ev);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if code == HC_ACTION as i32 {
+                CALLBACK_HITS.fetch_add(1, Ordering::Relaxed);
             }
-        }
+
+            if code == HC_ACTION as i32
+                && lparam.0 != 0
+                && let Some(tx) = SENDER.get()
+            {
+                // SAFETY: for HC_ACTION the hook contract guarantees lparam points at an
+                // MSLLHOOKSTRUCT that stays valid for the duration of this call.
+                let info = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
+
+                if let Some(ev) = snapshot(wparam.0 as u32, info) {
+                    // Non-blocking by design; see QUEUE_SIZE.
+                    let _ = tx.try_send(ev);
+                }
+            }
+        }));
 
         unsafe { CallNextHookEx(None, code, wparam, lparam) }
     }
@@ -278,8 +284,8 @@ mod windows_impl {
                     if info.time.wrapping_sub(last_ms) < DRAG_ACTIVITY_THROTTLE_MS {
                         return None;
                     }
-                    let dx = i64::from(info.pt.x - LAST_MOVE_X.load(Ordering::Relaxed));
-                    let dy = i64::from(info.pt.y - LAST_MOVE_Y.load(Ordering::Relaxed));
+                    let dx = i64::from(info.pt.x) - i64::from(LAST_MOVE_X.load(Ordering::Relaxed));
+                    let dy = i64::from(info.pt.y) - i64::from(LAST_MOVE_Y.load(Ordering::Relaxed));
                     if dx * dx + dy * dy < 64 {
                         return None;
                     }
@@ -288,8 +294,8 @@ mod windows_impl {
                     LAST_MOVE_MS.store(info.time, Ordering::Relaxed);
                     MouseEventKind::Move
                 } else {
-                    let dx = i64::from(info.pt.x - DOWN_X.load(Ordering::Relaxed));
-                    let dy = i64::from(info.pt.y - DOWN_Y.load(Ordering::Relaxed));
+                    let dx = i64::from(info.pt.x) - i64::from(DOWN_X.load(Ordering::Relaxed));
+                    let dy = i64::from(info.pt.y) - i64::from(DOWN_Y.load(Ordering::Relaxed));
                     // Only forward Move once drag exceeds the 8px hold cancellation threshold.
                     if dx * dx + dy * dy < 64 {
                         return None;

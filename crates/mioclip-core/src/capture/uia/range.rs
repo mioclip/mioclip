@@ -6,10 +6,10 @@ use uiautomation::controls::ControlType;
 use uiautomation::patterns::UITextRange;
 use windows::Win32::System::Com::SAFEARRAY;
 use windows::Win32::System::Ole::{
-    SafeArrayAccessData, SafeArrayDestroy, SafeArrayGetLBound, SafeArrayGetUBound,
-    SafeArrayUnaccessData,
+    SafeArrayAccessData, SafeArrayDestroy, SafeArrayGetDim, SafeArrayGetLBound, SafeArrayGetUBound,
+    SafeArrayGetVartype, SafeArrayUnaccessData,
 };
-use windows::Win32::System::Variant::{VARENUM, VT_BOOL};
+use windows::Win32::System::Variant::{VARENUM, VT_BOOL, VT_R8};
 use windows::Win32::UI::Accessibility::{IUIAutomationTextRange, UIA_TEXTATTRIBUTE_ID};
 
 use crate::capture::text;
@@ -253,6 +253,13 @@ fn bounding_rects(range: &IUIAutomationTextRange) -> Option<(TextRect, TextRect)
     };
     let guard = SafeArrayGuard(psa);
 
+    if unsafe { SafeArrayGetDim(guard.0) } != 1
+        || unsafe { (*guard.0).cbElements } as usize != std::mem::size_of::<f64>()
+        || unsafe { SafeArrayGetVartype(guard.0) }.ok() != Some(VT_R8)
+    {
+        return None;
+    }
+
     let (lower, upper) = unsafe {
         match (
             SafeArrayGetLBound(guard.0, 1),
@@ -263,7 +270,8 @@ fn bounding_rects(range: &IUIAutomationTextRange) -> Option<(TextRect, TextRect)
         }
     };
 
-    let count = upper.saturating_sub(lower).saturating_add(1);
+    let span = upper.checked_sub(lower)?;
+    let count = span.checked_add(1).and_then(|c| usize::try_from(c).ok())?;
     if count < 4 {
         return None;
     }
@@ -273,21 +281,27 @@ fn bounding_rects(range: &IUIAutomationTextRange) -> Option<(TextRect, TextRect)
         return None;
     }
 
-    // SAFETY: the array is VT_R8 per the UIA contract; we read exactly the
-    // element count the bounds reported, truncated to whole quads.
-    let values = unsafe { std::slice::from_raw_parts(data as *const f64, count as usize) };
-    let (quads_slice, _) = values.as_chunks::<4>();
-    let quads = quads_slice.len();
-    let mut valid = quads_slice
-        .iter()
-        .filter(|q| q[2] > MIN_RECT_WIDTH && q[3] < MAX_RECT_HEIGHT)
-        .map(|q| to_rect(q));
-
-    let first = valid.next();
-    // Scanning from the back rather than draining the whole iterator. With a
-    // single valid rect `next` already took it and this yields None, so the
-    // fallback collapses start and end onto the same rect — which is correct.
-    let last = valid.next_back().or(first);
+    // SAFETY: verified 1-D VT_R8 array with cbElements == size_of::<f64>().
+    // Read unaligned to avoid assuming provider pointer alignment matches f64.
+    let quad_count = count / 4;
+    let base = data as *const u8;
+    let mut first = None;
+    let mut last = None;
+    for i in 0..quad_count {
+        let mut q = [0.0f64; 4];
+        for (j, slot) in q.iter_mut().enumerate() {
+            let offset = (i * 4 + j) * std::mem::size_of::<f64>();
+            *slot = unsafe { ptr::read_unaligned(base.add(offset) as *const f64) };
+        }
+        if q[2] > MIN_RECT_WIDTH && q[3] < MAX_RECT_HEIGHT {
+            let r = to_rect(&q);
+            if first.is_none() {
+                first = Some(r);
+            }
+            last = Some(r);
+        }
+    }
+    let quads = quad_count;
 
     let _ = unsafe { SafeArrayUnaccessData(guard.0) };
     if first.is_none() {

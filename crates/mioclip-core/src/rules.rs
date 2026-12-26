@@ -9,7 +9,7 @@ static REGEX_CACHE: LazyLock<Mutex<HashMap<String, Option<Arc<regex::Regex>>>>> 
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn get_or_compile_regex(pattern: &str) -> Option<Arc<regex::Regex>> {
-    let mut cache = REGEX_CACHE.lock().unwrap();
+    let mut cache = REGEX_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(re) = cache.get(pattern) {
         return re.clone();
     }

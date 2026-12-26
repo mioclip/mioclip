@@ -244,7 +244,9 @@ pub fn find_macos_app_in_roots(
                 .or_else(|| {
                     name.len()
                         .checked_sub(4)
-                        .filter(|&idx| name[idx..].eq_ignore_ascii_case(".app"))
+                        .filter(|&idx| {
+                            name.is_char_boundary(idx) && name[idx..].eq_ignore_ascii_case(".app")
+                        })
                         .map(|idx| &name[..idx])
                 })
             else {
@@ -766,5 +768,20 @@ mod tests {
         unsafe { std::env::remove_var(&var_name) };
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn macos_app_scanner_handles_multibyte_non_app_dirs() {
+        let root = std::env::temp_dir().join(format!("mioclip_macos_scan_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("腾讯会议")).unwrap();
+        std::fs::create_dir_all(root.join("中文")).unwrap();
+        let target = root.join("微信.App");
+        std::fs::create_dir_all(&target).unwrap();
+
+        let found = find_macos_app_in_roots(&["微信".into()], None, std::slice::from_ref(&root));
+        assert_eq!(found, Some(target.to_string_lossy().into_owned()));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
