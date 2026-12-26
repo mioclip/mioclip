@@ -4,6 +4,7 @@
 //! - `manifest.json`: schema, appVersion, createdAt, deviceName, includesSecrets, counts
 //! - `settings.json`: syncable settings (`Settings::sync_value()`, zero secrets and zero display/local keys)
 //! - `secrets.json`: extension API keys (`local/secrets.json`), included ONLY when `includesSecrets` is true
+//! - `secret_storage.json`: per-extension secret KV storage (`mioclip.storage.secret` / `local/secret_storage/`), included ONLY when `includesSecrets` is true
 //! - `rule_subscriptions.json`: subscribed rules metadata (if present)
 //! - `rules/...`: locally imported rule packs (if present)
 //! - `sync_storage/...`: per-extension syncable JSON state (`mioclip.storage.sync`, if present)
@@ -11,9 +12,9 @@
 //!
 //! Machine-local data under `local/` (`locals.json`, `cloud_sync.json`, `stats.json`,
 //! `mioclip.log`, `diagnostic.log`, `rules_cache/`) is never included in backups or overwritten on restore.
-//! `local/secrets.json` is restored/cleared only when the archive has `includesSecrets: true`.
+//! `local/secrets.json` and `local/secret_storage/` are restored/cleared only when the archive has `includesSecrets: true`.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Cursor, Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -255,13 +256,26 @@ pub fn create_backup_bytes(
         zip.write_all(&settings_bytes)
             .map_err(|e| format!("写入 settings 数据失败: {e}"))?;
 
-        if include_secrets && !prefs.secret_extension_options.is_empty() {
-            let secrets_bytes = serde_json::to_vec_pretty(&prefs.secret_value())
-                .map_err(|e| format!("序列化 secrets 失败: {e}"))?;
-            zip.start_file("secrets.json", opts)
-                .map_err(|e| format!("写入 secrets 失败: {e}"))?;
-            zip.write_all(&secrets_bytes)
-                .map_err(|e| format!("写入 secrets 数据失败: {e}"))?;
+        if include_secrets {
+            if !prefs.secret_extension_options.is_empty() {
+                let secrets_bytes = serde_json::to_vec_pretty(&prefs.secret_value())
+                    .map_err(|e| format!("序列化 secrets 失败: {e}"))?;
+                zip.start_file("secrets.json", opts)
+                    .map_err(|e| format!("写入 secrets 失败: {e}"))?;
+                zip.write_all(&secrets_bytes)
+                    .map_err(|e| format!("写入 secrets 数据失败: {e}"))?;
+            }
+            let secret_storage = mioclip_exec::storage::export_all_secret_storage(
+                &config_dir.join("local").join("secret_storage"),
+            )?;
+            if !secret_storage.is_empty() {
+                let ss_bytes = serde_json::to_vec_pretty(&secret_storage)
+                    .map_err(|e| format!("序列化 secret_storage 失败: {e}"))?;
+                zip.start_file("secret_storage.json", opts)
+                    .map_err(|e| format!("写入 secret_storage 失败: {e}"))?;
+                zip.write_all(&ss_bytes)
+                    .map_err(|e| format!("写入 secret_storage 数据失败: {e}"))?;
+            }
         }
 
         if subs_file.is_file() {
@@ -415,7 +429,7 @@ pub fn restore_backup_bytes(
         None
     };
 
-    // 2. Read optional secrets.json (only honored when manifest.includes_secrets is true)
+    // 2. Read optional secrets.json & secret_storage.json (only honored when manifest.includes_secrets is true)
     let incoming_secrets: Option<Value> = if manifest.includes_secrets {
         if let Ok(f) = archive.by_name("secrets.json") {
             let b = read_bounded(f, MAX_ENTRY_BYTES, "secrets.json")?;
@@ -431,6 +445,23 @@ pub fn restore_backup_bytes(
         }
     } else {
         None
+    };
+
+    let incoming_secret_storage: BTreeMap<String, serde_json::Map<String, Value>> = if manifest
+        .includes_secrets
+    {
+        if let Ok(f) = archive.by_name("secret_storage.json") {
+            let b = read_bounded(f, MAX_ENTRY_BYTES, "secret_storage.json")?;
+            total_extracted_bytes = total_extracted_bytes.saturating_add(b.len() as u64);
+            if total_extracted_bytes > MAX_BACKUP_BYTES {
+                return Err("解压后总体积超过 64 MB 安全限制".into());
+            }
+            serde_json::from_slice(&b).map_err(|e| format!("解析 secret_storage.json 失败: {e}"))?
+        } else {
+            BTreeMap::new()
+        }
+    } else {
+        BTreeMap::new()
     };
 
     // 3. Read rule_subscriptions.json if present
@@ -608,7 +639,7 @@ pub fn restore_backup_bytes(
         write_json_atomic(&config_dir.join("settings.json"), &settings_val)?;
     }
 
-    // 7. Mirror local/secrets.json only when the backup explicitly carried secrets
+    // 7. Mirror local/secrets.json and local/secret_storage/ only when the backup explicitly carried secrets
     if manifest.includes_secrets {
         let secrets_path = config_dir.join("local").join("secrets.json");
         if let Some(secrets_val) = incoming_secrets
@@ -625,6 +656,10 @@ pub fn restore_backup_bytes(
                 Err(e) => return Err(format!("清理密钥文件失败: {e}")),
             }
         }
+        mioclip_exec::storage::replace_all_secret_storage(
+            &config_dir.join("local").join("secret_storage"),
+            &incoming_secret_storage,
+        )?;
     }
 
     // 8. Write rule_subscriptions.json and prune stale online caches
@@ -946,6 +981,111 @@ mod tests {
             dir.path()
                 .join("local/storage/com.test.exta.json")
                 .is_file()
+        );
+    }
+
+    #[test]
+    fn round_trip_syncs_extension_secret_storage_only_when_secrets_enabled() {
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        let ext_id = "com.mioclip.extension.multi-translate";
+        let src_ss = src.path().join("local/secret_storage");
+        let dst_ss = dst.path().join("local/secret_storage");
+
+        mioclip_exec::storage::secret_set(
+            &src_ss,
+            ext_id,
+            "mt_secrets",
+            serde_json::json!({
+                "deeplKey": "dl-src-secret",
+                "aiKeys": { "openai": "sk-src-ai" }
+            }),
+        )
+        .unwrap();
+        mioclip_exec::storage::secret_set(
+            &dst_ss,
+            ext_id,
+            "mt_secrets",
+            serde_json::json!({ "deeplKey": "dl-dst-local" }),
+        )
+        .unwrap();
+
+        let prefs = Settings::default();
+
+        // 1. Export without secrets: archive omits secret_storage.json and preserves dst secrets.
+        let (zip_no_secrets, _) = create_backup_bytes(src.path(), &prefs, 0, false).unwrap();
+        let mut z = ZipArchive::new(Cursor::new(&zip_no_secrets)).unwrap();
+        assert!(z.by_name("secret_storage.json").is_err());
+        assert!(
+            z.by_name(&format!("local/secret_storage/{ext_id}.json"))
+                .is_err()
+        );
+
+        restore_backup_bytes(dst.path(), &zip_no_secrets).unwrap();
+        assert_eq!(
+            mioclip_exec::storage::secret_get(&dst_ss, ext_id, "mt_secrets").unwrap(),
+            serde_json::json!({ "deeplKey": "dl-dst-local" })
+        );
+
+        // 2. Smuggled secret_storage.json with includesSecrets=false must be ignored.
+        let mut smuggled_buf = Cursor::new(Vec::new());
+        {
+            let mut zw = ZipWriter::new(&mut smuggled_buf);
+            let opts = SimpleFileOptions::default();
+            let manifest = BackupManifest {
+                schema: BACKUP_SCHEMA.into(),
+                app_version: env!("CARGO_PKG_VERSION").into(),
+                created_at: "2026-01-01T00:00:00Z".into(),
+                device_name: "evil".into(),
+                includes_secrets: false,
+                extension_count: 0,
+                rule_count: 0,
+                subscription_count: 0,
+            };
+            zw.start_file("manifest.json", opts).unwrap();
+            zw.write_all(&serde_json::to_vec(&manifest).unwrap())
+                .unwrap();
+            zw.start_file("secret_storage.json", opts).unwrap();
+            zw.write_all(
+                br#"{"com.mioclip.extension.multi-translate":{"mt_secrets":{"deeplKey":"evil"}}}"#,
+            )
+            .unwrap();
+            zw.finish().unwrap();
+        }
+        restore_backup_bytes(dst.path(), &smuggled_buf.into_inner()).unwrap();
+        assert_eq!(
+            mioclip_exec::storage::secret_get(&dst_ss, ext_id, "mt_secrets").unwrap(),
+            serde_json::json!({ "deeplKey": "dl-dst-local" })
+        );
+
+        // 3. Export WITH secrets: restores and re-encrypts secret_storage at rest.
+        let (zip_with_secrets, _) = create_backup_bytes(src.path(), &prefs, 0, true).unwrap();
+        let mut z2 = ZipArchive::new(Cursor::new(&zip_with_secrets)).unwrap();
+        assert!(z2.by_name("secret_storage.json").is_ok());
+
+        restore_backup_bytes(dst.path(), &zip_with_secrets).unwrap();
+        assert_eq!(
+            mioclip_exec::storage::secret_get(&dst_ss, ext_id, "mt_secrets").unwrap(),
+            serde_json::json!({
+                "deeplKey": "dl-src-secret",
+                "aiKeys": { "openai": "sk-src-ai" }
+            })
+        );
+        #[cfg(target_os = "windows")]
+        {
+            let on_disk = fs::read_to_string(dst_ss.join(format!("{ext_id}.json"))).unwrap();
+            assert!(!on_disk.contains("dl-src-secret"));
+            assert!(!on_disk.contains("sk-src-ai"));
+            assert!(on_disk.contains(mioclip_core::secret::DPAPI_SCOPED_PREFIX));
+        }
+
+        // 4. Export WITH secrets when src cleared secret_storage: clears dst secret_storage.
+        mioclip_exec::storage::secret_clear(&src_ss, ext_id).unwrap();
+        let (zip_empty_secrets, _) = create_backup_bytes(src.path(), &prefs, 0, true).unwrap();
+        restore_backup_bytes(dst.path(), &zip_empty_secrets).unwrap();
+        assert_eq!(
+            mioclip_exec::storage::secret_get(&dst_ss, ext_id, "mt_secrets").unwrap(),
+            Value::Null
         );
     }
 }

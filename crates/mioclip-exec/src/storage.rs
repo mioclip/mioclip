@@ -769,6 +769,147 @@ pub fn secret_clear(dir: &Path, ext_id: &str) -> Result<(), String> {
     }
 }
 
+fn validate_secret_ext_id(ext_id: &str) -> Result<(), String> {
+    if ext_id.trim().is_empty()
+        || ext_id.len() > 256
+        || ext_id.contains('/')
+        || ext_id.contains('\\')
+        || ext_id.contains("..")
+    {
+        return Err(format!("invalid secret storage extension id: {ext_id}"));
+    }
+    Ok(())
+}
+
+fn collect_secret_storage_stems(dir: &Path) -> Result<Vec<String>, String> {
+    if !dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut entries: Vec<_> = std::fs::read_dir(dir)
+        .map_err(|e| format!("failed to read secret storage directory: {e}"))?
+        .filter_map(|e| e.ok())
+        .collect();
+    entries.sort_by_key(|e| e.file_name());
+    let mut stems = Vec::new();
+    for entry in entries {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() || !ft.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
+        let Some(stem) = name.strip_suffix(".json") else {
+            continue;
+        };
+        if sanitize_id(stem) != stem {
+            continue;
+        }
+        stems.push(stem.to_owned());
+    }
+    Ok(stems)
+}
+
+/// Atomically replaces all secret entries for `ext_id`, encrypting each entry bound
+/// to `ext_id` and removing obsolete keyring entries only after the file commit succeeds.
+pub fn secret_replace_all(
+    dir: &Path,
+    ext_id: &str,
+    entries: &serde_json::Map<String, Value>,
+) -> Result<(), String> {
+    validate_secret_ext_id(ext_id)?;
+    if entries.len() > MAX_STORAGE_KEYS {
+        return Err(format!(
+            "secret storage exceeds maximum of {MAX_STORAGE_KEYS} keys"
+        ));
+    }
+    for k in entries.keys() {
+        if k.is_empty() {
+            return Err("storage key must not be empty".into());
+        }
+    }
+    if entries.is_empty() {
+        return secret_clear(dir, ext_id);
+    }
+    let path = storage_file(dir, ext_id);
+    let lock = lock_for_path(&path);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let old_map = load_secret_map(&path).unwrap_or_default();
+    let scope = secret_scope_tag(ext_id);
+    let mut new_map = BTreeMap::new();
+    for (k, v) in entries {
+        let account = secret_account_tag(ext_id, k);
+        let plain =
+            serde_json::to_string(v).map_err(|e| format!("failed to encode secret value: {e}"))?;
+        let protected = mioclip_core::secret::protect_scoped_secret(&scope, &account, &plain)?;
+        new_map.insert(k.clone(), StoredSecretEntry { v: protected });
+    }
+    save_secret_map(&path, &new_map)?;
+    for (old_k, old_entry) in old_map {
+        if !new_map.contains_key(&old_k) {
+            let _ = mioclip_core::secret::delete_scoped_secret(&scope, &old_entry.v);
+        }
+    }
+    Ok(())
+}
+
+/// Exports all decryptable per-extension secret storage entries keyed by sanitized extension stem.
+pub fn export_all_secret_storage(
+    dir: &Path,
+) -> Result<BTreeMap<String, serde_json::Map<String, Value>>, String> {
+    let stems = collect_secret_storage_stems(dir)?;
+    let mut out = BTreeMap::new();
+    for stem in stems {
+        let map = secret_get_all(dir, &stem)?;
+        if !map.is_empty() {
+            out.insert(stem, map);
+        }
+    }
+    Ok(out)
+}
+
+/// Replaces all per-extension secret storage files in `dir` with `incoming`,
+/// encrypting values on disk and clearing any previously stored extensions omitted from `incoming`.
+pub fn replace_all_secret_storage(
+    dir: &Path,
+    incoming: &BTreeMap<String, serde_json::Map<String, Value>>,
+) -> Result<(), String> {
+    for (ext_id, entries) in incoming {
+        validate_secret_ext_id(ext_id)?;
+        if entries.len() > MAX_STORAGE_KEYS {
+            return Err(format!(
+                "secret storage exceeds maximum of {MAX_STORAGE_KEYS} keys"
+            ));
+        }
+        for k in entries.keys() {
+            if k.is_empty() {
+                return Err("storage key must not be empty".into());
+            }
+        }
+    }
+    let existing_stems = collect_secret_storage_stems(dir)?;
+    let mut written_stems = std::collections::HashSet::new();
+    for (ext_id, entries) in incoming {
+        if entries.is_empty() {
+            continue;
+        }
+        secret_replace_all(dir, ext_id, entries)?;
+        written_stems.insert(sanitize_id(ext_id));
+    }
+    for old_stem in existing_stems {
+        if !written_stems.contains(&old_stem) {
+            secret_clear(dir, &old_stem)?;
+        }
+    }
+    if written_stems.is_empty() && dir.is_dir() {
+        let _ = std::fs::remove_dir(dir);
+    }
+    Ok(())
+}
+
 /// Removes all persisted per-extension storage directories and files
 /// (`dataDir`, local KV `storage`, OS-encrypted `secret_storage`, and `sync_storage`)
 /// when an extension is permanently uninstalled.
@@ -1224,6 +1365,73 @@ mod tests {
         let all = get_all(&root, "ext.ttl_race").unwrap();
         assert_eq!(all.len(), 40);
         assert!(!all.contains_key("expired"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn secret_storage_export_and_replace_round_trip() {
+        let root =
+            std::env::temp_dir().join(format!("mioclip_secret_export_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let src = root.join("src").join("secret_storage");
+        let dst = root.join("dst").join("secret_storage");
+
+        secret_set(
+            &src,
+            "com.mioclip.extension.multi-translate",
+            "mt_secrets",
+            serde_json::json!({ "deeplKey": "dl-test-123", "aiKeys": { "openai": "sk-test" } }),
+        )
+        .unwrap();
+        secret_set(
+            &src,
+            "com.test/special ext",
+            "token",
+            serde_json::json!("tok-special-456"),
+        )
+        .unwrap();
+
+        let exported = export_all_secret_storage(&src).unwrap();
+        assert_eq!(exported.len(), 2);
+
+        replace_all_secret_storage(&dst, &exported).unwrap();
+        assert_eq!(
+            secret_get(&dst, "com.mioclip.extension.multi-translate", "mt_secrets").unwrap(),
+            serde_json::json!({ "deeplKey": "dl-test-123", "aiKeys": { "openai": "sk-test" } })
+        );
+        assert_eq!(
+            secret_get(&dst, "com.test/special ext", "token").unwrap(),
+            serde_json::json!("tok-special-456")
+        );
+
+        // Path-traversal extension id must be rejected without mutating disk.
+        let mut bad = BTreeMap::new();
+        let mut bad_entries = serde_json::Map::new();
+        bad_entries.insert("k".into(), serde_json::json!("v"));
+        bad.insert("../evil".into(), bad_entries);
+        assert!(replace_all_secret_storage(&dst, &bad).is_err());
+        assert_eq!(
+            secret_get(&dst, "com.test/special ext", "token").unwrap(),
+            serde_json::json!("tok-special-456")
+        );
+
+        // Replacing with a subset removes stale extensions and stale keys.
+        let mut subset = BTreeMap::new();
+        let mut mt_entries = serde_json::Map::new();
+        mt_entries.insert(
+            "mt_secrets".into(),
+            serde_json::json!({ "deeplKey": "dl-new" }),
+        );
+        subset.insert("com.mioclip.extension.multi-translate".into(), mt_entries);
+        replace_all_secret_storage(&dst, &subset).unwrap();
+        assert_eq!(
+            secret_get(&dst, "com.mioclip.extension.multi-translate", "mt_secrets").unwrap(),
+            serde_json::json!({ "deeplKey": "dl-new" })
+        );
+        assert_eq!(
+            secret_get(&dst, "com.test/special ext", "token").unwrap(),
+            Value::Null
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }
