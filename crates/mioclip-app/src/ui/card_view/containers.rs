@@ -921,7 +921,7 @@ fn render_vertical_children(
         let ds_cl = drag_state.clone();
         let ds_vis = drag_state.clone();
         cleanup(move || {
-            if ds_cl.dragging_key.get_untracked() == Some(child_key) {
+            if untracked(|| ds_cl.dragging_key.try_get()).flatten() == Some(child_key) {
                 let _ = ds_cl.dragging_key.try_set(None);
                 let _ = ds_cl.drag_from_idx.try_set(None);
                 let _ = ds_cl.target_idx.try_set(None);
