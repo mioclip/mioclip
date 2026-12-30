@@ -882,6 +882,12 @@ impl Model {
                 .get("silent start")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false),
+            hide_tray_icon: self
+                .prefs
+                .extra
+                .get("hide tray icon")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
             check_ext_updates_on_startup: self
                 .prefs
                 .extra
@@ -958,6 +964,9 @@ impl Model {
             }
             "silentStart" => {
                 next.extra.insert("silent start".into(), json!(enabled));
+            }
+            "hideTrayIcon" => {
+                next.extra.insert("hide tray icon".into(), json!(enabled));
             }
             "checkExtUpdatesOnStartup" => {
                 next.extra

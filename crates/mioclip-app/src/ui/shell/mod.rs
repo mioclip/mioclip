@@ -97,6 +97,7 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
     let initial_ext_update_pref = initial_snap.check_ext_updates_on_startup;
     let tray_auto = signal(initial_snap.auto);
     let tray_hold = signal(initial_snap.hold);
+    let tray_hide_icon = signal(initial_snap.hide_tray_icon);
     let snapshot = signal(initial_snap);
     let initial_prefs_tab = if cfg.initial_tab == 5 {
         "about"
@@ -380,6 +381,9 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
         }
         if untracked(|| tray_hold.try_get()) != Some(next.hold) {
             let _ = tray_hold.try_set(next.hold);
+        }
+        if untracked(|| tray_hide_icon.try_get()) != Some(next.hide_tray_icon) {
+            let _ = tray_hide_icon.try_set(next.hide_tray_icon);
         }
         let _ = snapshot.try_set(next);
         if let Some(n) = untracked(|| stats_tick.try_get()) {
@@ -905,6 +909,10 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
         let backend_recall_eff = backend.clone();
         let recall_slot_eff = Rc::clone(&recall_slot);
         effect(move || {
+            if tray_hide_icon.get() {
+                set_tray(None);
+                return;
+            }
             let auto = tray_auto.get();
             let hold = tray_hold.get();
             let has_last_result = last_result.with(|r| r.is_some());

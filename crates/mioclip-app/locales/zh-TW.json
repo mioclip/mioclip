@@ -531,6 +531,8 @@
     "Show name with icon": "同時顯示名稱",
     "Show toolbar on selection": "選取文字後顯示工具列",
     "Silent startup": "背景啟動",
+    "Hide tray icon": "隱藏系統匣圖示",
+    "Reopen MioClip from its shortcut or hotkey to show this setting again": "開啟後可透過桌面捷徑重新開啟 MioClip 主視窗，或使用快捷鍵喚出此設定",
     "Size": "檔案大小",
     "Skip": "略過導覽",
     "Slow": "慢速",

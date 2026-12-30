@@ -130,6 +130,7 @@ pub(crate) fn sample_snapshot() -> AppSnapshot {
         accent: "blue".to_owned(),
         material: "window".to_owned(),
         silent_start: false,
+        hide_tray_icon: false,
         check_ext_updates_on_startup: true,
         verbose_diag_log: false,
         command_hotkeys: HashMap::new(),
@@ -459,6 +460,7 @@ impl AppBackend for MockBackend {
                 st.snapshot.clipboard_shortcut_enabled = enabled && !trimmed.is_empty();
             }
             "silentStart" => st.snapshot.silent_start = enabled,
+            "hideTrayIcon" => st.snapshot.hide_tray_icon = enabled,
             "checkExtUpdatesOnStartup" => st.snapshot.check_ext_updates_on_startup = enabled,
             "verboseDiagLog" => st.snapshot.verbose_diag_log = enabled,
             "clickFeedback" => st.snapshot.click_feedback = value.parse().unwrap_or(1),

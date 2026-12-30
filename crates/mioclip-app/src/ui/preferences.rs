@@ -141,6 +141,7 @@ where
     let gs_prio = params.get_snapshot.clone();
     let gs_backup = params.get_snapshot.clone();
     let gs_ext_upd = params.get_snapshot.clone();
+    let gs_hide_tray = params.get_snapshot.clone();
     let gs_sil = params.get_snapshot;
 
     let ch_lang = params.on_change.clone();
@@ -161,6 +162,7 @@ where
     let ch_backup = params.on_change.clone();
     let ch_ext_upd = params.on_change.clone();
     let ch_tools_extra = params.on_change.clone();
+    let ch_hide_tray = params.on_change.clone();
     let ch_sil = params.on_change;
     let shortcut = params.shortcut;
     let tools_shortcut = params.tools_shortcut;
@@ -1034,6 +1036,16 @@ where
                         "",
                         move || gs_sil().silent_start,
                         move |next| ch_sil("silentStart", "", next),
+                    ))
+                    .child(setting_row(
+                        move || t_owned("Hide tray icon"),
+                        move || {
+                            t_owned(
+                                "Reopen MioClip from its shortcut or hotkey to show this setting again",
+                            )
+                        },
+                        move || gs_hide_tray().hide_tray_icon,
+                        move |next| ch_hide_tray("hideTrayIcon", "", next),
                     ))
                     .child(setting_row(
                         move || t_owned("Check extension updates on startup"),

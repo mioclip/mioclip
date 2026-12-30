@@ -408,6 +408,8 @@ pub struct AppSnapshot {
     pub material: String,
     #[serde(default)]
     pub silent_start: bool,
+    #[serde(default)]
+    pub hide_tray_icon: bool,
     #[serde(default = "default_true")]
     pub check_ext_updates_on_startup: bool,
     #[serde(default)]
@@ -526,6 +528,7 @@ impl Default for AppSnapshot {
             accent: default_accent(),
             material: default_material(),
             silent_start: false,
+            hide_tray_icon: false,
             check_ext_updates_on_startup: true,
             verbose_diag_log: false,
             command_hotkeys: std::collections::HashMap::new(),
