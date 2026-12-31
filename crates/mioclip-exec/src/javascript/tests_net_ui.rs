@@ -1619,3 +1619,41 @@ return "ok";
     }
     assert!(matches!(evs[1], crate::ui::UiUpdate::Batch { .. }));
 }
+
+#[test]
+fn show_diff_omits_mode_when_unspecified() {
+    let opts = HashMap::new();
+    let inv = test_inv("old text", "old text", &opts);
+    let script = r#"
+mioclip.showDiff("old text", "new text", { title: "Rewrite" });
+return "ok";
+"#;
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen_cb = std::sync::Arc::clone(&seen);
+    let live = crate::with_live_ui(
+        std::sync::Arc::new(move |u, _ign| seen_cb.lock().unwrap().push(u)),
+        || run_outcome(&ScriptSource::Inline(script.into()), None, None, &inv).unwrap(),
+    );
+    assert!(live.show_ui.is_none());
+    let evs = seen.lock().unwrap();
+    assert_eq!(evs.len(), 1, "expected initial Replace");
+    match &evs[0] {
+        crate::ui::UiUpdate::Replace { doc } => {
+            assert_eq!(doc.width, Some(560.0));
+            match &doc.blocks[0] {
+                crate::ui::UiNode::Diff {
+                    original,
+                    modified,
+                    mode,
+                    ..
+                } => {
+                    assert_eq!(original, "old text");
+                    assert_eq!(modified, "new text");
+                    assert_eq!(mode.as_deref(), None);
+                }
+                other => panic!("expected UiNode::Diff, got {other:?}"),
+            }
+        }
+        other => panic!("expected Replace, got {other:?}"),
+    }
+}

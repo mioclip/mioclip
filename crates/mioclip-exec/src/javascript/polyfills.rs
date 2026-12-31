@@ -540,8 +540,8 @@ globalThis.mioclip = {{
             ? String((globalThis.mioclip.input && globalThis.mioclip.input.text) || "")
             : String(original);
         var modStr = String(modified == null ? "" : modified);
-        var rawMode = String(o.mode || "inline").toLowerCase();
-        var mode = (rawMode === "split" || rawMode === "result") ? rawMode : "inline";
+        var rawMode = o.mode == null ? "" : String(o.mode).trim().toLowerCase();
+        var mode = (rawMode === "inline" || rawMode === "split" || rawMode === "result") ? rawMode : null;
         if (__mioclip_diff_active && !o.reset) {{
             return !!globalThis.mioclip.patchUI([
                 {{ op: "patchNode", id: "__mioclip_diff_node", patch: {{ original: origStr, modified: modStr }} }},
@@ -590,11 +590,11 @@ globalThis.mioclip = {{
             id: "__mioclip_diff_node",
             original: origStr,
             modified: modStr,
-            mode: mode,
             showModeSwitch: o.showModeSwitch !== false,
             mono: !!o.mono,
             style: {{ flex: 1 }}
         }};
+        if (mode) diffNode.mode = mode;
         if (o.originalLabel != null) diffNode.originalLabel = String(o.originalLabel);
         if (o.modifiedLabel != null) diffNode.modifiedLabel = String(o.modifiedLabel);
         var doc = {{

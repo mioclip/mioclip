@@ -1,5 +1,7 @@
 //! Native inline/split/result Diff renderer shared by `mioclip.showDiff` and `ui.diff`.
 
+use std::sync::atomic::{AtomicU8, Ordering};
+
 use mioclip_exec::ui::{NodeKey, UiNode};
 use nsh_base::theme;
 use nsh_core::prelude::*;
@@ -39,13 +41,37 @@ enum DiffMode {
     Result,
 }
 
+const LAST_MODE_INLINE: u8 = 0;
+const LAST_MODE_SPLIT: u8 = 1;
+static LAST_USER_DIFF_MODE: AtomicU8 = AtomicU8::new(LAST_MODE_INLINE);
+
+fn remembered_diff_mode() -> DiffMode {
+    match LAST_USER_DIFF_MODE.load(Ordering::Relaxed) {
+        LAST_MODE_SPLIT => DiffMode::Split,
+        _ => DiffMode::Inline,
+    }
+}
+
+fn remember_user_diff_mode(mode: DiffMode) {
+    match mode {
+        DiffMode::Inline => LAST_USER_DIFF_MODE.store(LAST_MODE_INLINE, Ordering::Relaxed),
+        DiffMode::Split => LAST_USER_DIFF_MODE.store(LAST_MODE_SPLIT, Ordering::Relaxed),
+        DiffMode::Result => {}
+    }
+}
+
 impl DiffMode {
-    fn from_opt(raw: Option<&str>) -> Self {
+    fn from_explicit(raw: Option<&str>) -> Option<Self> {
         match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
-            Some("split") => Self::Split,
-            Some("result") => Self::Result,
-            _ => Self::Inline,
+            Some("inline") => Some(Self::Inline),
+            Some("split") => Some(Self::Split),
+            Some("result") => Some(Self::Result),
+            _ => None,
         }
+    }
+
+    fn resolve_initial(raw: Option<&str>) -> Self {
+        Self::from_explicit(raw).unwrap_or_else(remembered_diff_mode)
     }
 
     fn as_str(self) -> &'static str {
@@ -416,7 +442,7 @@ pub(super) fn render_diff_node(key: NodeKey, node: &UiNode, ctx: &ViewCtx, in_ro
     let orig_fb = init_orig.clone();
     let mod_fb = init_mod.clone();
 
-    let mode_sig = signal(DiffMode::from_opt(init_mode.as_deref()));
+    let mode_sig = signal(DiffMode::resolve_initial(init_mode.as_deref()));
     let last_ext_mode = stored(init_mode.clone());
     if let Some(ns) = node_sig_opt {
         effect(move || {
@@ -434,8 +460,8 @@ pub(super) fn render_diff_node(key: NodeKey, node: &UiNode, ctx: &ViewCtx, in_ro
                     }
                 })
                 .unwrap_or(false);
-            if changed && ext_mode.is_some() {
-                let _ = mode_sig.try_set(DiffMode::from_opt(ext_mode.as_deref()));
+            if changed && let Some(m) = DiffMode::from_explicit(ext_mode.as_deref()) {
+                let _ = mode_sig.try_set(m);
             }
         });
     }
@@ -535,7 +561,10 @@ pub(super) fn render_diff_node(key: NodeKey, node: &UiNode, ctx: &ViewCtx, in_ro
                     move || SharedString::from(mode_sig.get().as_str()),
                     || false,
                     move |next| {
-                        let _ = mode_sig.try_set(DiffMode::from_opt(Some(next)));
+                        if let Some(m) = DiffMode::from_explicit(Some(next)) {
+                            remember_user_diff_mode(m);
+                            let _ = mode_sig.try_set(m);
+                        }
                     },
                 )
             })
@@ -756,5 +785,26 @@ mod tests {
             .map(|s| s.text.as_str())
             .collect();
         assert_eq!(reconstructed_new, new);
+    }
+
+    #[test]
+    fn remembers_last_user_diff_mode_excluding_result() {
+        remember_user_diff_mode(DiffMode::Inline);
+        assert_eq!(DiffMode::resolve_initial(None), DiffMode::Inline);
+
+        // Explicit mode overrides without overwriting remembered preference.
+        assert_eq!(DiffMode::resolve_initial(Some("split")), DiffMode::Split);
+        assert_eq!(DiffMode::resolve_initial(None), DiffMode::Inline);
+
+        // User switching to split is remembered; result does not overwrite it.
+        remember_user_diff_mode(DiffMode::Split);
+        assert_eq!(DiffMode::resolve_initial(None), DiffMode::Split);
+        remember_user_diff_mode(DiffMode::Result);
+        assert_eq!(DiffMode::resolve_initial(None), DiffMode::Split);
+
+        // Explicit inline still overrides remembered split.
+        assert_eq!(DiffMode::resolve_initial(Some("inline")), DiffMode::Inline);
+
+        remember_user_diff_mode(DiffMode::Inline);
     }
 }

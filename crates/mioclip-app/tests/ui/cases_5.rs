@@ -1498,7 +1498,27 @@ fn card_diff_node_switches_modes_and_streams_updates() -> Result<(), String> {
     .sanitize()
     .unwrap();
 
+    let doc2 = serde_json::from_value::<UiDoc>(serde_json::json!({
+        "title": "差异对比 2",
+        "width": 560,
+        "maxHeight": 480,
+        "blocks": [
+            {
+                "type": "diff",
+                "id": "d2",
+                "original": "hello old",
+                "modified": "hello new",
+                "showModeSwitch": true,
+                "style": { "flex": 1 }
+            }
+        ]
+    }))
+    .unwrap()
+    .sanitize()
+    .unwrap();
+
     let fid = register_test_fixture(move || {
+        let show_second = signal(false);
         let sess = UiSessionHandle::new(WindowId(991), doc.clone());
         let sess_patch = sess.clone();
         let state = ResultBubbleState {
@@ -1520,43 +1540,94 @@ fn card_diff_node_switches_modes_and_streams_updates() -> Result<(), String> {
             ui_doc: Some(doc.clone()),
             work_area: Some([0.0, 0.0, 1920.0, 1080.0]),
         };
+        let doc2_for_dyn = doc2.clone();
         view()
             .p(px(16.0))
             .w(px(640.0))
             .h(px(560.0))
             .gap(px(8.0))
             .child(
-                button()
-                    .test_id("btn-stream-diff")
-                    .child(text("stream"))
-                    .on_press(move || {
-                        sess_patch.apply_envelope(UiEnvelope {
-                            window_id: WindowId(991),
-                            view_id: ViewId(1),
-                            generation: 1,
-                            execution_id: ExecutionId(1),
-                            sequence: 1,
-                            update: UiUpdate::single_op(UiOp::PatchNode {
-                                id: "d1".into(),
-                                patch: Box::new(NodePropsPatch {
-                                    modified: Some("我昨天吃了一顿超级美味的晚饭。".into()),
-                                    ..Default::default()
-                                }),
+                view()
+                    .flex_row()
+                    .gap(px(8.0))
+                    .child(
+                        button()
+                            .test_id("btn-stream-diff")
+                            .child(text("stream"))
+                            .on_press(move || {
+                                sess_patch.apply_envelope(UiEnvelope {
+                                    window_id: WindowId(991),
+                                    view_id: ViewId(1),
+                                    generation: 1,
+                                    execution_id: ExecutionId(1),
+                                    sequence: 1,
+                                    update: UiUpdate::single_op(UiOp::PatchNode {
+                                        id: "d1".into(),
+                                        patch: Box::new(NodePropsPatch {
+                                            modified: Some("我昨天吃了一顿超级美味的晚饭。".into()),
+                                            ..Default::default()
+                                        }),
+                                    }),
+                                    single_entry_ignore_missing: false,
+                                });
                             }),
-                            single_entry_ignore_missing: false,
-                        });
-                    }),
+                    )
+                    .child(
+                        button()
+                            .test_id("btn-open-second-diff")
+                            .child(text("second"))
+                            .on_press(move || {
+                                let _ = show_second.try_set(true);
+                            }),
+                    ),
             )
-            .child(result_bubble_with_session(
-                state,
-                Some(sess),
-                Some(UiCallbacks::default()),
-                |_| {},
-                |_| {},
-                |_| {},
-                || {},
-                None,
-            ))
+            .child(dynamic(move || {
+                if show_second.get() {
+                    let sess2 = UiSessionHandle::new(WindowId(992), doc2_for_dyn.clone());
+                    let state2 = ResultBubbleState {
+                        x: 80.0,
+                        y: 80.0,
+                        rev: 1,
+                        place: BarPlace::Below,
+                        text: "hello new".into(),
+                        ok: true,
+                        pastable: false,
+                        large: false,
+                        preview: true,
+                        image_svg: None,
+                        image_data_uri: None,
+                        image_file_path: None,
+                        image_size: None,
+                        bubble_id: 992,
+                        window: doc2_for_dyn.window.clone(),
+                        ui_doc: Some(doc2_for_dyn.clone()),
+                        work_area: Some([0.0, 0.0, 1920.0, 1080.0]),
+                    };
+                    result_bubble_with_session(
+                        state2,
+                        Some(sess2),
+                        Some(UiCallbacks::default()),
+                        |_| {},
+                        |_| {},
+                        |_| {},
+                        || {},
+                        None,
+                    )
+                    .into_element()
+                } else {
+                    result_bubble_with_session(
+                        state.clone(),
+                        Some(sess.clone()),
+                        Some(UiCallbacks::default()),
+                        |_| {},
+                        |_| {},
+                        |_| {},
+                        || {},
+                        None,
+                    )
+                    .into_element()
+                }
+            }))
             .into_element()
     });
 
@@ -1582,5 +1653,14 @@ fn card_diff_node_switches_modes_and_streams_updates() -> Result<(), String> {
     app.wait_for("我昨天吃了一顿美味的晚饭。")?;
     app.press("id:btn-stream-diff")?;
     app.wait_for("我昨天吃了一顿超级美味的晚饭。")?;
+
+    // Opening a new Diff node without explicit mode should inherit Split (not Result).
+    app.press("id:btn-open-second-diff")?;
+    app.wait_for("id:card-diff-d2")?;
+    app.wait_for("原文")?;
+    app.wait_for("修改后")?;
+
+    // Reset remembered mode to Inline so other tests in the process start cleanly.
+    app.press("label:行内")?;
     Ok(())
 }
