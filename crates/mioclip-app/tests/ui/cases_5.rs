@@ -1639,17 +1639,17 @@ fn card_diff_node_switches_modes_and_streams_updates() -> Result<(), String> {
     };
     let mut app = Headless::start(cfg).expect("start diff node ui test");
     app.wait_for("id:card-diff-d1")?;
-    app.wait_for("行内")?;
-    app.wait_for("左右")?;
-    app.wait_for("结果")?;
+    app.wait_for("id:card-diff-d1-mode-inline")?;
+    app.wait_for("id:card-diff-d1-mode-split")?;
+    app.wait_for("id:card-diff-d1-mode-result")?;
 
     // Switch to Split view and verify both Original & Modified column headers appear.
-    app.press("label:左右")?;
-    app.wait_for("原文")?;
-    app.wait_for("修改后")?;
+    app.press("id:card-diff-d1-mode-split")?;
+    app.wait_for("id:card-diff-d1-split-orig")?;
+    app.wait_for("id:card-diff-d1-split-mod")?;
 
     // Switch to Result view and verify live patchNode updates cleanly.
-    app.press("label:结果")?;
+    app.press("id:card-diff-d1-mode-result")?;
     app.wait_for("我昨天吃了一顿美味的晚饭。")?;
     app.press("id:btn-stream-diff")?;
     app.wait_for("我昨天吃了一顿超级美味的晚饭。")?;
@@ -1657,10 +1657,10 @@ fn card_diff_node_switches_modes_and_streams_updates() -> Result<(), String> {
     // Opening a new Diff node without explicit mode should inherit Split (not Result).
     app.press("id:btn-open-second-diff")?;
     app.wait_for("id:card-diff-d2")?;
-    app.wait_for("原文")?;
-    app.wait_for("修改后")?;
+    app.wait_for("id:card-diff-d2-split-orig")?;
+    app.wait_for("id:card-diff-d2-split-mod")?;
 
     // Reset remembered mode to Inline so other tests in the process start cleanly.
-    app.press("label:行内")?;
+    app.press("id:card-diff-d2-mode-inline")?;
     Ok(())
 }

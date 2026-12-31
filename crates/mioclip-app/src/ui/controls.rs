@@ -859,6 +859,7 @@ pub struct SegmentedOption {
     pub label: SharedString,
     pub dot: Option<Rc<dyn Fn() -> bool>>,
     pub dot_test_id: Option<&'static str>,
+    pub test_id: Option<SharedString>,
 }
 
 impl SegmentedOption {
@@ -868,12 +869,18 @@ impl SegmentedOption {
             label: label.into(),
             dot: None,
             dot_test_id: None,
+            test_id: None,
         }
     }
 
     pub fn with_dot(mut self, test_id: &'static str, show: impl Fn() -> bool + 'static) -> Self {
         self.dot = Some(Rc::new(show));
         self.dot_test_id = Some(test_id);
+        self
+    }
+
+    pub fn with_test_id(mut self, test_id: impl Into<SharedString>) -> Self {
+        self.test_id = Some(test_id.into());
         self
     }
 }
@@ -1049,7 +1056,11 @@ fn apple_segmented_inner(
             .rounded(px(7.0))
             .role(AccessibilityRole::Tab)
             .accessible(true)
-            .label(opt.label.clone())
+            .label(opt.label.clone());
+        if let Some(tid) = &opt.test_id {
+            seg = seg.test_id(tid.as_str());
+        }
+        seg = seg
             .on_layout(move |ev: &Bounds<Points>| {
                 let w = ev.size.width.0;
                 if !w.is_finite() || w < 0.0 {

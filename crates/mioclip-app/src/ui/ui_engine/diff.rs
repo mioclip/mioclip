@@ -548,15 +548,25 @@ pub(super) fn render_diff_node(key: NodeKey, node: &UiNode, ctx: &ViewCtx, in_ro
             row.into_element()
         });
 
+        let nid_switch = nid.clone();
         let switch_el = dynamic(move || {
             let _ = crate::i18n::language();
+            let nid_in = nid_switch.clone();
             untracked(move || {
+                let make_opt = |value: &'static str, label: SharedString| {
+                    let opt = SegmentedOption::new(value, label);
+                    if nid_in.is_empty() {
+                        opt
+                    } else {
+                        opt.with_test_id(format!("card-diff-{nid_in}-mode-{value}"))
+                    }
+                };
                 apple_segmented_auto(
                     true,
                     vec![
-                        SegmentedOption::new("inline", t_owned("Inline")),
-                        SegmentedOption::new("split", t_owned("Split")),
-                        SegmentedOption::new("result", t_owned("Result")),
+                        make_opt("inline", t_owned("Inline")),
+                        make_opt("split", t_owned("Split")),
+                        make_opt("result", t_owned("Result")),
                     ],
                     move || SharedString::from(mode_sig.get().as_str()),
                     || false,
@@ -582,6 +592,7 @@ pub(super) fn render_diff_node(key: NodeKey, node: &UiNode, ctx: &ViewCtx, in_ro
         );
     }
 
+    let nid_body = nid.clone();
     let body = dynamic(move || {
         let mode = mode_sig.get();
         let (segments, _stats, is_mono, orig_lbl, mod_lbl) = diff_memo.get();
@@ -626,7 +637,10 @@ pub(super) fn render_diff_node(key: NodeKey, node: &UiNode, ctx: &ViewCtx, in_ro
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or_else(|| t_owned("Modified").to_string());
 
-                let side_card = |label: String, is_right: bool, para: Text| {
+                let side_card = |label: String,
+                                 is_right: bool,
+                                 para: Text,
+                                 side_test_id: Option<String>| {
                     let dot_color = if is_right { insert_fg() } else { delete_fg() };
                     let mut sc = scroll()
                         .flex_1()
@@ -661,12 +675,19 @@ pub(super) fn render_diff_node(key: NodeKey, node: &UiNode, ctx: &ViewCtx, in_ro
                         )
                         .child(sc);
                     let mut card = diff_panel_card(inner).flex_1().min_w(px(0.0));
+                    if let Some(tid) = side_test_id {
+                        card = card.test_id(&tid);
+                    }
                     if flex_fill {
                         card = card.min_h(px(0.0));
                     }
                     card
                 };
 
+                let orig_tid =
+                    (!nid_body.is_empty()).then(|| format!("card-diff-{nid_body}-split-orig"));
+                let mod_tid =
+                    (!nid_body.is_empty()).then(|| format!("card-diff-{nid_body}-split-mod"));
                 let mut row = view()
                     .flex_row()
                     .gap(px(10.0))
@@ -676,11 +697,13 @@ pub(super) fn render_diff_node(key: NodeKey, node: &UiNode, ctx: &ViewCtx, in_ro
                         left_title,
                         false,
                         build_split_side_paragraph(&segments, true, is_mono),
+                        orig_tid,
                     ))
                     .child(side_card(
                         right_title,
                         true,
                         build_split_side_paragraph(&segments, false, is_mono),
+                        mod_tid,
                     ));
                 if flex_fill {
                     row = row.flex_1().min_h(px(0.0));
