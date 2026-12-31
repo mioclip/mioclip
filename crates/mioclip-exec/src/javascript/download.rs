@@ -323,6 +323,12 @@ fn sweep_stale_parts_in_dir(
             && !stem.is_empty()
         {
             part_files.push((stem.to_owned(), path));
+        } else if name.starts_with('.')
+            && name.contains(".mioclip-old-")
+            && file_age_ms(&path, now_ms).is_some_and(|age| age >= orphan_ttl_ms)
+            && std::fs::remove_file(&path).is_ok()
+        {
+            removed = removed.saturating_add(1);
         }
     }
 

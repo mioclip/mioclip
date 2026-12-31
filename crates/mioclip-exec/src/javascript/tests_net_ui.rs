@@ -2909,6 +2909,76 @@ return JSON.stringify({{ dl, maxSpeed, sawResumed, sha256 }});
     assert!(!part.exists() && !meta.exists());
 }
 
+#[cfg(windows)]
+#[test]
+fn js_taskkill_and_unzip_replaces_running_cli_exe() {
+    use std::io::Write as _;
+    use std::process::{Child, Command, Stdio};
+
+    struct ChildGuard(Option<Child>);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            if let Some(mut c) = self.0.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+    }
+
+    let root = std::env::temp_dir().join(format!("mioclip-js-taskkill-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let bin_dir = root.join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let exe_name = "mioclip-test-daemon-lock.exe";
+    let exe_path = bin_dir.join(exe_name);
+    let cmd_src = std::env::var_os("COMSPEC")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows\System32\cmd.exe"));
+    std::fs::copy(&cmd_src, &exe_path).unwrap();
+
+    let zip_path = root.join("update.zip");
+    {
+        let f = std::fs::File::create(&zip_path).unwrap();
+        let mut zw = zip::ZipWriter::new(f);
+        zw.start_file(exe_name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zw.write_all(b"updated-cli-binary-v2").unwrap();
+        zw.finish().unwrap();
+    }
+
+    let child = Command::new(&exe_path)
+        .args(["/C", "ping", "-n", "15", "127.0.0.1"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut guard = ChildGuard(Some(child));
+    std::thread::sleep(std::time::Duration::from_millis(120));
+    assert!(guard.0.as_mut().unwrap().try_wait().unwrap().is_none());
+
+    let zip_js = serde_json::to_string(&zip_path.to_string_lossy().into_owned()).unwrap();
+    let bin_js = serde_json::to_string(&bin_dir.to_string_lossy().into_owned()).unwrap();
+    let opts = HashMap::new();
+    let inv = test_inv("", "", &opts);
+    let script = ScriptSource::Inline(format!(
+        r#"
+const killRes = mioclip.run("taskkill", ["/F", "/IM", "{exe_name}"], {{ hideWindow: true, timeout: 3000 }});
+mioclip.sleep(150);
+const unzipRes = mioclip.archive.unzip({zip_js}, {bin_js}, {{ overwrite: true }});
+return JSON.stringify({{ killRes, unzipRes }});
+"#
+    ));
+    let out = run_outcome(&script, None, None, &inv).unwrap();
+    let v: serde_json::Value = serde_json::from_str(out.text.as_deref().unwrap()).unwrap();
+    assert_eq!(v["killRes"]["code"], 0, "expected taskkill exit 0: {v}");
+    let status = guard.0.as_mut().unwrap().wait().unwrap();
+    assert!(!status.success() || status.code() == Some(1));
+    guard.0 = None;
+    assert_eq!(std::fs::read(&exe_path).unwrap(), b"updated-cli-binary-v2");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn download_content_length_fail_fast_respects_max_bytes_over_64mib() {
     use std::io::Write as _;

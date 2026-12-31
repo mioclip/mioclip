@@ -352,6 +352,77 @@ pub fn zip_paths(
     })
 }
 
+#[cfg(windows)]
+fn cleanup_stale_old_siblings(out_path: &Path) {
+    let Some(parent) = out_path.parent() else {
+        return;
+    };
+    let Some(file_name) = out_path.file_name().and_then(|n| n.to_str()) else {
+        return;
+    };
+    let prefix = format!(".{file_name}.mioclip-old-");
+    let Ok(entries) = fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if let Ok(name) = entry.file_name().into_string()
+            && name.starts_with(&prefix)
+        {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+fn rename_replacing_extracted(tmp_path: &Path, out_path: &Path) -> io::Result<()> {
+    #[cfg(not(windows))]
+    {
+        fs::rename(tmp_path, out_path)
+    }
+    #[cfg(windows)]
+    {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_OLD_FILE_ID: AtomicU64 = AtomicU64::new(1);
+
+        cleanup_stale_old_siblings(out_path);
+        let mut last_err = None;
+        for delay_ms in [0_u64, 20, 50, 100, 200] {
+            if delay_ms > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            }
+            match fs::rename(tmp_path, out_path) {
+                Ok(()) => return Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                    last_err = Some(e);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        if out_path.is_file()
+            && let Some(file_name) = out_path.file_name().and_then(|n| n.to_str())
+        {
+            let seq = NEXT_OLD_FILE_ID.fetch_add(1, Ordering::Relaxed);
+            let old_path = out_path.with_file_name(format!(
+                ".{file_name}.mioclip-old-{}-{seq}",
+                std::process::id()
+            ));
+            // Windows rejects overwriting a running .exe, but permits renaming it aside on the same volume.
+            if fs::rename(out_path, &old_path).is_ok() {
+                match fs::rename(tmp_path, out_path) {
+                    Ok(()) => {
+                        let _ = fs::remove_file(&old_path);
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        let _ = fs::rename(&old_path, out_path);
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| io::Error::other("rename failed")))
+    }
+}
+
 /// Lists entries inside an existing ZIP archive without extracting them.
 pub fn list_zip(zip_raw: &str) -> Result<Vec<ArchiveEntryInfo>, String> {
     let zip_path = crate::fs_ops::resolve_path(zip_raw)?;
@@ -508,7 +579,7 @@ pub fn unzip_to_dir(
                 );
             }
         }
-        if let Err(e) = fs::rename(&tmp_path, &out_path) {
+        if let Err(e) = rename_replacing_extracted(&tmp_path, &out_path) {
             let _ = fs::remove_file(&tmp_path);
             return Err(format!("failed to finalize extracted file: {e}"));
         }
@@ -730,6 +801,167 @@ mod tests {
         assert_eq!(sanitize_unix_mode(0o102755), Some(0o755));
         assert_eq!(sanitize_unix_mode(0o101777), Some(0o777));
         assert_eq!(sanitize_unix_mode(0), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unzip_replaces_real_running_exe_process() {
+        use std::process::{Child, Command, Stdio};
+
+        struct ChildGuard(Option<Child>);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                if let Some(mut c) = self.0.take() {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+            }
+        }
+
+        let cmd_src = std::env::var_os("COMSPEC")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\cmd.exe"));
+        let root = temp_root("win_real_running_exe");
+        let dest = root.join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        let exe_path = dest.join("live_tool.exe");
+        fs::copy(&cmd_src, &exe_path).unwrap();
+
+        let child = Command::new(&exe_path)
+            .args(["/C", "ping", "-n", "15", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut guard = ChildGuard(Some(child));
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        assert!(
+            guard.0.as_mut().unwrap().try_wait().unwrap().is_none(),
+            "expected live_tool.exe process to still be running"
+        );
+
+        let make_zip = |name: &str, content: &[u8]| {
+            let zip_path = root.join(name);
+            let f = File::create(&zip_path).unwrap();
+            let mut zw = ZipWriter::new(f);
+            zw.start_file("live_tool.exe", SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(content).unwrap();
+            zw.finish().unwrap();
+            zip_path
+        };
+
+        let zip_v2 = make_zip("v2.zip", b"replaced-while-running-v2");
+        unzip_to_dir(
+            &zip_v2.to_string_lossy(),
+            &dest.to_string_lossy(),
+            &UnzipOptions {
+                overwrite: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(fs::read(&exe_path).unwrap(), b"replaced-while-running-v2");
+        assert!(
+            guard.0.as_mut().unwrap().try_wait().unwrap().is_none(),
+            "old process should still be alive right after atomic move-aside"
+        );
+
+        drop(guard);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let zip_v3 = make_zip("v3.zip", b"replaced-v3");
+        unzip_to_dir(
+            &zip_v3.to_string_lossy(),
+            &dest.to_string_lossy(),
+            &UnzipOptions {
+                overwrite: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(fs::read(&exe_path).unwrap(), b"replaced-v3");
+        let leftovers: Vec<_> = fs::read_dir(&dest)
+            .unwrap()
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| n.contains(".mioclip-old-"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "expected old siblings cleaned after process exit: {leftovers:?}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unzip_replaces_locked_executable_by_moving_aside() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        const FILE_SHARE_READ: u32 = 0x0000_0001;
+        const FILE_SHARE_DELETE: u32 = 0x0000_0004;
+
+        let root = temp_root("win_locked_exe");
+        let dest = root.join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        let exe_path = dest.join("tool.exe");
+        fs::write(&exe_path, b"old-binary-v1").unwrap();
+
+        let make_zip = |name: &str, content: &[u8]| {
+            let zip_path = root.join(name);
+            let f = File::create(&zip_path).unwrap();
+            let mut zw = ZipWriter::new(f);
+            zw.start_file("tool.exe", SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(content).unwrap();
+            zw.finish().unwrap();
+            zip_path
+        };
+
+        let zip_v2 = make_zip("v2.zip", b"new-binary-v2");
+        // Hold a handle simulating a running Windows executable (no write share, delete/rename share allowed).
+        let locked = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+            .open(&exe_path)
+            .unwrap();
+
+        unzip_to_dir(
+            &zip_v2.to_string_lossy(),
+            &dest.to_string_lossy(),
+            &UnzipOptions {
+                overwrite: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(fs::read(&exe_path).unwrap(), b"new-binary-v2");
+
+        drop(locked);
+        let zip_v3 = make_zip("v3.zip", b"new-binary-v3");
+        unzip_to_dir(
+            &zip_v3.to_string_lossy(),
+            &dest.to_string_lossy(),
+            &UnzipOptions {
+                overwrite: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(fs::read(&exe_path).unwrap(), b"new-binary-v3");
+        let leftovers: Vec<_> = fs::read_dir(&dest)
+            .unwrap()
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| n.contains(".mioclip-old-"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "expected old siblings cleaned: {leftovers:?}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[cfg(unix)]
