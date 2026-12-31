@@ -998,3 +998,23 @@ fn dismiss_overlay_card_preserves_pending_show_event() {
     m.buttons = prev_buttons;
     m.source = prev_source;
 }
+
+#[test]
+fn silent_start_mode_parses_legacy_bool_and_three_mode_values() {
+    use super::parse_silent_start_mode;
+    use serde_json::json;
+
+    assert_eq!(parse_silent_start_mode(None), 0);
+    assert_eq!(parse_silent_start_mode(Some(&json!(false))), 0);
+    assert_eq!(parse_silent_start_mode(Some(&json!(true))), 1);
+    assert_eq!(parse_silent_start_mode(Some(&json!(0))), 0);
+    assert_eq!(parse_silent_start_mode(Some(&json!(1))), 1);
+    assert_eq!(parse_silent_start_mode(Some(&json!(2))), 2);
+    assert_eq!(parse_silent_start_mode(Some(&json!(3))), 0);
+    assert_eq!(parse_silent_start_mode(Some(&json!(-1))), 0);
+    assert_eq!(parse_silent_start_mode(Some(&json!("1"))), 1);
+    assert_eq!(parse_silent_start_mode(Some(&json!("hud"))), 1);
+    assert_eq!(parse_silent_start_mode(Some(&json!("2"))), 2);
+    assert_eq!(parse_silent_start_mode(Some(&json!("full"))), 2);
+    assert_eq!(parse_silent_start_mode(Some(&json!("invalid"))), 0);
+}

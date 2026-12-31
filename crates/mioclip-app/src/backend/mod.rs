@@ -50,6 +50,8 @@ pub(crate) use live::ensure_live_host_bridge;
 use live::{macos_choose_file_script, parse_filter_extensions};
 #[cfg(test)]
 use model::clear_and_cancel;
+#[cfg(test)]
+use model::parse_silent_start_mode;
 pub(crate) use model::{
     BarFrame, LayoutSnapshot, MODEL, Model, PopupAnchor, PreparedAction, init_panic_hook,
     init_tracing,

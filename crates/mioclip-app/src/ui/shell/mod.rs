@@ -72,6 +72,33 @@ pub use events::*;
 use events::{apply_snapshot_env, localize_menu_entries};
 use overlay::{OverlayEventCtx, ToolbarHandlerSlot, build_apply_toolbar_event};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct StartupPresentation {
+    pub open_main: bool,
+    pub open_onboarding: bool,
+    pub show_boot_hud: bool,
+    pub pending_silent_mode_after_onboarding: u8,
+}
+
+pub(super) fn resolve_startup_presentation(
+    headless: bool,
+    has_launch_args: bool,
+    silent_start: u8,
+    needs_onboarding: bool,
+) -> StartupPresentation {
+    let silent_mode = if !headless && !has_launch_args && silent_start <= 2 {
+        silent_start
+    } else {
+        0
+    };
+    StartupPresentation {
+        open_main: silent_mode == 0 && !needs_onboarding,
+        open_onboarding: needs_onboarding,
+        show_boot_hud: silent_mode == 1 && !needs_onboarding,
+        pending_silent_mode_after_onboarding: if needs_onboarding { silent_mode } else { 0 },
+    }
+}
+
 pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
     crate::backend::iconify::ensure_icon_cache_pump();
     crate::backend::app_icon::ensure_app_icon_cache_pump();
@@ -88,11 +115,17 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
     } else {
         backend.take_launch_args()
     };
-    let silent_launch =
-        !headless && initial_snap.silent_start && !launch_args.iter().any(|a| !a.trim().is_empty());
     let needs_onboarding =
         initial_snap.onboarding_version < mioclip_runtime::settings::CURRENT_ONBOARDING_VERSION;
-    let pending_silent_hud = Rc::new(std::cell::Cell::new(silent_launch && needs_onboarding));
+    let startup = resolve_startup_presentation(
+        headless,
+        launch_args.iter().any(|a| !a.trim().is_empty()),
+        initial_snap.silent_start,
+        needs_onboarding,
+    );
+    let pending_silent_mode = Rc::new(std::cell::Cell::new(
+        startup.pending_silent_mode_after_onboarding,
+    ));
 
     let initial_ext_update_pref = initial_snap.check_ext_updates_on_startup;
     let tray_auto = signal(initial_snap.auto);
@@ -126,8 +159,8 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
             )
         })
     });
-    let main_open = signal(!silent_launch && !needs_onboarding);
-    let onboarding_open = signal(needs_onboarding);
+    let main_open = signal(startup.open_main);
+    let onboarding_open = signal(startup.open_onboarding);
     if !headless && os().is_desktop() {
         effect(move || {
             let open = main_open.get() || onboarding_open.get();
@@ -1044,7 +1077,7 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
         }
         let show_silent_hud_boot = Rc::clone(&show_silent_hud);
         let _ = (shortcut_enabled, hotkey, auto_on, hold_on);
-        if silent_launch && !needs_onboarding {
+        if startup.show_boot_hud {
             show_silent_hud_boot();
         }
 
@@ -1552,7 +1585,7 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
         let ext_upd_c = ext_update_count.clone();
         let run_command_c = trigger_extension_command.clone();
         let on_open_ax_c = Rc::clone(&on_open_ax_settings);
-        let pending_hud_main = Rc::clone(&pending_silent_hud);
+        let pending_mode_main = Rc::clone(&pending_silent_mode);
 
         move || {
             if !headless {
@@ -1757,13 +1790,13 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
                                     let thkc = apply_tools_hk_c.clone();
                                     let cbhkc = apply_cb_hk_c.clone();
                                     let hu_prefs = has_update.clone();
-                                    let pending_hud_prefs = Rc::clone(&pending_hud_main);
+                                    let pending_mode_prefs = Rc::clone(&pending_mode_main);
                                     move || {
                                         let b_replay = bc.clone();
-                                        let pending_hud_replay = Rc::clone(&pending_hud_prefs);
+                                        let pending_mode_replay = Rc::clone(&pending_mode_prefs);
                                         let on_replay_onboarding: Rc<dyn Fn()> =
                                             Rc::new(move || {
-                                                pending_hud_replay.set(false);
+                                                pending_mode_replay.set(0);
                                                 b_replay.reset_tutorial_session();
                                                 b_replay.set_tutorial_stage(
                                                     crate::backend::TutorialStage::Welcome,
@@ -1924,7 +1957,7 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
     let b_onb_finish = backend.clone();
     let rf_onb_finish = refresh_snapshot.clone();
     let show_main_onb = Rc::clone(&show_main);
-    let pending_hud_finish = Rc::clone(&pending_silent_hud);
+    let pending_mode_finish = Rc::clone(&pending_silent_mode);
     let show_silent_hud_finish = Rc::clone(&show_silent_hud);
     let finish_onboarding: Rc<dyn Fn()> = Rc::new(move || {
         b_onb_finish.set_tutorial_stage(crate::backend::TutorialStage::Off);
@@ -1935,10 +1968,10 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
         );
         rf_onb_finish();
         onboarding_open.set(false);
-        let play_silent_hud = pending_hud_finish.replace(false);
-        if play_silent_hud {
+        let post_silent_mode = pending_mode_finish.replace(0);
+        if post_silent_mode == 1 {
             show_silent_hud_finish();
-        } else if !headless {
+        } else if post_silent_mode == 0 && !headless {
             show_main_onb();
         }
     });

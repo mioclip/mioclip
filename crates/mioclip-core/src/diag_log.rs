@@ -806,7 +806,7 @@ pub fn redact_sensitive(raw: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn temp_dir(tag: &str) -> PathBuf {
@@ -1007,7 +1007,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    static GLOBAL_LOG_TEST_LOCK: Mutex<()> = Mutex::new(());
+    pub(crate) static GLOBAL_LOG_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn log_entry_is_lazy_and_gates_info_debug_behind_verbose() {

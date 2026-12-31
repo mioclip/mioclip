@@ -817,6 +817,9 @@ mod tests {
             }
         }
 
+        let _guard = crate::diag_log::tests::GLOBAL_LOG_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()

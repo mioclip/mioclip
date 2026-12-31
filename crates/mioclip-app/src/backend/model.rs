@@ -549,6 +549,32 @@ pub(crate) type ToolsBarPayload = (
     &'static str,
 );
 
+pub(super) fn parse_silent_start_mode(val: Option<&serde_json::Value>) -> u8 {
+    match val {
+        Some(serde_json::Value::Bool(true)) => 1,
+        Some(serde_json::Value::Bool(false)) => 0,
+        Some(serde_json::Value::Number(n)) => match n.as_u64() {
+            Some(1) => 1,
+            Some(2) => 2,
+            _ => 0,
+        },
+        Some(serde_json::Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+            "1" | "hud" | "card" | "true" => 1,
+            "2" | "silent" | "full" => 2,
+            _ => 0,
+        },
+        _ => 0,
+    }
+}
+
+fn parse_silent_start_mode_input(value: &str, enabled: bool) -> u8 {
+    if value.trim().is_empty() {
+        u8::from(enabled)
+    } else {
+        parse_silent_start_mode(Some(&serde_json::Value::String(value.to_owned())))
+    }
+}
+
 impl Model {
     pub(crate) fn is_english(&self) -> bool {
         let eff = self.prefs.effective_language();
@@ -876,12 +902,7 @@ impl Model {
                 .and_then(|v| v.as_str())
                 .unwrap_or("window")
                 .to_owned(),
-            silent_start: self
-                .prefs
-                .extra
-                .get("silent start")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false),
+            silent_start: parse_silent_start_mode(self.prefs.extra.get("silent start")),
             check_ext_updates_on_startup: self
                 .prefs
                 .extra
@@ -957,7 +978,8 @@ impl Model {
                 }
             }
             "silentStart" => {
-                next.extra.insert("silent start".into(), json!(enabled));
+                let mode = parse_silent_start_mode_input(value, enabled);
+                next.extra.insert("silent start".into(), json!(mode));
             }
             "checkExtUpdatesOnStartup" => {
                 next.extra

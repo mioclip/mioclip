@@ -129,7 +129,7 @@ pub(crate) fn sample_snapshot() -> AppSnapshot {
         clipboard_shortcut_enabled: false,
         accent: "blue".to_owned(),
         material: "window".to_owned(),
-        silent_start: false,
+        silent_start: 0,
         check_ext_updates_on_startup: true,
         verbose_diag_log: false,
         command_hotkeys: HashMap::new(),
@@ -458,7 +458,13 @@ impl AppBackend for MockBackend {
                 st.snapshot.clipboard_hotkey = trimmed.to_owned();
                 st.snapshot.clipboard_shortcut_enabled = enabled && !trimmed.is_empty();
             }
-            "silentStart" => st.snapshot.silent_start = enabled,
+            "silentStart" => {
+                st.snapshot.silent_start = value
+                    .parse::<u8>()
+                    .ok()
+                    .filter(|m| *m <= 2)
+                    .unwrap_or_else(|| u8::from(enabled));
+            }
             "checkExtUpdatesOnStartup" => st.snapshot.check_ext_updates_on_startup = enabled,
             "verboseDiagLog" => st.snapshot.verbose_diag_log = enabled,
             "clickFeedback" => st.snapshot.click_feedback = value.parse().unwrap_or(1),

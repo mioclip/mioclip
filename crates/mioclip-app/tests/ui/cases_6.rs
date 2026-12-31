@@ -2376,6 +2376,43 @@ fn preferences_tools_extra_trigger_defaults_to_middle_hold_and_updates() -> Resu
 }
 
 #[test]
+fn preferences_silent_startup_switches_all_three_modes() -> Result<(), String> {
+    let state = MockBackend::with_sample_data();
+    {
+        let mut st = state.lock().unwrap();
+        st.snapshot.language = 1; // ZH
+        st.snapshot.silent_start = 0;
+    }
+    let driver = Arc::new(MockUpdateDriver {
+        available: Mutex::new(None),
+        installed: AtomicBool::new(false),
+    });
+    let st_run = Arc::clone(&state);
+    let id =
+        register_test_fixture(move || build_app_with_backend(MockBackend::new(st_run), driver, 4));
+    let mut app = Headless::start(EngineConfig {
+        viewport: Size::new(Points(880.0), Points(720.0)),
+        ..EngineConfig::new(windowed_root_with::<TestHost>(move || TestHostProps { id }))
+    })
+    .expect("start silent startup ui test");
+
+    app.wait_for("静默启动")?;
+    app.wait_for("卡片提示")?;
+    app.wait_for("完全静默")?;
+    app.wait_for("id:prefs-silent-startup-row")?;
+
+    app.press("label:卡片提示")?;
+    assert_eq!(state.lock().unwrap().snapshot.silent_start, 1);
+
+    app.press("label:完全静默")?;
+    assert_eq!(state.lock().unwrap().snapshot.silent_start, 2);
+
+    app.press("label:关闭")?;
+    assert_eq!(state.lock().unwrap().snapshot.silent_start, 0);
+    Ok(())
+}
+
+#[test]
 fn onboarding_wizard_completes_and_skips_cleanly() -> Result<(), String> {
     let state = MockBackend::with_sample_data();
     {

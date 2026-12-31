@@ -263,3 +263,81 @@ fn parse_toolbar_event_parses_pill_loading_and_confirm() {
         ToolbarEvent::Empty
     );
 }
+
+#[test]
+fn resolve_startup_presentation_covers_all_silent_modes_and_onboarding() {
+    use super::{StartupPresentation, resolve_startup_presentation};
+
+    assert_eq!(
+        resolve_startup_presentation(false, false, 0, false),
+        StartupPresentation {
+            open_main: true,
+            open_onboarding: false,
+            show_boot_hud: false,
+            pending_silent_mode_after_onboarding: 0,
+        }
+    );
+    assert_eq!(
+        resolve_startup_presentation(false, false, 1, false),
+        StartupPresentation {
+            open_main: false,
+            open_onboarding: false,
+            show_boot_hud: true,
+            pending_silent_mode_after_onboarding: 0,
+        }
+    );
+    assert_eq!(
+        resolve_startup_presentation(false, false, 2, false),
+        StartupPresentation {
+            open_main: false,
+            open_onboarding: false,
+            show_boot_hud: false,
+            pending_silent_mode_after_onboarding: 0,
+        }
+    );
+    assert_eq!(
+        resolve_startup_presentation(false, false, 0, true),
+        StartupPresentation {
+            open_main: false,
+            open_onboarding: true,
+            show_boot_hud: false,
+            pending_silent_mode_after_onboarding: 0,
+        }
+    );
+    assert_eq!(
+        resolve_startup_presentation(false, false, 1, true),
+        StartupPresentation {
+            open_main: false,
+            open_onboarding: true,
+            show_boot_hud: false,
+            pending_silent_mode_after_onboarding: 1,
+        }
+    );
+    assert_eq!(
+        resolve_startup_presentation(false, false, 2, true),
+        StartupPresentation {
+            open_main: false,
+            open_onboarding: true,
+            show_boot_hud: false,
+            pending_silent_mode_after_onboarding: 2,
+        }
+    );
+    assert_eq!(
+        resolve_startup_presentation(false, true, 2, false),
+        StartupPresentation {
+            open_main: true,
+            open_onboarding: false,
+            show_boot_hud: false,
+            pending_silent_mode_after_onboarding: 0,
+        }
+    );
+    assert_eq!(
+        resolve_startup_presentation(true, false, 2, false),
+        StartupPresentation {
+            open_main: true,
+            open_onboarding: false,
+            show_boot_hud: false,
+            pending_silent_mode_after_onboarding: 0,
+        }
+    );
+}

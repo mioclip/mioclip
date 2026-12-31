@@ -1029,57 +1029,31 @@ where
                             )
                         },
                     ))
-                    .child(setting_row(
-                        move || t_owned("Silent startup"),
-                        "",
-                        move || gs_sil().silent_start,
-                        move |next| ch_sil("silentStart", "", next),
-                    ))
+                    .child(dynamic(move || {
+                        let _ = crate::i18n::language();
+                        let gs_s = gs_sil.clone();
+                        let ch_s = ch_sil.clone();
+                        untracked(move || {
+                            segmented_pref_row(
+                                t_owned("Silent startup"),
+                                vec![
+                                    SegmentedOption::new("0", t_owned("Off")),
+                                    SegmentedOption::new("1", t_owned("Card prompt")),
+                                    SegmentedOption::new("2", t_owned("Fully silent")),
+                                ],
+                                move || SharedString::from(gs_s().silent_start.to_string()),
+                                move |next| ch_s("silentStart", next, next != "0"),
+                            )
+                            .px(px(14.0))
+                            .test_id("prefs-silent-startup-row")
+                        })
+                    }))
                     .child(setting_row(
                         move || t_owned("Check extension updates on startup"),
                         "",
                         move || gs_ext_upd().check_ext_updates_on_startup,
                         move |next| ch_ext_upd("checkExtUpdatesOnStartup", "", next),
                     ))
-                    .child({
-                        let on_replay_prefs = Rc::clone(&on_replay_onboarding);
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap_3()
-                            .px(px(14.0))
-                            .py(px(10.0))
-                            .child(
-                                view()
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .gap(px(2.0))
-                                    .child(
-                                        text(|| t_owned("Onboarding Guide"))
-                                            .text_size(px(13.0))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(move || theme().foreground),
-                                    )
-                                    .child(
-                                        text(|| {
-                                            t_owned("Replay selection, hold/double-click paste, and tools bar guide")
-                                        })
-                                        .text_size(px(11.5))
-                                        .text_color(move || theme().muted_foreground),
-                                    ),
-                            )
-                            .child(
-                                choice(
-                                    Some(IconName::Sparkles),
-                                    move || t_owned("Open Guide"),
-                                    false,
-                                    false,
-                                    move || on_replay_prefs(),
-                                )
-                                .test_id("prefs-replay-onboarding"),
-                            )
-                    })
                     .child(when(
                         move || login_err.get().is_some(),
                         move || {
