@@ -1445,6 +1445,10 @@ pub(crate) fn render_control_node(
                 && !in_row
                 && st.as_ref().and_then(|s| s.flex).is_some_and(|f| f >= 1.0)
                 && st.as_ref().and_then(|s| s.height).is_none();
+            let auto_grow_multiline = is_multiline
+                && !flex_fill
+                && st.as_ref().and_then(|s| s.height).is_none()
+                && st.as_ref().and_then(|s| s.max_height).is_some();
             let inp_h = st.as_ref().and_then(|s| s.height).unwrap_or_else(|| {
                 if is_multiline {
                     let r = rows.unwrap_or(3).clamp(2, 12) as f32;
@@ -1463,8 +1467,18 @@ pub(crate) fn render_control_node(
                 .min_w(px(0.0));
             if flex_fill {
                 inp = inp.h_full().min_h(px(100.0));
+            } else if auto_grow_multiline {
+                let min_h = st
+                    .as_ref()
+                    .and_then(|s| s.min_height)
+                    .unwrap_or(if is_ghost { 28.0 } else { 30.0 });
+                let max_h = st.as_ref().and_then(|s| s.max_height).unwrap_or(inp_h);
+                inp = inp.min_h(px(min_h)).max_h(px(max_h));
             } else {
                 inp = inp.h(px(inp_h));
+            }
+            if is_multiline && submit_spec.is_some() {
+                inp = inp.submit_behavior(nsh_core::SubmitBehavior::Submit);
             }
             inp = inp
                 .px(px(if is_ghost { 2.0 } else { 9.0 }))

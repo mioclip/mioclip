@@ -16,24 +16,32 @@ pub struct ExitRequest {
     pub on_done: Box<dyn FnOnce() + 'static>,
 }
 
+pub enum InitialPill {
+    Loading(String),
+    Confirm(ExitRequest),
+}
+
 struct ControllerHandlers {
     id: u64,
     enter: Rc<dyn Fn(BarPlace)>,
     exit: Rc<dyn Fn(ExitRequest)>,
     cancel: Rc<dyn Fn()>,
     begin_pending: Rc<dyn Fn(usize, String)>,
+    show_loading: Rc<dyn Fn(String)>,
     clear_pending: Rc<dyn Fn()>,
 }
 
 #[derive(Clone)]
 pub struct SelectionBarController {
     bound: Rc<RefCell<Option<ControllerHandlers>>>,
+    initial_pill: Rc<RefCell<Option<InitialPill>>>,
 }
 
 impl Default for SelectionBarController {
     fn default() -> Self {
         Self {
             bound: Rc::new(RefCell::new(None)),
+            initial_pill: Rc::new(RefCell::new(None)),
         }
     }
 }
@@ -41,6 +49,25 @@ impl Default for SelectionBarController {
 impl SelectionBarController {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn set_initial_pill(&self, pill: InitialPill) {
+        *self.initial_pill.borrow_mut() = Some(pill);
+    }
+
+    pub fn clear_initial_pill(&self) {
+        let _ = self.initial_pill.borrow_mut().take();
+    }
+
+    pub fn show_loading_pill(&self, label: String) {
+        let show = self
+            .bound
+            .borrow()
+            .as_ref()
+            .map(|h| Rc::clone(&h.show_loading));
+        if let Some(show) = show {
+            show(label);
+        }
     }
 
     pub fn play_enter(&self, place: BarPlace) {
@@ -661,6 +688,63 @@ fn selection_bar_overlay_inner(
         let _ = loading_pill_active.try_set(false);
     };
 
+    let play_loading_pop = move || {
+        if !reduce_motion() {
+            bar_motion.stop();
+            bar_motion.value(MotionChannel::Opacity).set(0.75);
+            bar_motion.value(MotionChannel::TranslateY).set(0.0);
+            bar_motion.value(MotionChannel::ScaleX).set(0.92);
+            bar_motion.value(MotionChannel::ScaleY).set(0.92);
+            let pop_spec = MotionSpec::new(KeyframeTiming::new(140.0).easing(Easing::EaseOut))
+                .track(
+                    MotionChannel::Opacity,
+                    [
+                        Keyframe::at(0.0, 0.75),
+                        Keyframe::at(0.65, 1.0),
+                        Keyframe::at(1.0, 1.0),
+                    ],
+                )
+                .track(
+                    MotionChannel::TranslateY,
+                    [Keyframe::at(0.0, 0.0), Keyframe::at(1.0, 0.0)],
+                )
+                .track(
+                    MotionChannel::ScaleX,
+                    [
+                        Keyframe::at(0.0, 0.92),
+                        Keyframe::at(0.65, 1.03),
+                        Keyframe::at(1.0, 1.0),
+                    ],
+                )
+                .track(
+                    MotionChannel::ScaleY,
+                    [
+                        Keyframe::at(0.0, 0.92),
+                        Keyframe::at(0.65, 1.03),
+                        Keyframe::at(1.0, 1.0),
+                    ],
+                );
+            let _ = bar_motion.play(pop_spec);
+        } else {
+            bar_motion.reset();
+        }
+    };
+
+    let show_loading_immediate = move |label: String| {
+        let _ = hover_open_token.try_with(|t| *t += 1);
+        let _ = pending_token.try_with(|t| *t += 1);
+        let _ = exit_token.try_with(|t| *t += 1);
+        let _ = open_path.try_set(Vec::new());
+        let _ = pending_idx.try_set(None);
+        let _ = loading_idx.try_set(None);
+        let _ = confirm_label.try_set(None);
+        let _ = exiting.try_with(|e| *e = false);
+        let _ = exit_variant.try_with(|v| *v = None);
+        let _ = loading_label.try_set(Some(label.into()));
+        let _ = loading_pill_active.try_set(true);
+        play_loading_pop();
+    };
+
     let begin_pending = move |idx: usize, label: String| {
         let _ = hover_open_token.try_with(|t| *t += 1);
         let _ = open_path.try_set(Vec::new());
@@ -685,46 +769,7 @@ fn selection_bar_overlay_inner(
                     let _ = loading_idx.try_set(Some(idx));
                     let _ = loading_label.try_set(Some(label.into()));
                     let _ = loading_pill_active.try_set(true);
-                    if !reduce_motion() {
-                        bar_motion.stop();
-                        bar_motion.value(MotionChannel::Opacity).set(0.75);
-                        bar_motion.value(MotionChannel::TranslateY).set(0.0);
-                        bar_motion.value(MotionChannel::ScaleX).set(0.92);
-                        bar_motion.value(MotionChannel::ScaleY).set(0.92);
-                        let pop_spec =
-                            MotionSpec::new(KeyframeTiming::new(140.0).easing(Easing::EaseOut))
-                                .track(
-                                    MotionChannel::Opacity,
-                                    [
-                                        Keyframe::at(0.0, 0.75),
-                                        Keyframe::at(0.65, 1.0),
-                                        Keyframe::at(1.0, 1.0),
-                                    ],
-                                )
-                                .track(
-                                    MotionChannel::TranslateY,
-                                    [Keyframe::at(0.0, 0.0), Keyframe::at(1.0, 0.0)],
-                                )
-                                .track(
-                                    MotionChannel::ScaleX,
-                                    [
-                                        Keyframe::at(0.0, 0.92),
-                                        Keyframe::at(0.65, 1.03),
-                                        Keyframe::at(1.0, 1.0),
-                                    ],
-                                )
-                                .track(
-                                    MotionChannel::ScaleY,
-                                    [
-                                        Keyframe::at(0.0, 0.92),
-                                        Keyframe::at(0.65, 1.03),
-                                        Keyframe::at(1.0, 1.0),
-                                    ],
-                                );
-                        let _ = bar_motion.play(pop_spec);
-                    } else {
-                        bar_motion.reset();
-                    }
+                    play_loading_pop();
                 }
             });
         });
@@ -888,6 +933,24 @@ fn selection_bar_overlay_inner(
         let _ = exit_token.try_with(|t| *t += 1);
     };
 
+    let init_pill = controller.initial_pill.borrow_mut().take();
+    if let Some(ref pill) = init_pill {
+        match pill {
+            InitialPill::Loading(lbl) => {
+                let _ = loading_label.try_set(Some(lbl.clone().into()));
+                let _ = loading_pill_active.try_set(true);
+            }
+            InitialPill::Confirm(req) => {
+                let lbl: SharedString = req
+                    .confirm_text
+                    .clone()
+                    .unwrap_or_else(|| confirm_label_for(None))
+                    .into();
+                let _ = confirm_label.try_set(Some(lbl));
+            }
+        }
+    }
+
     static NEXT_BIND_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let bind_id = NEXT_BIND_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     *controller.bound.borrow_mut() = Some(ControllerHandlers {
@@ -896,11 +959,17 @@ fn selection_bar_overlay_inner(
         exit: Rc::new(play_exit),
         cancel: Rc::new(cancel_exit),
         begin_pending: Rc::new(begin_pending),
+        show_loading: Rc::new(show_loading_immediate),
         clear_pending: Rc::new(clear_pending),
     });
 
     spawn(async move {
-        if !exiting.try_with(|e| *e).unwrap_or(true)
+        if let Some(pill) = init_pill {
+            match pill {
+                InitialPill::Loading(lbl) => show_loading_immediate(lbl),
+                InitialPill::Confirm(req) => play_exit(req),
+            }
+        } else if !exiting.try_with(|e| *e).unwrap_or(true)
             && let Some(place) = untracked(|| actions.try_get()).map(|s| s.place)
         {
             play_enter(place);

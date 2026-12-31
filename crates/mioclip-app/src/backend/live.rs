@@ -2380,6 +2380,84 @@ impl AppBackend for LiveBackend {
     }
 }
 
+thread_local! {
+    static CHILD_INVOKE_FLAG: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn emit_standalone_pill(
+    message: String,
+    loading: bool,
+    duration_ms: Option<u32>,
+    anchor: PopupAnchor,
+    cancel: &Arc<std::sync::atomic::AtomicBool>,
+) {
+    if cancel.load(Ordering::Acquire) {
+        return;
+    }
+    let (px, py) = LiveBackend
+        .cursor_pos_dip()
+        .map(|(cx, cy)| (cx as f64, cy as f64))
+        .unwrap_or((anchor.0, anchor.1));
+    let wa = LiveBackend.cursor_work_area_dip().or(anchor.4);
+    let pill_y = if let Some([_wl, wt, _wr, wb]) = wa {
+        let below = py + 14.0;
+        if below + 35.0 > f64::from(wb) - 12.0 {
+            (py - 14.0 - 35.0).max(f64::from(wt) + 12.0)
+        } else {
+            below
+        }
+    } else {
+        py + 14.0
+    };
+    let mut m = MODEL.lock().unwrap_or_else(|e| e.into_inner());
+    if cancel.load(Ordering::Acquire) {
+        return;
+    }
+    let next_rev = m.revision.wrapping_add(1);
+    m.revision = next_rev;
+    m.buttons.clear();
+    m.button_roots.clear();
+    m.current_labels.clear();
+    m.source = 0;
+    m.is_tools_bar = false;
+    m.active_cancel = loading.then(|| Arc::clone(cancel));
+    m.event = serde_json::json!({
+        "kind": "pill",
+        "x": px,
+        "y": pill_y,
+        "place": "below",
+        "rev": next_rev,
+        "text": message,
+        "loading": loading,
+        "durationMs": duration_ms,
+        "workArea": wa,
+    })
+    .to_string();
+    EVENT_WAITER.notify();
+}
+
+fn is_loading_toast_tone(tone: Option<&str>) -> bool {
+    tone.map(str::trim).is_some_and(|t| {
+        t.eq_ignore_ascii_case("loading")
+            || t.eq_ignore_ascii_case("pending")
+            || t.eq_ignore_ascii_case("progress")
+    })
+}
+
+fn clear_standalone_loading_pill(cancel: &Arc<std::sync::atomic::AtomicBool>) {
+    let mut m = MODEL.lock().unwrap_or_else(|e| e.into_inner());
+    if m.active_cancel
+        .as_ref()
+        .is_some_and(|cur| Arc::ptr_eq(cur, cancel))
+    {
+        m.active_cancel = None;
+    }
+    if m.event.is_empty() {
+        m.event = "hide".into();
+        EVENT_WAITER.notify();
+    }
+}
+
 impl LiveBackend {
     fn run_extension_command_with_item(
         &self,
@@ -2475,6 +2553,8 @@ impl LiveBackend {
                 .record_extension(ext_id, crate::backend::stats::LocalNow::now());
             m.next_bubble_id = m.next_bubble_id.wrapping_add(1).max(1);
             let bid = m.next_bubble_id;
+            m.next_exec_id = m.next_exec_id.wrapping_add(1).max(1);
+            let exec_id = mioclip_exec::ui::ExecutionId(m.next_exec_id);
             let ctx = action_runner::UiExecContext {
                 extension_id: ext_id.to_owned(),
                 base_dir,
@@ -2505,39 +2585,169 @@ impl LiveBackend {
             m.ui_contexts.push((bid, ctx.clone()));
             m.detached_bubble_ids.insert(bid);
             m.ui_cancels.insert(bid, Arc::clone(&cancel));
-            (bid, ctx, effective_target, command_id.to_owned())
+            (bid, exec_id, ctx, effective_target, command_id.to_owned())
         };
-        let (bubble_id, ctx, effective_target, cmd_id) = prepared;
+        let (bubble_id, exec_id, ctx, effective_target, cmd_id) = prepared;
         let item_owned = item_id.map(str::to_owned);
         let anchor: PopupAnchor = (x, y, "below", effective_target, work_area);
         let _ = std::thread::Builder::new()
             .name("mioclip-ext-cmd".into())
             .spawn(move || {
-                let c_fb = Arc::clone(&cancel);
+                CHILD_INVOKE_FLAG.with(|f| f.set(false));
+                let show_delivered_live = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let ui_delivered_live = Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let emitted_card = Arc::new(std::sync::atomic::AtomicBool::new(false));
-                let emitted_cb = Arc::clone(&emitted_card);
+                let pill_loading = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let show_live_flag = Arc::clone(&show_delivered_live);
+                let show_fb_flag = Arc::clone(&show_delivered_live);
+                let ui_live_flag = Arc::clone(&ui_delivered_live);
+                let ui_fb_flag = Arc::clone(&ui_delivered_live);
+                let emitted_card_live = Arc::clone(&emitted_card);
+                let emitted_fb = Arc::clone(&emitted_card);
+                let pill_loading_show = Arc::clone(&pill_loading);
+                let pill_loading_card = Arc::clone(&pill_loading);
+                let pill_loading_fb = Arc::clone(&pill_loading);
+                let c_fb = Arc::clone(&cancel);
+                let c_live = Arc::clone(&cancel);
+                let c_card = Arc::clone(&cancel);
+                let live_cb: mioclip_exec::LiveShowCallback =
+                    Arc::new(move |text, pastable, large, preview, window| {
+                        if deliver_feedback_with_bubble(
+                            Some(anchor),
+                            None,
+                            0,
+                            bubble_id,
+                            &c_live,
+                            action_runner::ActionFeedback::Result {
+                                text,
+                                pastable,
+                                large,
+                                preview,
+                                window,
+                            },
+                        ) {
+                            show_live_flag.store(true, Ordering::Release);
+                            pill_loading_show.store(false, Ordering::Release);
+                        }
+                    });
+                let seq_card = std::sync::atomic::AtomicU64::new(1);
+                let live_card_cb: mioclip_exec::LiveUiCallback = Arc::new(move |upd, ign| {
+                    let seq = seq_card.fetch_add(1, Ordering::AcqRel);
+                    match upd {
+                        mioclip_exec::ui::UiUpdate::Replace { doc }
+                            if !ui_live_flag.load(Ordering::Acquire) =>
+                        {
+                            if deliver_feedback_with_bubble(
+                                Some(anchor),
+                                None,
+                                0,
+                                bubble_id,
+                                &c_card,
+                                action_runner::ActionFeedback::Ui { doc },
+                            ) {
+                                ui_live_flag.store(true, Ordering::Release);
+                                emitted_card_live.store(true, Ordering::Release);
+                                pill_loading_card.store(false, Ordering::Release);
+                            }
+                        }
+                        mioclip_exec::ui::UiUpdate::Batch { ops, .. }
+                            if !ui_live_flag.load(Ordering::Acquire) && ops.len() == 1 =>
+                        {
+                            match &ops[0] {
+                                mioclip_exec::ui::UiOp::Toast {
+                                    message,
+                                    tone,
+                                    duration_ms,
+                                } => {
+                                    let trimmed = message.trim().to_owned();
+                                    let is_loading = is_loading_toast_tone(tone.as_deref());
+                                    if !trimmed.is_empty() {
+                                        pill_loading_card.store(is_loading, Ordering::Release);
+                                        emit_standalone_pill(
+                                            trimmed,
+                                            is_loading,
+                                            *duration_ms,
+                                            anchor,
+                                            &c_card,
+                                        );
+                                    }
+                                }
+                                mioclip_exec::ui::UiOp::Close => {
+                                    if pill_loading_card.swap(false, Ordering::AcqRel) {
+                                        clear_standalone_loading_pill(&c_card);
+                                    }
+                                }
+                                _ => {
+                                    let env = mioclip_exec::ui::UiEnvelope {
+                                        window_id: mioclip_exec::ui::WindowId(bubble_id),
+                                        view_id: mioclip_exec::ui::ViewId(1),
+                                        generation: 1,
+                                        execution_id: exec_id,
+                                        sequence: seq,
+                                        update: mioclip_exec::ui::UiUpdate::Batch {
+                                            ops,
+                                            mode: mioclip_exec::ui::BatchMode::Atomic,
+                                        },
+                                        single_entry_ignore_missing: ign,
+                                    };
+                                    let _ = deliver_ui_envelope(bubble_id, env, &c_card);
+                                }
+                            }
+                        }
+                        other => {
+                            let env = mioclip_exec::ui::UiEnvelope {
+                                window_id: mioclip_exec::ui::WindowId(bubble_id),
+                                view_id: mioclip_exec::ui::ViewId(1),
+                                generation: 1,
+                                execution_id: exec_id,
+                                sequence: seq,
+                                update: other,
+                                single_entry_ignore_missing: ign,
+                            };
+                            let _ = deliver_ui_envelope(bubble_id, env, &c_card);
+                        }
+                    }
+                });
                 mioclip_exec::with_cancel(Arc::clone(&cancel), || {
                     mioclip_exec::host_bridge::with_invoke_depth(invoke_depth, || {
-                        action_runner::run_module_command_with_callbacks(
-                            &ctx,
-                            &cmd_id,
-                            item_owned.as_deref(),
-                            move |fb| {
-                                if matches!(fb, action_runner::ActionFeedback::Ui { .. }) {
-                                    emitted_cb.store(true, Ordering::Release);
-                                }
-                                deliver_feedback_with_bubble(
-                                    Some(anchor),
-                                    None,
-                                    0,
-                                    bubble_id,
-                                    &c_fb,
-                                    fb,
+                        mioclip_exec::with_live_show(live_cb, || {
+                            mioclip_exec::with_live_ui(live_card_cb, || {
+                                action_runner::run_module_command_with_callbacks(
+                                    &ctx,
+                                    &cmd_id,
+                                    item_owned.as_deref(),
+                                    move |fb| {
+                                        let is_ui =
+                                            matches!(fb, action_runner::ActionFeedback::Ui { .. });
+                                        let is_result = matches!(
+                                            fb,
+                                            action_runner::ActionFeedback::Result { .. }
+                                        );
+                                        if (is_ui && ui_fb_flag.load(Ordering::Acquire))
+                                            || (is_result && show_fb_flag.load(Ordering::Acquire))
+                                        {
+                                            return;
+                                        }
+                                        if deliver_feedback_with_bubble(
+                                            Some(anchor),
+                                            None,
+                                            0,
+                                            bubble_id,
+                                            &c_fb,
+                                            fb,
+                                        ) {
+                                            pill_loading_fb.store(false, Ordering::Release);
+                                            if is_ui {
+                                                emitted_fb.store(true, Ordering::Release);
+                                            }
+                                        }
+                                    },
                                 );
-                            },
-                        );
+                            });
+                        });
                     });
                 });
+                let handed_off = CHILD_INVOKE_FLAG.with(|f| f.get());
                 let mut m = MODEL.lock().unwrap_or_else(|e| e.into_inner());
                 if m.ui_cancels
                     .get(&bubble_id)
@@ -2545,7 +2755,23 @@ impl LiveBackend {
                 {
                     m.ui_cancels.remove(&bubble_id);
                 }
-                if !emitted_card.load(Ordering::Acquire) {
+                if m.active_cancel
+                    .as_ref()
+                    .is_some_and(|cur| Arc::ptr_eq(cur, &cancel))
+                {
+                    m.active_cancel = None;
+                }
+                if pill_loading.swap(false, Ordering::AcqRel)
+                    && !cancel.load(Ordering::Acquire)
+                    && !handed_off
+                    && m.event.is_empty()
+                {
+                    m.event = "hide".into();
+                    EVENT_WAITER.notify();
+                }
+                if !emitted_card.load(Ordering::Acquire)
+                    && !ui_delivered_live.load(Ordering::Acquire)
+                {
                     m.ui_contexts.retain(|(id, _)| *id != bubble_id);
                     m.detached_bubble_ids.remove(&bubble_id);
                 }
@@ -2627,6 +2853,8 @@ impl LiveBackend {
                 .record_extension(ext_id, crate::backend::stats::LocalNow::now());
             m.next_bubble_id = m.next_bubble_id.wrapping_add(1).max(1);
             let bid = m.next_bubble_id;
+            m.next_exec_id = m.next_exec_id.wrapping_add(1).max(1);
+            let exec_id = mioclip_exec::ui::ExecutionId(m.next_exec_id);
             let ctx = action_runner::UiExecContext {
                 extension_id: ext_id.to_owned(),
                 base_dir,
@@ -2649,37 +2877,172 @@ impl LiveBackend {
             m.ui_contexts.push((bid, ctx.clone()));
             m.detached_bubble_ids.insert(bid);
             m.ui_cancels.insert(bid, Arc::clone(&cancel));
-            (bid, ctx, effective_target, service_name.to_owned())
+            (bid, exec_id, ctx, effective_target, service_name.to_owned())
         };
-        let (bubble_id, ctx, _effective_target, svc_name) = prepared;
+        let (bubble_id, exec_id, ctx, _effective_target, svc_name) = prepared;
         let anchor: PopupAnchor = (x, y, "below", _effective_target, work_area);
         let _ = std::thread::Builder::new()
             .name("mioclip-ext-svc".into())
             .spawn(move || {
-                let c_fb = Arc::clone(&cancel);
+                CHILD_INVOKE_FLAG.with(|f| f.set(false));
+                let delivered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let show_delivered_live = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let ui_delivered_live = Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let emitted_card = Arc::new(std::sync::atomic::AtomicBool::new(false));
-                let emitted_cb = Arc::clone(&emitted_card);
+                let pill_loading = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let d_live = Arc::clone(&delivered);
+                let d_card = Arc::clone(&delivered);
+                let show_live_flag = Arc::clone(&show_delivered_live);
+                let show_fb_flag = Arc::clone(&show_delivered_live);
+                let ui_live_flag = Arc::clone(&ui_delivered_live);
+                let ui_fb_flag = Arc::clone(&ui_delivered_live);
+                let emitted_card_live = Arc::clone(&emitted_card);
+                let emitted_fb = Arc::clone(&emitted_card);
+                let pill_loading_show = Arc::clone(&pill_loading);
+                let pill_loading_card = Arc::clone(&pill_loading);
+                let pill_loading_fb = Arc::clone(&pill_loading);
+                let c_fb = Arc::clone(&cancel);
+                let c_live = Arc::clone(&cancel);
+                let c_card = Arc::clone(&cancel);
+                let live_cb: mioclip_exec::LiveShowCallback =
+                    Arc::new(move |text, pastable, large, preview, window| {
+                        if deliver_feedback_with_bubble(
+                            Some(anchor),
+                            None,
+                            0,
+                            bubble_id,
+                            &c_live,
+                            action_runner::ActionFeedback::Result {
+                                text,
+                                pastable,
+                                large,
+                                preview,
+                                window,
+                            },
+                        ) {
+                            d_live.store(true, Ordering::Release);
+                            show_live_flag.store(true, Ordering::Release);
+                            pill_loading_show.store(false, Ordering::Release);
+                        }
+                    });
+                let seq_card = std::sync::atomic::AtomicU64::new(1);
+                let live_card_cb: mioclip_exec::LiveUiCallback = Arc::new(move |upd, ign| {
+                    let seq = seq_card.fetch_add(1, Ordering::AcqRel);
+                    match upd {
+                        mioclip_exec::ui::UiUpdate::Replace { doc }
+                            if !ui_live_flag.load(Ordering::Acquire) =>
+                        {
+                            if deliver_feedback_with_bubble(
+                                Some(anchor),
+                                None,
+                                0,
+                                bubble_id,
+                                &c_card,
+                                action_runner::ActionFeedback::Ui { doc },
+                            ) {
+                                d_card.store(true, Ordering::Release);
+                                ui_live_flag.store(true, Ordering::Release);
+                                emitted_card_live.store(true, Ordering::Release);
+                                pill_loading_card.store(false, Ordering::Release);
+                            }
+                        }
+                        mioclip_exec::ui::UiUpdate::Batch { ops, .. }
+                            if !ui_live_flag.load(Ordering::Acquire) && ops.len() == 1 =>
+                        {
+                            match &ops[0] {
+                                mioclip_exec::ui::UiOp::Toast {
+                                    message,
+                                    tone,
+                                    duration_ms,
+                                } => {
+                                    let trimmed = message.trim().to_owned();
+                                    let is_loading = is_loading_toast_tone(tone.as_deref());
+                                    if !trimmed.is_empty() {
+                                        pill_loading_card.store(is_loading, Ordering::Release);
+                                        emit_standalone_pill(
+                                            trimmed,
+                                            is_loading,
+                                            *duration_ms,
+                                            anchor,
+                                            &c_card,
+                                        );
+                                    }
+                                }
+                                mioclip_exec::ui::UiOp::Close => {
+                                    if pill_loading_card.swap(false, Ordering::AcqRel) {
+                                        clear_standalone_loading_pill(&c_card);
+                                    }
+                                }
+                                _ => {
+                                    let env = mioclip_exec::ui::UiEnvelope {
+                                        window_id: mioclip_exec::ui::WindowId(bubble_id),
+                                        view_id: mioclip_exec::ui::ViewId(1),
+                                        generation: 1,
+                                        execution_id: exec_id,
+                                        sequence: seq,
+                                        update: mioclip_exec::ui::UiUpdate::Batch {
+                                            ops,
+                                            mode: mioclip_exec::ui::BatchMode::Atomic,
+                                        },
+                                        single_entry_ignore_missing: ign,
+                                    };
+                                    let _ = deliver_ui_envelope(bubble_id, env, &c_card);
+                                }
+                            }
+                        }
+                        other => {
+                            let env = mioclip_exec::ui::UiEnvelope {
+                                window_id: mioclip_exec::ui::WindowId(bubble_id),
+                                view_id: mioclip_exec::ui::ViewId(1),
+                                generation: 1,
+                                execution_id: exec_id,
+                                sequence: seq,
+                                update: other,
+                                single_entry_ignore_missing: ign,
+                            };
+                            let _ = deliver_ui_envelope(bubble_id, env, &c_card);
+                        }
+                    }
+                });
                 let found = mioclip_exec::with_cancel(Arc::clone(&cancel), || {
                     mioclip_exec::host_bridge::with_invoke_depth(invoke_depth, || {
-                        action_runner::run_module_service_with_callbacks(
-                            &ctx,
-                            &svc_name,
-                            &payload,
-                            caller_extension_id.as_deref(),
-                            move |fb| {
-                                if matches!(fb, action_runner::ActionFeedback::Ui { .. }) {
-                                    emitted_cb.store(true, Ordering::Release);
-                                }
-                                deliver_feedback_with_bubble(
-                                    Some(anchor),
-                                    None,
-                                    0,
-                                    bubble_id,
-                                    &c_fb,
-                                    fb,
-                                );
-                            },
-                        )
+                        mioclip_exec::with_live_show(live_cb, || {
+                            mioclip_exec::with_live_ui(live_card_cb, || {
+                                action_runner::run_module_service_with_callbacks(
+                                    &ctx,
+                                    &svc_name,
+                                    &payload,
+                                    caller_extension_id.as_deref(),
+                                    move |fb| {
+                                        let is_ui =
+                                            matches!(fb, action_runner::ActionFeedback::Ui { .. });
+                                        let is_result = matches!(
+                                            fb,
+                                            action_runner::ActionFeedback::Result { .. }
+                                        );
+                                        if (is_ui && ui_fb_flag.load(Ordering::Acquire))
+                                            || (is_result && show_fb_flag.load(Ordering::Acquire))
+                                        {
+                                            return;
+                                        }
+                                        if deliver_feedback_with_bubble(
+                                            Some(anchor),
+                                            None,
+                                            0,
+                                            bubble_id,
+                                            &c_fb,
+                                            fb,
+                                        ) {
+                                            delivered.store(true, Ordering::Release);
+                                            pill_loading_fb.store(false, Ordering::Release);
+                                            if is_ui {
+                                                emitted_fb.store(true, Ordering::Release);
+                                            }
+                                        }
+                                    },
+                                )
+                            })
+                        })
                     })
                 });
                 if !found {
@@ -2697,6 +3060,7 @@ impl LiveBackend {
                         action_runner::ActionFeedback::Error { message: msg },
                     );
                 }
+                let handed_off = CHILD_INVOKE_FLAG.with(|f| f.get());
                 let mut m = MODEL.lock().unwrap_or_else(|e| e.into_inner());
                 if m.ui_cancels
                     .get(&bubble_id)
@@ -2704,7 +3068,24 @@ impl LiveBackend {
                 {
                     m.ui_cancels.remove(&bubble_id);
                 }
-                if !found || !emitted_card.load(Ordering::Acquire) {
+                if m.active_cancel
+                    .as_ref()
+                    .is_some_and(|cur| Arc::ptr_eq(cur, &cancel))
+                {
+                    m.active_cancel = None;
+                }
+                if pill_loading.swap(false, Ordering::AcqRel)
+                    && !cancel.load(Ordering::Acquire)
+                    && !handed_off
+                    && m.event.is_empty()
+                {
+                    m.event = "hide".into();
+                    EVENT_WAITER.notify();
+                }
+                if !found
+                    || (!emitted_card.load(Ordering::Acquire)
+                        && !ui_delivered_live.load(Ordering::Acquire))
+                {
                     m.ui_contexts.retain(|(id, _)| *id != bubble_id);
                     m.detached_bubble_ids.remove(&bubble_id);
                 }
@@ -3189,6 +3570,7 @@ impl mioclip_exec::host_bridge::HostActionBridge for LiveHostActionBridge {
                     next_depth,
                 );
                 if ok {
+                    CHILD_INVOKE_FLAG.with(|f| f.set(true));
                     InvokeExtensionResult::ok_void()
                 } else {
                     InvokeExtensionResult::err("service_not_found", None)
@@ -3204,6 +3586,7 @@ impl mioclip_exec::host_bridge::HostActionBridge for LiveHostActionBridge {
                     false,
                 );
                 if ok {
+                    CHILD_INVOKE_FLAG.with(|f| f.set(true));
                     InvokeExtensionResult::ok_void()
                 } else {
                     InvokeExtensionResult::err("command_failed", None)
@@ -3353,6 +3736,7 @@ impl mioclip_exec::host_bridge::HostActionBridge for LiveHostActionBridge {
                             m.detached_bubble_ids.remove(&bubble_id);
                         }
                     });
+                CHILD_INVOKE_FLAG.with(|f| f.set(true));
                 InvokeExtensionResult::ok_void()
             }
             DispatchPlan::Job { job, anchor } => {
@@ -3521,6 +3905,7 @@ impl mioclip_exec::host_bridge::HostActionBridge for LiveHostActionBridge {
                             m.detached_bubble_ids.remove(&bubble_id);
                         }
                     });
+                CHILD_INVOKE_FLAG.with(|f| f.set(true));
                 InvokeExtensionResult::ok_void()
             }
             DispatchPlan::Fail(reason) => InvokeExtensionResult::err(reason, None),

@@ -236,3 +236,30 @@ fn build_nsh_file_dialog_maps_options_and_omits_folder_filters() {
     assert_eq!(folder_dlg.file_name, None);
     assert!(folder_dlg.filters.is_empty());
 }
+
+#[test]
+fn parse_toolbar_event_parses_pill_loading_and_confirm() {
+    let loading_raw = r#"{"kind":"pill","x":400.0,"y":250.0,"place":"below","rev":12,"text":"正在识别…","loading":true,"workArea":[0.0,0.0,1920.0,1080.0]}"#;
+    let ToolbarEvent::Pill(pill) = parse_toolbar_event(loading_raw) else {
+        panic!("expected ToolbarEvent::Pill");
+    };
+    assert_eq!(pill.rev, 12);
+    assert_eq!(pill.text, "正在识别…");
+    assert!(pill.loading);
+    assert_eq!(pill.duration_ms, None);
+    assert_eq!(pill.work_area, Some([0.0, 0.0, 1920.0, 1080.0]));
+
+    let confirm_raw = r#"{"kind":"pill","x":410.0,"y":260.0,"place":"above","rev":13,"text":"已复制","loading":false,"durationMs":1600}"#;
+    let ToolbarEvent::Pill(pill_done) = parse_toolbar_event(confirm_raw) else {
+        panic!("expected ToolbarEvent::Pill");
+    };
+    assert_eq!(pill_done.rev, 13);
+    assert_eq!(pill_done.text, "已复制");
+    assert!(!pill_done.loading);
+    assert_eq!(pill_done.place, BarPlace::Above);
+    assert_eq!(pill_done.duration_ms, Some(1600));
+    assert_eq!(
+        parse_toolbar_event(r#"{"kind":"pill","text":"   "}"#),
+        ToolbarEvent::Empty
+    );
+}

@@ -287,7 +287,12 @@ pub fn mioclip_shell(cfg: ShellConfig) -> impl IntoElement {
                 s.submenu_layout == 1,
             )
         });
-        if !is_open || res.is_some() {
+        if !is_open
+            || res.is_some()
+            || exiting_confirm_rev
+                .try_with(|r| r.is_some())
+                .unwrap_or(false)
+        {
             return;
         }
         let (win_x, win_y, win_w, win_h, visual_aabb) = if is_loading_pill {

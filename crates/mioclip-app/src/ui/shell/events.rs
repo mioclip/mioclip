@@ -45,11 +45,24 @@ pub(super) fn apply_snapshot_env(snap: &AppSnapshot) {
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct PillEvent {
+    pub x: f64,
+    pub y: f64,
+    pub rev: u32,
+    pub place: BarPlace,
+    pub text: String,
+    pub loading: bool,
+    pub duration_ms: Option<u32>,
+    pub work_area: Option<[f32; 4]>,
+}
+
 #[derive(Debug, PartialEq)]
 pub(crate) enum ToolbarEvent {
     Empty,
     Hide,
     Show(ActionBarState),
+    Pill(PillEvent),
     Result(Box<ResultBubbleState>),
     UiEnvelope(Box<mioclip_exec::ui::UiEnvelope>),
     InstallSnippet(String),
@@ -85,6 +98,41 @@ pub(crate) fn parse_toolbar_event(raw: &str) -> ToolbarEvent {
             Some(ext_id) => ToolbarEvent::OpenSettings(ext_id.to_owned()),
             None => ToolbarEvent::Empty,
         },
+        Some("pill") => {
+            let text = val
+                .get("text")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_owned();
+            if text.trim().is_empty() {
+                return ToolbarEvent::Empty;
+            }
+            let x = val.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let y = val.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let rev = val.get("rev").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+            let place = BarPlace::parse(val.get("place").and_then(|v| v.as_str()));
+            let loading = val
+                .get("loading")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let duration_ms = val
+                .get("durationMs")
+                .and_then(|v| v.as_u64())
+                .map(|v| v.clamp(800, 10_000) as u32);
+            let work_area = val
+                .get("workArea")
+                .and_then(|v| serde_json::from_value::<[f32; 4]>(v.clone()).ok());
+            ToolbarEvent::Pill(PillEvent {
+                x,
+                y,
+                rev,
+                place,
+                text,
+                loading,
+                duration_ms,
+                work_area,
+            })
+        }
         Some("result") => {
             let Ok(res) = serde_json::from_value::<ResultPayload>(val) else {
                 return ToolbarEvent::Empty;

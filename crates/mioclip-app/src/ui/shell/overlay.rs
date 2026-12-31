@@ -109,6 +109,7 @@ pub(super) fn build_apply_toolbar_event(ctx: OverlayEventCtx) -> Rc<dyn Fn(Toolb
                         return;
                     }
                     ToolbarEvent::Hide => {
+                        ctrl_bar.clear_initial_pill();
                         if untracked(|| bar_open.try_get()).unwrap_or(false) {
                             let cur_rev = bar_state.get_untracked().rev;
                             let exiting_same = exiting_confirm_rev
@@ -124,7 +125,167 @@ pub(super) fn build_apply_toolbar_event(ctx: OverlayEventCtx) -> Rc<dyn Fn(Toolb
                         dismiss_fn();
                         return;
                     }
+                    ToolbarEvent::Pill(pill) => {
+                        ctrl_bar.clear_initial_pill();
+                        let old_bid = active_ui_bubble_id.try_with(std::mem::take).unwrap_or(0);
+                        if old_bid != 0 {
+                            b_act.cancel_ui_stream(old_bid);
+                        }
+                        let _ = open_path.try_set(Vec::new());
+                        let _ = result_state.try_set(None);
+                        let st = ActionBarState {
+                            x: pill.x,
+                            y: pill.y,
+                            rev: pill.rev,
+                            place: pill.place,
+                            labels: Vec::new(),
+                            is_tools_bar: false,
+                            work_area: pill.work_area,
+                        };
+                        let (cur_bar_size, cur_ui_scale) = snapshot.with_untracked(|s| {
+                            (
+                                s.bar_size,
+                                mioclip_runtime::settings::UiScale::factor_for_u8(s.ui_scale),
+                            )
+                        });
+                        let (mut win_x, win_y, mut win_w, win_h) =
+                            loading_pill_window_bounds(&st, cur_bar_size, cur_ui_scale);
+                        if !pill.loading && pill.text.chars().count() > 6 {
+                            let min_confirm_w = (260.0 * cur_ui_scale).ceil();
+                            if win_w < min_confirm_w {
+                                win_w = min_confirm_w;
+                                win_x = (st.x - f64::from(win_w) * 0.5).round() as f32;
+                                if let Some([wl, _wt, wr, _wb]) = st.work_area {
+                                    win_x = win_x.clamp(wl, (wr - win_w).max(wl));
+                                }
+                            }
+                        }
+                        let visual_aabb = [
+                            win_x + BAR_PAD_X,
+                            win_y + BAR_PAD_TOP,
+                            win_x + win_w - BAR_PAD_X,
+                            win_y + win_h - BAR_PAD_BOTTOM,
+                        ];
+                        bar_state.set(st);
+                        bar_open.set(true);
+                        if pill.loading {
+                            let _ = exiting_confirm_rev.try_with(|r| *r = None);
+                            let _ = running_action_rev.try_with(|r| *r = Some(pill.rev));
+                            let _ = loading_pill_active.try_set(true);
+
+                            let wd_rev = pill.rev;
+                            let wd_place = pill.place;
+                            let b_wd = b_act.clone();
+                            let ctrl_wd = ctrl_bar.clone();
+                            let close_wd = close_fn.clone();
+                            owner.run(|| {
+                                spawn(async move {
+                                    timer(Duration::from_secs(30)).await;
+                                    let still_running = running_action_rev
+                                        .try_with(|r| *r == Some(wd_rev))
+                                        .unwrap_or(false)
+                                        && untracked(|| bar_open.try_get()).unwrap_or(false)
+                                        && untracked(|| bar_state.try_get())
+                                            .is_some_and(|s| s.rev == wd_rev);
+                                    if still_running {
+                                        let _ = running_action_rev.try_with(|r| *r = None);
+                                        b_wd.cancel_running();
+                                        ctrl_wd.clear_pending();
+                                        let close_done = close_wd.clone();
+                                        ctrl_wd.play_exit(ExitRequest {
+                                            delay_ms: None,
+                                            variant: ExitVariant::Dismiss,
+                                            place: wd_place,
+                                            confirm_text: None,
+                                            on_done: Box::new(move || {
+                                                close_done();
+                                            }),
+                                        });
+                                    }
+                                });
+                            });
+
+                            let existing = bar_win.try_with(|slot| slot.clone()).flatten();
+                            if let Some(wr) = existing {
+                                b_show.set_overlay_visual_rect(Some(visual_aabb));
+                                wr.set_bounds(WindowFrame {
+                                    x: Some(px(win_x)),
+                                    y: Some(px(win_y)),
+                                    width: Some(px(win_w)),
+                                    height: Some(px(win_h)),
+                                    animated: Some(false),
+                                });
+                                #[cfg(target_os = "linux")]
+                                if !was_open {
+                                    b_show.prepare_overlay_show(win_x, win_y, win_w, win_h);
+                                    wr.show();
+                                }
+                                b_show.position_overlay(win_x, win_y, win_w, win_h);
+                                ctrl_bar.show_loading_pill(pill.text);
+                                return;
+                            }
+                            ctrl_bar.set_initial_pill(crate::ui::action_bar::InitialPill::Loading(
+                                pill.text,
+                            ));
+                            (
+                                win_x,
+                                win_y,
+                                win_w,
+                                win_h,
+                                pill.place,
+                                None,
+                                false,
+                                visual_aabb,
+                            )
+                        } else {
+                            let _ = running_action_rev.try_with(|r| *r = None);
+                            let _ = exiting_confirm_rev.try_with(|r| *r = Some(pill.rev));
+                            let _ = loading_pill_active.try_set(false);
+                            let close_done = close_fn.clone();
+                            let req = ExitRequest {
+                                delay_ms: Some(u64::from(pill.duration_ms.unwrap_or(1400))),
+                                variant: ExitVariant::Confirm,
+                                place: pill.place,
+                                confirm_text: Some(pill.text),
+                                on_done: Box::new(move || {
+                                    close_done();
+                                }),
+                            };
+                            let existing = bar_win.try_with(|slot| slot.clone()).flatten();
+                            if let Some(wr) = existing {
+                                b_show.set_overlay_visual_rect(Some(visual_aabb));
+                                wr.set_bounds(WindowFrame {
+                                    x: Some(px(win_x)),
+                                    y: Some(px(win_y)),
+                                    width: Some(px(win_w)),
+                                    height: Some(px(win_h)),
+                                    animated: Some(false),
+                                });
+                                #[cfg(target_os = "linux")]
+                                if !was_open {
+                                    b_show.prepare_overlay_show(win_x, win_y, win_w, win_h);
+                                    wr.show();
+                                }
+                                b_show.position_overlay(win_x, win_y, win_w, win_h);
+                                ctrl_bar.play_exit(req);
+                                return;
+                            }
+                            ctrl_bar
+                                .set_initial_pill(crate::ui::action_bar::InitialPill::Confirm(req));
+                            (
+                                win_x,
+                                win_y,
+                                win_w,
+                                win_h,
+                                pill.place,
+                                None,
+                                false,
+                                visual_aabb,
+                            )
+                        }
+                    }
                     ToolbarEvent::Show(mut next_st) => {
+                        ctrl_bar.clear_initial_pill();
                         for label in &mut next_st.labels {
                             label.title = t(&label.title);
                             localize_menu_entries(&mut label.submenu);
@@ -200,6 +361,7 @@ pub(super) fn build_apply_toolbar_event(ctx: OverlayEventCtx) -> Rc<dyn Fn(Toolb
                         return;
                     }
                     ToolbarEvent::Result(res_box) => {
+                        ctrl_bar.clear_initial_pill();
                         let res = *res_box;
                         let _ = exiting_confirm_rev.try_with(|r| *r = None);
                         let _ = running_action_rev.try_with(|r| *r = None);
