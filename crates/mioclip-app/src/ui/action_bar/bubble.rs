@@ -1367,7 +1367,7 @@ fn render_result_bubble_inner(
                 .flex_1()
                 .min_w(px(0.0))
                 .text_size(px(14.0))
-                .font_weight(FontWeight::MEDIUM)
+                .font_weight(FontWeight::NORMAL)
                 .style_with(move |s| {
                     if state.ok {
                         s.text_color(text_primary)

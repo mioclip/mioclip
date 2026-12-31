@@ -93,6 +93,28 @@ pub const ACCENT_PRESETS: &[AccentPreset] = &[
     },
 ];
 
+/// Preferred Windows UI font stack for the active app locale.
+///
+/// Explicitly listing `Microsoft YaHei UI` right after `Segoe UI` prevents
+/// DirectWrite on English Windows systems from falling back to `Yu Gothic UI`
+/// (which carries a true Medium 500 weight and Japanese glyph forms such as `令`)
+/// while Simplified-only hanzi fall back to Regular 400 YaHei.
+#[cfg(any(windows, test))]
+pub fn preferred_ui_font_family_for_locale(locale: &str) -> &'static str {
+    let norm = locale.trim().to_ascii_lowercase();
+    if norm.starts_with("ja") {
+        "\"Segoe UI\", \"Yu Gothic UI\", \"Microsoft YaHei UI\", sans-serif"
+    } else if norm.starts_with("zh-tw")
+        || norm.starts_with("zh-hk")
+        || norm.starts_with("zh-mo")
+        || norm.starts_with("zh-hant")
+    {
+        "\"Segoe UI\", \"Microsoft JhengHei UI\", \"Microsoft YaHei UI\", sans-serif"
+    } else {
+        "\"Segoe UI\", \"Microsoft YaHei UI\", sans-serif"
+    }
+}
+
 pub fn apply_accent_theme(accent_id: AccentPresetId) {
     let preset = ACCENT_PRESETS
         .iter()
@@ -119,7 +141,16 @@ pub fn apply_accent_theme(accent_id: AccentPresetId) {
         BASE_THEME_JSON.to_owned()
     };
 
-    if let Ok(toks) = tokens_of(Some(&json)) {
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    if let Ok(mut toks) = tokens_of(Some(&json)) {
+        #[cfg(target_os = "windows")]
+        {
+            let locale = crate::i18n::active_locale();
+            toks.set_font(
+                nsh_core::element::FONT_SANS,
+                preferred_ui_font_family_for_locale(&locale),
+            );
+        }
         set_tokens(toks);
     }
 }
@@ -150,4 +181,42 @@ pub fn apply_appearance(
     };
     mioclip_exec::set_context_theme(is_dark);
     apply_accent_theme(AccentPresetId::parse(accent_str));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preferred_ui_font_family_avoids_japanese_fallback_for_non_ja_locales() {
+        for loc in ["en", "en-US", "zh-CN", "zh-Hans", ""] {
+            let stack = preferred_ui_font_family_for_locale(loc);
+            assert!(stack.contains("Segoe UI"), "locale={loc}: {stack}");
+            assert!(
+                stack.contains("Microsoft YaHei UI"),
+                "locale={loc}: {stack}"
+            );
+            assert!(
+                !stack.contains("Yu Gothic UI"),
+                "locale={loc} should not prefer Yu Gothic UI: {stack}"
+            );
+        }
+
+        let tw = preferred_ui_font_family_for_locale("zh-TW");
+        assert!(tw.contains("Microsoft JhengHei UI"), "tw={tw}");
+
+        let ja = preferred_ui_font_family_for_locale("ja-JP");
+        assert!(ja.contains("Yu Gothic UI"), "ja={ja}");
+    }
+
+    #[test]
+    fn base_theme_tokens_accept_font_sans_override() {
+        let mut toks = tokens_of(Some(BASE_THEME_JSON)).expect("BASE_THEME_JSON parses");
+        let stack = preferred_ui_font_family_for_locale("en-US");
+        toks.set_font(nsh_core::element::FONT_SANS, stack);
+        assert_eq!(
+            toks.font(nsh_core::element::FONT_SANS).map(|f| &**f),
+            Some(stack)
+        );
+    }
 }
