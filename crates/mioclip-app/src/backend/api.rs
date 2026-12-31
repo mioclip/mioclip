@@ -176,6 +176,16 @@ pub trait AppBackend: Send + Sync + 'static {
         let (_tx, rx) = async_channel::bounded(1);
         rx
     }
+    /// Statelessly reloads an extension's custom settings UI onto an existing `(view_id, generation)`.
+    fn reload_extension_settings_ui(
+        &self,
+        ext_id: &str,
+        session_id: u64,
+        _view_id: mioclip_exec::ui::ViewId,
+        _generation: u64,
+    ) -> async_channel::Receiver<UiStreamEvent> {
+        self.open_extension_settings_ui(ext_id, session_id)
+    }
     /// Statelessly dispatches an interaction event to an extension's custom settings UI.
     fn dispatch_extension_settings_event(
         &self,

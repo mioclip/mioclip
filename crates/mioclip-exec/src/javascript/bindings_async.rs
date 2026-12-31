@@ -407,6 +407,12 @@ pub(super) fn register_async_bindings<'js>(
                         has_progress.then_some(&progress_cb as &super::download::ProgressCallback),
                     ) {
                         Ok(r) => {
+                            if !r.ok {
+                                mioclip_core::diag_log::warn(
+                                    &log_scope_w,
+                                    &format!("download HTTP {} ({log_url})", r.status),
+                                );
+                            }
                             tracing::info!(
                                 url = %log_url,
                                 status = r.status,

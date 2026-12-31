@@ -665,11 +665,18 @@ impl UiSessionHandle {
     pub fn apply_envelope(&self, env: UiEnvelope) {
         let mut batch = SignalFlushBatch::default();
 
+        let (env_wid, env_vid, env_gen, env_eid, env_seq) = (
+            env.window_id.0,
+            env.view_id.0,
+            env.generation,
+            env.execution_id.0,
+            env.sequence,
+        );
         let (effects, close_cb, push_toast, stack_update, top_meta) = {
             let mut inner = self.inner.borrow_mut();
             inner.session.ensure_execution_for_envelope(&env);
             let outcome = inner.session.apply_envelope(env);
-            let EnvelopeOutcome::Applied {
+            let (
                 view_id,
                 result,
                 pushed_view,
@@ -677,10 +684,43 @@ impl UiSessionHandle {
                 replaced_parent_view,
                 replaced_parent_result,
                 closed,
-                ..
-            } = outcome
-            else {
-                return;
+            ) = match outcome {
+                EnvelopeOutcome::Applied {
+                    view_id,
+                    result,
+                    pushed_view,
+                    popped_view,
+                    replaced_parent_view,
+                    replaced_parent_result,
+                    closed,
+                    ..
+                } => (
+                    view_id,
+                    result,
+                    pushed_view,
+                    popped_view,
+                    replaced_parent_view,
+                    replaced_parent_result,
+                    closed,
+                ),
+                EnvelopeOutcome::Dropped(reason) => {
+                    mioclip_core::diag_log::warn(
+                        "ui-engine",
+                        &format!(
+                            "envelope dropped (win={env_wid}, view={env_vid}, gen={env_gen}, exec={env_eid}, seq={env_seq}): {reason}"
+                        ),
+                    );
+                    return;
+                }
+                EnvelopeOutcome::Rejected(err) => {
+                    mioclip_core::diag_log::warn(
+                        "ui-engine",
+                        &format!(
+                            "envelope rejected (win={env_wid}, view={env_vid}, gen={env_gen}, exec={env_eid}, seq={env_seq}): {err}"
+                        ),
+                    );
+                    return;
+                }
             };
             batch.clear_confirm = result.root_replaced
                 || popped_view.is_some()

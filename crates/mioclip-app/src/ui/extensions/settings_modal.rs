@@ -1492,7 +1492,9 @@ fn reload_active_custom_settings_ui(
     let Some((session_id, session)) = active_custom_session.borrow().clone() else {
         return;
     };
-    let rx = backend.open_extension_settings_ui(ext_id, session_id);
+    let view_id = session.top_view_id();
+    let generation = session.view_generation(view_id);
+    let rx = backend.reload_extension_settings_ui(ext_id, session_id, view_id, generation);
     let sess_chk = active_custom_session.clone();
     session.owner().run(|| {
         spawn(async move {

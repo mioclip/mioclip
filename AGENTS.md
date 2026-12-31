@@ -28,3 +28,4 @@
    - **句柄类型差异**：`h.0` 在 Windows 是 `*mut c_void`，在 macOS/Linux 是 `isize`；写 `h.0 as isize` 必须配 `#[allow(clippy::unnecessary_cast)]`，`tracing` 日志用 `Debug` 格式（`?fg`）。
    - **平台私有辅助函数**：共享文件里仅在 Windows 或测试中调用的辅助函数必须加 `#[cfg(any(windows, test))]`，避免非 Windows 下触发 `clippy -D warnings` 的 `dead_code`。
    - **Keyring 测试隔离**：依赖 OS Keyring（`secret_set` / `protect_scoped_secret`）的 round-trip 测试加 `#[cfg(target_os = "windows")]`（Linux CI 无 `secret-tool`，macOS 共享全局 Keychain 会串扰并污染本机条目）。
+7. **严禁调用 GitHub API（`api.github.com`）**：主程序更新、规则订阅、扩展商店、CLI 运行时与模型下载/版本检测**绝对禁止**请求 `api.github.com`（会触发未鉴权 60 次/小时限流且无法走代理镜像）。必须统一使用静态直链（如 `https://github.com/.../releases/latest/download/...`、`.../releases/download/<tag>/...` 或 `https://mioclip.github.io/...` 静态 JSON）并走主程序「关于」的镜像加速路由与保底回源；扩展下载 GitHub Release 资源统一传 `useMirror: true`（不要在扩展里硬编码镜像地址）。

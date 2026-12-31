@@ -147,8 +147,25 @@ pub(super) fn run_settings_ui_channel(
 ) -> async_channel::Receiver<UiStreamEvent> {
     let (tx, rx) = async_channel::bounded(64);
     let Some(ctx) = build_settings_exec_context(ext_id) else {
+        mioclip_core::diag_log::warn(
+            "settings-ui",
+            &format!("missing settings exec context (ext={ext_id}, session={session_id})"),
+        );
         return rx;
     };
+    if let Some(ev) = &event {
+        mioclip_core::diag_log::info(
+            "settings-ui",
+            &format!(
+                "dispatch ext={ext_id} session={session_id} view={} gen={generation} event={} id={} action={}",
+                view_id.0,
+                ev.event,
+                ev.id,
+                ev.action.as_deref().unwrap_or("")
+            ),
+        );
+    }
+    let ext_id_err = ext_id.to_owned();
     let (cancel, exec_id) = {
         let mut m = MODEL.lock().unwrap();
         if let Some(prev) = m.ui_cancels.remove(&session_id) {
@@ -210,6 +227,10 @@ pub(super) fn run_settings_ui_channel(
                             );
                         }
                         action_runner::ActionFeedback::Error { message } => {
+                            mioclip_core::diag_log::warn(
+                                "settings-ui",
+                                &format!("settings action error (ext={ext_id_err}): {message}"),
+                            );
                             let _ = send_ui_stream_cancelable(
                                 &tx_fb,
                                 UiStreamEvent::Error(message),

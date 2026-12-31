@@ -113,6 +113,15 @@ pub(crate) fn render_control_node(
                 .gap(px(5.0))
                 .disabled_style(|s| s.opacity(0.4))
                 .on_press(move || {
+                    mioclip_core::diag_log::info(
+                        "ui-engine",
+                        &format!(
+                            "button press (id={}, view={}, has_spec={})",
+                            btn_id,
+                            ctx_press.view_id.0,
+                            press_spec.is_some()
+                        ),
+                    );
                     if let Some(spec) = &press_spec {
                         ctx_press.dispatch_spec(spec, "press", "button", &btn_id, None, false);
                     }

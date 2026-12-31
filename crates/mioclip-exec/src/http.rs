@@ -147,6 +147,37 @@ pub fn stream_agent(
     })
 }
 
+/// Builds an isolated, non-pooled HTTP agent for file downloads.
+///
+/// Unlike [`agent`], this never enters `agent_pool()` and disables idle keep-alive
+/// pooling (`max_idle_connections(0)`), so a broken/half-open/cancelled socket or
+/// overnight OS sleep can never poison subsequent downloads.
+///
+/// `idle_timeout` bounds connect, request send, and waiting for response headers;
+/// body no-data stall timeouts are enforced per-read in the download reader loop
+/// (NOT via `timeout_recv_body`, which caps total body duration).
+pub fn download_agent(
+    idle_timeout: Duration,
+    max_total_timeout: Duration,
+    status_as_error: bool,
+) -> Agent {
+    let phase_timeout = idle_timeout
+        .min(max_total_timeout)
+        .max(Duration::from_millis(1));
+    Agent::config_builder()
+        .timeout_connect(Some(phase_timeout))
+        .timeout_send_request(Some(phase_timeout))
+        .timeout_send_body(Some(phase_timeout))
+        .timeout_recv_response(Some(phase_timeout))
+        .timeout_global(Some(max_total_timeout))
+        .http_status_as_error(status_as_error)
+        .max_idle_connections(0)
+        .max_idle_connections_per_host(0)
+        .tls_config(shared_tls_config())
+        .build()
+        .into()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -161,5 +192,13 @@ mod tests {
         assert!(std::ptr::eq(a1.config(), a2.config()));
         assert!(!std::ptr::eq(a1.config(), a3.config()));
         assert!(!std::ptr::eq(a1.config(), a4.config()));
+    }
+
+    #[test]
+    fn download_agent_is_isolated_and_not_pooled() {
+        let a1 = download_agent(Duration::from_secs(10), Duration::from_secs(60), false);
+        let a2 = download_agent(Duration::from_secs(10), Duration::from_secs(60), false);
+
+        assert!(!std::ptr::eq(a1.config(), a2.config()));
     }
 }

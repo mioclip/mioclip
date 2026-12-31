@@ -483,6 +483,8 @@ pub(super) fn register_sync_net_bindings<'js>(
                 body: Option<String>,
                 #[serde(default)]
                 timeout: Option<u64>,
+                #[serde(default, rename = "idleTimeout", alias = "streamTimeout")]
+                idle_timeout: Option<u64>,
                 #[serde(default, rename = "maxBytes")]
                 max_bytes: Option<u64>,
                 #[serde(default)]
@@ -537,6 +539,10 @@ pub(super) fn register_sync_net_bindings<'js>(
                 .get("timeout")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(DEFAULT_FETCH_TIMEOUT_MS);
+            let default_idle_timeout_ms = opts_val
+                .get("idleTimeout")
+                .or_else(|| opts_val.get("streamTimeout"))
+                .and_then(|v| v.as_u64());
             let default_max_bytes = opts_val
                 .get("maxBytes")
                 .and_then(|v| v.as_u64())
@@ -630,7 +636,7 @@ pub(super) fn register_sync_net_bindings<'js>(
                             multipart: None,
                             headers: merged.into_iter().collect(),
                             timeout_ms: task.timeout.unwrap_or(default_timeout_ms),
-                            idle_timeout_ms: None,
+                            idle_timeout_ms: task.idle_timeout.or(default_idle_timeout_ms),
                             response_type: String::new(),
                             secret_dir: None,
                         };

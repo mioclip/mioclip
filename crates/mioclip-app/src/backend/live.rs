@@ -2133,6 +2133,16 @@ impl AppBackend for LiveBackend {
         run_settings_ui_channel(ext_id, session_id, mioclip_exec::ui::ViewId(1), 1, None)
     }
 
+    fn reload_extension_settings_ui(
+        &self,
+        ext_id: &str,
+        session_id: u64,
+        view_id: mioclip_exec::ui::ViewId,
+        generation: u64,
+    ) -> async_channel::Receiver<UiStreamEvent> {
+        run_settings_ui_channel(ext_id, session_id, view_id, generation, None)
+    }
+
     fn dispatch_extension_settings_event(
         &self,
         ext_id: &str,

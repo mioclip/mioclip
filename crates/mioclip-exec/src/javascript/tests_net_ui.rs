@@ -1112,6 +1112,216 @@ return JSON.stringify({{ errOne, b0: batch[0], b1: batch[1] }});
 }
 
 #[test]
+fn download_idle_timeout_fails_over_to_next_mirror_and_cleans_temp_file() {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    struct StaticMirrorBridge(Vec<String>);
+    impl crate::host_bridge::HostActionBridge for StaticMirrorBridge {
+        fn write_clipboard_image(&self, _path: &std::path::Path) -> bool {
+            false
+        }
+        fn focus_and_paste(
+            &self,
+            _target_hwnd: isize,
+            _shortcut: mioclip_core::manifest::PasteShortcut,
+        ) -> bool {
+            false
+        }
+        fn trigger_actions(&self, _text: String, _target_hwnd: isize) -> bool {
+            false
+        }
+        fn notify_ui(&self, _extension_id: &str, _payload: serde_json::Value) -> bool {
+            false
+        }
+        fn resolve_mirror_urls(&self, _url: &str) -> Vec<String> {
+            self.0.clone()
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 1024];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.starts_with("GET /stall-body ") {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n0123456789abcdef",
+                    );
+                    let _ = stream.flush();
+                    std::thread::sleep(Duration::from_secs(5));
+                } else {
+                    let body = b"recovered-payload";
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(body);
+                    let _ = stream.flush();
+                }
+            });
+        }
+    });
+
+    let dir = std::env::temp_dir().join(format!("mioclip-dl-idle-failover-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let dest = dir.join("out.bin");
+    let dest_js = serde_json::to_string(&dest.to_string_lossy().into_owned()).unwrap();
+
+    let bridge = Arc::new(StaticMirrorBridge(vec![
+        format!("http://{addr}/stall-body"),
+        format!("http://{addr}/good"),
+    ]));
+    let opts = HashMap::new();
+    let inv = test_inv("", "", &opts);
+    let script = ScriptSource::Inline(format!(
+        r#"
+const dl = await mioclip.download("https://github.com/example/repo/releases/download/v1/a.zip", {dest_js}, {{
+  useMirror: true,
+  threads: 1,
+  idleTimeout: 250,
+  timeout: 5000
+}});
+return JSON.stringify(dl);
+"#
+    ));
+    let started = Instant::now();
+    let out = crate::host_bridge::with_host_action_bridge(bridge, || {
+        run_outcome(&script, None, None, &inv).unwrap()
+    });
+    let elapsed = started.elapsed();
+    let v: serde_json::Value = serde_json::from_str(out.text.as_deref().unwrap()).unwrap();
+    assert_eq!(v["ok"], true);
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "expected fast failover under 3s, got {elapsed:?}"
+    );
+    assert_eq!(std::fs::read_to_string(&dest).unwrap(), "recovered-payload");
+    let leftovers: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().contains(".mioclip-dl-"))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "expected no leftover temp files, got {leftovers:?}"
+    );
+    drop(server);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn download_trickle_slower_than_idle_timeout_still_succeeds() {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::time::Duration;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut buf = [0u8; 512];
+            let _ = stream.read(&mut buf);
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n");
+            let _ = stream.flush();
+            for _ in 0..10 {
+                let _ = stream.write_all(b"0123456789");
+                let _ = stream.flush();
+                std::thread::sleep(Duration::from_millis(70));
+            }
+        }
+    });
+
+    let dir = std::env::temp_dir().join(format!("mioclip-dl-trickle-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let dest = dir.join("trickle.bin");
+    let dest_js = serde_json::to_string(&dest.to_string_lossy().into_owned()).unwrap();
+
+    let opts = HashMap::new();
+    let inv = test_inv("", "", &opts);
+    let script = ScriptSource::Inline(format!(
+        r#"
+const dl = await mioclip.download("http://{addr}/trickle", {dest_js}, {{
+  threads: 1,
+  idleTimeout: 250,
+  timeout: 5000
+}});
+return JSON.stringify(dl);
+"#
+    ));
+    let out = run_outcome(&script, None, None, &inv).unwrap();
+    let v: serde_json::Value = serde_json::from_str(out.text.as_deref().unwrap()).unwrap();
+    assert_eq!(v["ok"], true);
+    assert_eq!(std::fs::read(&dest).unwrap().len(), 100);
+    let _ = server.join();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn download_header_stall_times_out_at_idle_timeout() {
+    use std::net::TcpListener;
+    use std::time::{Duration, Instant};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let _server = std::thread::spawn(move || {
+        if let Ok((_stream, _)) = listener.accept() {
+            std::thread::sleep(Duration::from_secs(5));
+        }
+    });
+
+    let dir = std::env::temp_dir().join(format!("mioclip-dl-hdr-stall-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let dest = dir.join("stall.bin");
+    let dest_js = serde_json::to_string(&dest.to_string_lossy().into_owned()).unwrap();
+
+    let opts = HashMap::new();
+    let inv = test_inv("", "", &opts);
+    let script = ScriptSource::Inline(format!(
+        r#"
+let err = "";
+try {{
+  await mioclip.download("http://{addr}/stall-headers", {dest_js}, {{
+    threads: 1,
+    idleTimeout: 250,
+    timeout: 5000
+  }});
+}} catch (e) {{
+  err = String(e.message || e);
+}}
+return err;
+"#
+    ));
+    let started = Instant::now();
+    let out = run_outcome(&script, None, None, &inv).unwrap();
+    let elapsed = started.elapsed();
+    let err = out.text.as_deref().unwrap_or("");
+    assert!(!err.is_empty(), "expected timeout error");
+    assert!(
+        elapsed < Duration::from_millis(2500),
+        "expected header stall timeout under 2.5s, got {elapsed:?} (err={err})"
+    );
+    assert!(
+        err.to_ascii_lowercase().contains("timeout"),
+        "expected timeout message, got: {err}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn ui_menu_helper_emits_valid_card_menu_json() {
     let opts = HashMap::new();
     let inv = test_inv("hi", "hi", &opts);
