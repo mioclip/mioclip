@@ -5,6 +5,24 @@ All notable changes to MioClip will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.0] - 2026-12-31
+
+### Added
+- **Linux Desktop Support & Portable Packaging**: Completed Linux desktop capabilities across X11 / GTK 4, including clipboard monitoring, Tools Bar trigger, screenshot & OCR integration, AT-SPI2 selection capture with monitor-scale and coordinate validation, overlay window reuse with X11 tooltip hints, and a portable Linux packaging workflow.
+- **Native Diff Comparison Bubble & UI Primitive (`mioclip.showDiff` / `ui.diff`)**: Added pure-Rust CJK + English word/character token diffing (with line-level fallback for large texts) and the declarative `UiNode::Diff` component supporting **Inline**, **Split**, and **Result** views, live streaming `patchNode` updates, deletion/addition counts, and process-lifetime memory of the user's last Inline/Split view when extensions omit `mode` (#24).
+- **Three-Mode Silent Startup**: Upgraded **Settings → Startup & System → Silent Startup** to three modes — **Off** (show main window), **Card prompt** (hide main window, show Startup HUD), and **Fully silent** (tray/menu bar only, no main window or Startup HUD) — with automatic backward compatibility for existing boolean configs (#23).
+- **Windows UAC Elevated Self-Update**: Supported UAC-elevated self-update installation when MioClip is installed in privileged Windows directories.
+- **Live Streaming Service/Command UI, Native Loading Pill & Auto-Grow Multiline Input**: Streamed live `showUI` / `showText` updates during cross-extension service calls and commands, routed standalone `mioclip.toast(..., "loading")` to MioClip's native floating status pill animation, and added auto-growing multiline `input` (`style.maxHeight` without fixed `height`) with `Enter` submit and `Shift+Enter` / `Alt(Option)+Enter` newline insertion.
+
+### Changed
+- **Preferences Cleanup**: Removed the duplicate **Onboarding Guide** entry from **General** preferences (retained under **About**).
+- **Linux System Package Update Guard**: Blocked in-app self-updates when running from system-managed Linux packages to prevent permission conflicts.
+
+### Fixed
+- **Windows CJK Mixed Font Weight in Result Bubbles**: Added a locale-aware Windows font fallback stack (`Segoe UI` → `Microsoft YaHei UI` / `Microsoft JhengHei UI` / `Yu Gothic UI`) and standardized result bubble plain text to `Regular (400)` weight, eliminating mixed bold/thin Simplified Chinese glyphs (#21).
+- **Linux X11/GTK4 Focus, Positioning & Onboarding Interactions**: Preserved overlay window titles, prevented 16ms focus-steal dismissals, stabilized X11 placement, and fixed action clicks and onboarding gestures on Linux.
+- **Action Bar Trigger Lifecycle, Context Menu Switching & Download Isolation**: Stamped `bar_shown_at` on `trigger_actions`, guarded overlay dismissal, enabled one-click context menu switching, isolated `mioclip.download` HTTP agents with a 10s idle timeout, and fixed settings reload generation races.
+
 ## [0.8.0] - 2026-12-30
 
 ### Added

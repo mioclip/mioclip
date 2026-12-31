@@ -4,6 +4,24 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循[语义化版本规范](https://semver.org/lang/zh-CN/)。
 
+## [0.9.0] - 2026-12-31
+
+### 新增
+- **Linux 桌面完整适配与便携打包**：补齐 Linux（X11 / GTK 4）桌面端能力，包括剪贴板监听、快捷工具条触发、截图与 OCR 集成、带屏幕缩放与坐标校验的 AT-SPI2 选区捕获、复用浮层窗口与 X11 tooltip 提示，以及 Linux 便携包构建工作流。
+- **原生 Diff 差异对比气泡与组件（`mioclip.showDiff` / `ui.diff`）**：新增纯 Rust 中英文词/字级 Diff 引擎（超长文本自动回退行级对比）与声明式 `UiNode::Diff` 原语，支持 **行内（Inline）**、**分栏（Split）** 与 **结果（Result）** 一键切换、流式 `patchNode` 实时更新、删增字符统计，并在扩展未显式指定 `mode` 时自动记住本次运行期间用户上次选择的行内/分栏视图（#24）。
+- **静默启动三档模式**：将「设置 → 启动与系统 → 静默启动」升级为三档——**关闭**（正常显示主窗口）、**卡片提示**（不弹主窗口、显示启动就绪提示卡）与**完全静默**（直接进托盘/菜单栏，不弹主窗口与 Startup HUD），完整兼容旧版布尔配置无需迁移（#23）。
+- **Windows UAC 提权自更新**：支持安装于受保护目录时的 Windows UAC 提权自动更新安装流程。
+- **服务/命令流式 UI、原生加载胶囊与自适应多行输入**：跨扩展服务调用与命令支持实时流式输出 `showUI` / `showText`；无打开窗口时独立 `mioclip.toast(..., "loading")` 自动复用原生悬浮状态胶囊动画；多行 `input` 支持按 `style.maxHeight` 自动增高并在配置 `on.submit` 时支持 `Enter` 提交、`Shift+Enter` / `Alt(Option)+Enter` 换行。
+
+### 变更
+- **设置项去重**：移除「常规设置」中重复的「新手引导」入口（统一保留在「关于」页）。
+- **Linux 系统包自更新保护**：在通过系统包管理器安装的 Linux 环境下禁用应用内自更新，避免权限冲突。
+
+### 修复
+- **Windows 结果气泡中文粗细混排修复**：为 Windows 显式配置语言感知的字体回退栈（`Segoe UI` → `Microsoft YaHei UI` / `Microsoft JhengHei UI` / `Yu Gothic UI`）并将结果气泡纯文本正文统一为标准 `Regular (400)` 字重，修复英文系统/界面下中文字形与粗细不一的问题（#21）。
+- **Linux X11/GTK4 焦点、定位与引导交互修复**：保留浮层窗口标题、拦截 16ms 抢焦误关闭、稳定 X11 避让定位，并修复 Linux 下动作点击与新手引导手势交互。
+- **动作条生命周期、右键菜单切换与下载隔离修复**：为 `trigger_actions` 记录 `bar_shown_at` 与浮层关闭保护、支持右键菜单一键切换、为 `mioclip.download` 隔离独立 HTTP Agent 并设置 10s 空闲超时，同时修复设置重载代际竞争问题。
+
 ## [0.8.0] - 2026-12-30
 
 ### 新增
