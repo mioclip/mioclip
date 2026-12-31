@@ -134,8 +134,8 @@ npx skills add mioclip/mioclip-rules
 
 - **划词即装（Snippet）**：让 AI 输出以 `# mioclip` 开头的 YAML 代码块，在屏幕上直接选中该代码块即可弹出 **「安装扩展」** 按钮一键生效。
 - **扩展包开发（`.mioclipext`）**：在 `%LOCALAPPDATA%\com.unifan.mioclip\extensions\` 下新建 `MyTool.mioclipext/Config.yaml`（可附带 JS / SVG）进行本地实时调试。
-- **校验与收录**：在 [`mioclip/mioclip-extensions`](https://github.com/mioclip/mioclip-extensions) 中运行 `pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/validate.ps1` 校验通过后提 PR（加上 `author: { name, url }` 可在官网扩展中心展示可点击作者署名）。
-- **相关文档**：[开发文档](https://mioclip.github.io/zh/dev/) · [AI Skill 指南](https://mioclip.github.io/zh/dev/ai-skill/) · [扩展中心](https://mioclip.github.io/zh/extensions/)
+- **校验与收录**：推荐走**外部仓库清单 PR**（在 [`mioclip/mioclip-extensions`](https://github.com/mioclip/mioclip-extensions) 的 `registry/` 提交 `<identifier>.yaml`，支持接入官方 `submit-registry-pr` Action 在发 Release 时自动提 PR），轻量扩展也可直接提交源码到 `extensions/`（加上 `author: { name, url }` 可在官网扩展中心展示可点击作者署名）。
+- **相关文档**：[开发文档](https://mioclip.github.io/zh/dev/) · [发布与上架指南](https://mioclip.github.io/zh/dev/submit/) · [AI Skill 指南](https://mioclip.github.io/zh/dev/ai-skill/) · [扩展中心](https://mioclip.github.io/zh/extensions/)
 
 ### 3. 开发取词规则（`mioclip.rules/v1`）
 

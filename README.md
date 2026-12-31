@@ -134,8 +134,8 @@ Or reference the raw `SKILL.md` URLs directly in your AI tool:
 
 - **Instant Snippet Install**: Ask your AI to output a `# mioclip` YAML snippet, then simply select the YAML text on screen — MioClip detects it and pops up an **Install Extension** button.
 - **Package Development (`.mioclipext`)**: Place `MyTool.mioclipext/Config.yaml` (plus optional JS/SVG files) under `%LOCALAPPDATA%\com.unifan.mioclip\extensions\` for live debugging.
-- **Validate & Contribute**: Run `pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/validate.ps1` in [`mioclip/mioclip-extensions`](https://github.com/mioclip/mioclip-extensions) and open a PR (add `author: { name, url }` for clickable creator attribution on the official store).
-- **Guides**: [Developer Docs](https://mioclip.github.io/dev/) · [AI Skill Guide](https://mioclip.github.io/dev/ai-skill/) · [Extensions Store](https://mioclip.github.io/extensions/)
+- **Validate & Contribute**: Keep extensions in your own repo via an **External Registry PR** (`registry/<identifier>.yaml` in [`mioclip/mioclip-extensions`](https://github.com/mioclip/mioclip-extensions), with an official `submit-registry-pr` Action that auto-opens PRs on every Release), or submit lightweight extensions directly under `extensions/` (add `author: { name, url }` for clickable attribution).
+- **Guides**: [Developer Docs](https://mioclip.github.io/dev/) · [Submit & Publish](https://mioclip.github.io/dev/submit/) · [AI Skill Guide](https://mioclip.github.io/dev/ai-skill/) · [Extensions Store](https://mioclip.github.io/extensions/)
 
 ### 3. Develop Capture Rules (`mioclip.rules/v1`)
 

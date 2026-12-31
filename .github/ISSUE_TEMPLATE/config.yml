@@ -12,3 +12,6 @@ contact_links:
   - name: "🛠️ 扩展开发文档 & AI Skill / Extension Docs & AI Skill"
     url: https://mioclip.github.io/zh/dev/ai-skill/
     about: "自行制作扩展或移植 PopClip 扩展 / Build your own extension or migrate a PopClip extension"
+  - name: "📦 提交 / 收录扩展到官方商店 / Submit Extension to Official Store"
+    url: https://mioclip.github.io/zh/dev/submit/
+    about: "支持外部仓库清单 PR（发 Release 自动提 PR）与轻量源码 PR / Submit via External Registry PR (auto-PR on release) or Source PR"
