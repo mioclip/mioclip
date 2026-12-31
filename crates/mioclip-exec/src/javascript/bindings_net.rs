@@ -11,8 +11,9 @@ use rquickjs::{Ctx, Function, Object, Value};
 use crate::ExecError;
 
 use super::download::{
-    DEFAULT_DOWNLOAD_CONCURRENCY, MAX_DOWNLOAD_BATCH_TASKS, MAX_DOWNLOAD_BYTES,
-    MAX_DOWNLOAD_CONCURRENCY, MAX_SEGMENT_THREADS, current_cache_dir_quota, current_data_dir_quota,
+    DEFAULT_DOWNLOAD_CONCURRENCY, DEFAULT_DOWNLOAD_TIMEOUT_MS, MAX_DOWNLOAD_BATCH_TASKS,
+    MAX_DOWNLOAD_BYTES, MAX_DOWNLOAD_CONCURRENCY, MAX_DOWNLOAD_TIMEOUT, MAX_DOWNLOAD_WAIT,
+    MAX_SEGMENT_THREADS, current_cache_dir_quota, current_data_dir_quota,
     current_download_secret_dir, execute_download_with_candidates,
 };
 use super::http::{
@@ -20,19 +21,18 @@ use super::http::{
     run_http_request_body, run_http_stream_open,
 };
 use super::process::allow_foreground_process;
-use super::{
-    DEFAULT_FETCH_TIMEOUT_MS, HTTP_CANCEL_POLL, MAX_FETCH_TIMEOUT, MAX_TOTAL_SCRIPT_TIMEOUT,
-    SCRIPT_TIMEOUT,
-};
+use super::{HTTP_CANCEL_POLL, MAX_TOTAL_SCRIPT_TIMEOUT, SCRIPT_TIMEOUT};
 
 pub(super) fn register_sync_net_bindings<'js>(
     ctx: &Ctx<'js>,
     globals: &Object<'js>,
     deadline_ms: &Arc<AtomicU64>,
+    paused_ms: &Arc<AtomicU64>,
     started: Instant,
     js_log_scope: &str,
 ) -> Result<(), ExecError> {
     let deadline_ms = Arc::clone(deadline_ms);
+    let paused_ms = Arc::clone(paused_ms);
     let js_log_scope = js_log_scope.to_owned();
 
     // 7. Native fetch: handles HTTP requests (sync & streaming) with clamped timeout & preserves 4xx/5xx status
@@ -466,6 +466,7 @@ pub(super) fn register_sync_net_bindings<'js>(
 
     // 7a3. Native concurrent multi-file binary download with configurable worker pool (1..=8)
     let dl_all_deadline = Arc::clone(&deadline_ms);
+    let dl_all_paused_ms = Arc::clone(&paused_ms);
     let dl_all_log_scope = js_log_scope.clone();
     let download_all_fn = Function::new(
         ctx.clone(),
@@ -489,6 +490,8 @@ pub(super) fn register_sync_net_bindings<'js>(
                 max_bytes: Option<u64>,
                 #[serde(default)]
                 overwrite: Option<bool>,
+                #[serde(default)]
+                resume: Option<bool>,
                 #[serde(default, rename = "useMirror")]
                 use_mirror: Option<bool>,
                 #[serde(default)]
@@ -526,6 +529,10 @@ pub(super) fn register_sync_net_bindings<'js>(
                 .get("overwrite")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true);
+            let default_resume = opts_val
+                .get("resume")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
             let default_use_mirror = opts_val
                 .get("useMirror")
                 .and_then(|v| v.as_bool())
@@ -538,7 +545,7 @@ pub(super) fn register_sync_net_bindings<'js>(
             let default_timeout_ms = opts_val
                 .get("timeout")
                 .and_then(|v| v.as_u64())
-                .unwrap_or(DEFAULT_FETCH_TIMEOUT_MS);
+                .unwrap_or(DEFAULT_DOWNLOAD_TIMEOUT_MS);
             let default_idle_timeout_ms = opts_val
                 .get("idleTimeout")
                 .or_else(|| opts_val.get("streamTimeout"))
@@ -546,7 +553,7 @@ pub(super) fn register_sync_net_bindings<'js>(
             let default_max_bytes = opts_val
                 .get("maxBytes")
                 .and_then(|v| v.as_u64())
-                .map(|n| (n as usize).clamp(1, MAX_DOWNLOAD_BYTES))
+                .map(|n| n.clamp(1, MAX_DOWNLOAD_BYTES))
                 .unwrap_or(MAX_DOWNLOAD_BYTES);
             let mut default_headers = std::collections::HashMap::<String, String>::new();
             if let Some(h_obj) = opts_val.get("headers").and_then(|v| v.as_object()) {
@@ -572,16 +579,12 @@ pub(super) fn register_sync_net_bindings<'js>(
             }
 
             let elapsed = started.elapsed();
-            let total_remaining = MAX_TOTAL_SCRIPT_TIMEOUT
-                .saturating_sub(elapsed)
-                .max(Duration::from_millis(1));
+            let batch_started = Instant::now();
             let init_deadline_ms = (elapsed
                 + Duration::from_millis(
-                    default_timeout_ms.clamp(1, MAX_FETCH_TIMEOUT.as_millis() as u64),
+                    default_timeout_ms.clamp(1, MAX_DOWNLOAD_TIMEOUT.as_millis() as u64),
                 )
-                .min(total_remaining)
                 + Duration::from_secs(5))
-            .min(MAX_TOTAL_SCRIPT_TIMEOUT)
             .as_millis() as u64;
             dl_all_deadline.fetch_max(init_deadline_ms, Ordering::Relaxed);
 
@@ -643,13 +646,13 @@ pub(super) fn register_sync_net_bindings<'js>(
                         let eff_timeout = Duration::from_millis(
                             fetch_opts
                                 .timeout_ms
-                                .clamp(1, MAX_FETCH_TIMEOUT.as_millis() as u64),
-                        )
-                        .min(total_remaining);
+                                .clamp(1, MAX_DOWNLOAD_TIMEOUT.as_millis() as u64),
+                        );
                         let overwrite = task.overwrite.unwrap_or(default_overwrite);
+                        let resume = task.resume.unwrap_or(default_resume);
                         let max_bytes = task
                             .max_bytes
-                            .map(|n| (n as usize).clamp(1, MAX_DOWNLOAD_BYTES))
+                            .map(|n| n.clamp(1, MAX_DOWNLOAD_BYTES))
                             .unwrap_or(default_max_bytes);
                         let use_mirror = task.use_mirror.unwrap_or(default_use_mirror);
                         let threads = task
@@ -672,9 +675,11 @@ pub(super) fn register_sync_net_bindings<'js>(
                         };
                         let val = match execute_download_with_candidates(
                             &candidate_urls,
+                            &task.url,
                             &task.path,
                             &fetch_opts,
                             overwrite,
+                            resume,
                             max_bytes,
                             eff_timeout,
                             &cancel_flags,
@@ -691,7 +696,8 @@ pub(super) fn register_sync_net_bindings<'js>(
                                 "path": r.path,
                                 "bytes": r.bytes,
                                 "contentType": r.content_type,
-                                "cached": r.cached
+                                "cached": r.cached,
+                                "resumed": r.resumed
                             }),
                             Err(e) => serde_json::json!({
                                 "status": 0,
@@ -701,6 +707,7 @@ pub(super) fn register_sync_net_bindings<'js>(
                                 "bytes": 0,
                                 "contentType": "",
                                 "cached": false,
+                                "resumed": false,
                                 "error": e
                             }),
                         };
@@ -717,16 +724,15 @@ pub(super) fn register_sync_net_bindings<'js>(
             let mut ordered = vec![serde_json::Value::Null; total];
             let mut received = 0usize;
             while received < total {
-                if crate::is_cancelled() || started.elapsed() >= MAX_TOTAL_SCRIPT_TIMEOUT {
+                if crate::is_cancelled() || batch_started.elapsed() >= MAX_DOWNLOAD_WAIT {
                     batch_cancel.store(true, Ordering::Release);
                     break;
                 }
                 match rx.recv_timeout(HTTP_CANCEL_POLL) {
                     Ok((idx, val)) => {
                         received += 1;
-                        let step_deadline_ms = (started.elapsed() + SCRIPT_TIMEOUT)
-                            .min(MAX_TOTAL_SCRIPT_TIMEOUT)
-                            .as_millis() as u64;
+                        let step_deadline_ms =
+                            (started.elapsed() + SCRIPT_TIMEOUT).as_millis() as u64;
                         dl_all_deadline.fetch_max(step_deadline_ms, Ordering::Relaxed);
                         if let Some(err) = val.get("error").and_then(|v| v.as_str()) {
                             mioclip_core::diag_log::warn(
@@ -748,14 +754,16 @@ pub(super) fn register_sync_net_bindings<'js>(
                 }
             }
             batch_cancel.store(true, Ordering::Release);
-            if !crate::is_cancelled() && started.elapsed() < MAX_TOTAL_SCRIPT_TIMEOUT {
+            if !crate::is_cancelled() && batch_started.elapsed() < MAX_DOWNLOAD_WAIT {
                 for h in handles {
                     let _ = h.join();
                 }
             }
-            let post_deadline_ms = (started.elapsed() + SCRIPT_TIMEOUT)
-                .min(MAX_TOTAL_SCRIPT_TIMEOUT)
-                .as_millis() as u64;
+            dl_all_paused_ms.fetch_add(
+                batch_started.elapsed().as_millis() as u64,
+                Ordering::AcqRel,
+            );
+            let post_deadline_ms = (started.elapsed() + SCRIPT_TIMEOUT).as_millis() as u64;
             dl_all_deadline.store(post_deadline_ms, Ordering::Relaxed);
 
             for slot in &mut ordered {

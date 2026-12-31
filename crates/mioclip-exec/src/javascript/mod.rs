@@ -67,6 +67,8 @@ mod bindings_os;
 mod bindings_storage;
 mod bindings_ui;
 mod download;
+pub(crate) use download::cleanup_part_files_for_dest;
+pub use download::cleanup_stale_download_parts;
 pub mod event_host;
 mod http;
 mod polyfills;
@@ -363,6 +365,8 @@ pub(super) fn run_outcome(
     let started = Instant::now();
     let deadline_ms = Arc::new(AtomicU64::new(SCRIPT_TIMEOUT.as_millis() as u64));
     let pending_dialogs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let pending_downloads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let paused_ms = Arc::new(AtomicU64::new(0));
     let interrupt_deadline = Arc::clone(&deadline_ms);
     let interrupt_dialogs = Arc::clone(&pending_dialogs);
     runtime.set_interrupt_handler(Some(Box::new(move || {
@@ -402,6 +406,8 @@ pub(super) fn run_outcome(
             async_tx,
             pending_async: Rc::clone(&pending_async),
             pending_dialogs: Arc::clone(&pending_dialogs),
+            pending_downloads: Arc::clone(&pending_downloads),
+            paused_ms: Arc::clone(&paused_ms),
             next_async_id,
             async_cancel: Arc::clone(&async_cancel),
             ext_cancel,
@@ -414,7 +420,14 @@ pub(super) fn run_outcome(
 
         bindings_os::register_os_and_process_bindings(&ctx, &globals, inv, &deadline_ms, started)?;
         bindings_async::register_async_bindings(&ctx, &globals, &async_ctx)?;
-        bindings_net::register_sync_net_bindings(&ctx, &globals, &deadline_ms, started, &js_log_scope)?;
+        bindings_net::register_sync_net_bindings(
+            &ctx,
+            &globals,
+            &deadline_ms,
+            &paused_ms,
+            started,
+            &js_log_scope,
+        )?;
         bindings_storage::register_fs_and_storage_bindings(&ctx, &globals, &deadline_ms, started)?;
         bindings_ui::register_ui_and_log_bindings(&ctx, &globals, inv, &ui_rec, &js_log_scope)?;
 
@@ -521,6 +534,17 @@ pub(super) fn run_outcome(
             const MAX_DIALOG_WAIT: Duration = Duration::from_secs(1800);
             let mut dialog_wait_started: Option<Instant> = None;
             let mut dialog_paused_ms: u64 = 0;
+            let mut download_wait_started: Option<Instant> = None;
+            let mut download_paused_ms: u64 = 0;
+            let mut last_loop_paused_ms: u64 = 0;
+            let sync_loop_paused = |dialog_ms: u64, dl_ms: u64, last: &mut u64| {
+                let total = dialog_ms.saturating_add(dl_ms);
+                let delta = total.saturating_sub(*last);
+                if delta > 0 {
+                    paused_ms.fetch_add(delta, Ordering::AcqRel);
+                    *last = total;
+                }
+            };
             let resolve_fn: Function = ctx
                 .globals()
                 .get("__mioclip_resolve_task")
@@ -538,7 +562,17 @@ pub(super) fn run_outcome(
                     return Err(ExecError::Cancelled);
                 }
                 let waiting_dialog = pending_dialogs.load(Ordering::Acquire) > 0;
+                let waiting_download = pending_downloads.load(Ordering::Acquire) > 0;
                 if waiting_dialog {
+                    if let Some(ws) = download_wait_started.take() {
+                        download_paused_ms =
+                            download_paused_ms.saturating_add(ws.elapsed().as_millis() as u64);
+                        sync_loop_paused(
+                            dialog_paused_ms,
+                            download_paused_ms,
+                            &mut last_loop_paused_ms,
+                        );
+                    }
                     let ws = *dialog_wait_started.get_or_insert_with(Instant::now);
                     if ws.elapsed() >= MAX_DIALOG_WAIT {
                         async_cancel.store(true, Ordering::Release);
@@ -546,10 +580,43 @@ pub(super) fn run_outcome(
                             "File dialog timed out after 30 minutes".into(),
                         ));
                     }
-                } else {
+                } else if waiting_download {
                     if let Some(ws) = dialog_wait_started.take() {
                         dialog_paused_ms =
                             dialog_paused_ms.saturating_add(ws.elapsed().as_millis() as u64);
+                        sync_loop_paused(
+                            dialog_paused_ms,
+                            download_paused_ms,
+                            &mut last_loop_paused_ms,
+                        );
+                    }
+                    let ws = *download_wait_started.get_or_insert_with(Instant::now);
+                    if download_paused_ms.saturating_add(ws.elapsed().as_millis() as u64)
+                        >= download::MAX_DOWNLOAD_WAIT.as_millis() as u64
+                    {
+                        async_cancel.store(true, Ordering::Release);
+                        return Err(ExecError::JavaScript(
+                            "Download timed out after 30 minutes".into(),
+                        ));
+                    }
+                } else {
+                    let mut flushed = false;
+                    if let Some(ws) = dialog_wait_started.take() {
+                        dialog_paused_ms =
+                            dialog_paused_ms.saturating_add(ws.elapsed().as_millis() as u64);
+                        flushed = true;
+                    }
+                    if let Some(ws) = download_wait_started.take() {
+                        download_paused_ms =
+                            download_paused_ms.saturating_add(ws.elapsed().as_millis() as u64);
+                        flushed = true;
+                    }
+                    if flushed {
+                        sync_loop_paused(
+                            dialog_paused_ms,
+                            download_paused_ms,
+                            &mut last_loop_paused_ms,
+                        );
                         let resumed_deadline = started
                             .elapsed()
                             .as_millis()
@@ -559,7 +626,7 @@ pub(super) fn run_outcome(
                     }
                     if started.elapsed().as_millis() as u64
                         >= (MAX_TOTAL_SCRIPT_TIMEOUT.as_millis() as u64)
-                            .saturating_add(dialog_paused_ms)
+                            .saturating_add(paused_ms.load(Ordering::Acquire))
                     {
                         async_cancel.store(true, Ordering::Release);
                         return Err(ExecError::JavaScript(
@@ -572,10 +639,7 @@ pub(super) fn run_outcome(
                         if let AsyncTaskResult::DownloadProgress(id, v) = task_res {
                             let step_deadline_ms = (started.elapsed() + SCRIPT_TIMEOUT)
                                 .as_millis()
-                                .min(
-                                    MAX_TOTAL_SCRIPT_TIMEOUT.as_millis()
-                                        + u128::from(dialog_paused_ms),
-                                ) as u64;
+                                as u64;
                             deadline_ms.fetch_max(step_deadline_ms, Ordering::Relaxed);
                             if let Err(e) = resolve_fn.call::<_, Value>((
                                 id as f64,
@@ -597,12 +661,29 @@ pub(super) fn run_outcome(
                         {
                             dialog_paused_ms =
                                 dialog_paused_ms.saturating_add(ws.elapsed().as_millis() as u64);
+                            sync_loop_paused(
+                                dialog_paused_ms,
+                                download_paused_ms,
+                                &mut last_loop_paused_ms,
+                            );
+                        }
+                        if matches!(task_res, AsyncTaskResult::Download(..))
+                            && pending_downloads.load(Ordering::Acquire) == 0
+                            && let Some(ws) = download_wait_started.take()
+                        {
+                            download_paused_ms =
+                                download_paused_ms.saturating_add(ws.elapsed().as_millis() as u64);
+                            sync_loop_paused(
+                                dialog_paused_ms,
+                                download_paused_ms,
+                                &mut last_loop_paused_ms,
+                            );
                         }
                         let step_deadline_ms = (started.elapsed() + SCRIPT_TIMEOUT)
                             .as_millis()
                             .min(
                                 MAX_TOTAL_SCRIPT_TIMEOUT.as_millis()
-                                    + u128::from(dialog_paused_ms),
+                                    + u128::from(paused_ms.load(Ordering::Acquire)),
                             ) as u64;
                         deadline_ms.fetch_max(step_deadline_ms, Ordering::Relaxed);
                         let (id, kind, payload) = match task_res {

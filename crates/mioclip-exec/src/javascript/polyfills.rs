@@ -1269,6 +1269,7 @@ globalThis.mioclip = {{
                         bytes: r.bytes || 0,
                         contentType: r.contentType || "",
                         cached: !!r.cached,
+                        resumed: !!r.resumed,
                         error: r.error || ""
                     }});
                 }}
@@ -1283,6 +1284,7 @@ globalThis.mioclip = {{
                 bytes: r.bytes || 0,
                 contentType: r.contentType || "",
                 cached: !!r.cached,
+                resumed: !!r.resumed,
                 error: r.error || ""
             }};
         }});
@@ -1515,7 +1517,8 @@ globalThis.__mioclip_resolve_task = function(id, kind, rawJson) {{
             path: res.path,
             bytes: res.bytes,
             contentType: res.contentType || "",
-            cached: !!res.cached
+            cached: !!res.cached,
+            resumed: !!res.resumed
         }});
     }} else if (kind === "dialog") {{
         var paths = Array.isArray(res.paths) ? res.paths : [];

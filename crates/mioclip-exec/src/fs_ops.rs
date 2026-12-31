@@ -8,7 +8,7 @@ pub const MAX_TEXT_FILE_BYTES: usize = 4 * 1024 * 1024;
 /// Safety limit on decoded binary file size for `readBase64` / `writeBase64` (8 MiB).
 pub const MAX_BINARY_FILE_BYTES: usize = 8 * 1024 * 1024;
 /// Safety limit on single file size for `mioclip.fs.copyFile` (64 MiB).
-pub const MAX_COPY_FILE_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_COPY_FILE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// Safety limit on entries returned by `mioclip.fs.readDir`.
 pub const MAX_READ_DIR_ENTRIES: usize = 4096;
 /// Default recursion depth when `recursive: true` is passed to `mioclip.fs.readDir`.
@@ -559,10 +559,14 @@ pub fn remove_file(raw_path: &str) -> Result<bool, String> {
                 return Err("target path is not a regular file".into());
             }
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let cleaned = crate::javascript::cleanup_part_files_for_dest(&path);
+            return Ok(cleaned);
+        }
         Err(e) => return Err(format!("failed to stat file: {e}")),
     }
     std::fs::remove_file(&path).map_err(|e| format!("failed to remove file: {e}"))?;
+    let _ = crate::javascript::cleanup_part_files_for_dest(&path);
     Ok(true)
 }
 

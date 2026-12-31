@@ -24,6 +24,7 @@ pub mod http;
 pub mod image_ops;
 pub mod javascript;
 pub mod ui;
+pub use javascript::cleanup_stale_download_parts;
 pub use javascript::event_host::{
     EventExtSpec, ExtensionEvent, ExtensionEventHost, event_requires_entitlement,
 };

@@ -1270,6 +1270,1701 @@ return JSON.stringify(dl);
 }
 
 #[test]
+fn download_chunked_resumes_from_part_file_and_cleans_meta() {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let payload: Vec<u8> = (0..65_536u32)
+        .map(|i| (i.wrapping_mul(17).wrapping_add(13) % 251) as u8)
+        .collect();
+    let payload_srv = payload.clone();
+    let fail_phase = Arc::new(AtomicBool::new(true));
+    let fail_phase_srv = Arc::clone(&fail_phase);
+    let chunk0_served = Arc::new(AtomicBool::new(false));
+    let chunk0_served_srv = Arc::clone(&chunk0_served);
+    let chunk_reqs_attempt2 = Arc::new(AtomicUsize::new(0));
+    let chunk_reqs_attempt2_srv = Arc::clone(&chunk_reqs_attempt2);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = std::thread::spawn(move || {
+        while let Ok((mut stream, _)) = listener.accept() {
+            let p_clone = payload_srv.clone();
+            let fp = Arc::clone(&fail_phase_srv);
+            let c0 = Arc::clone(&chunk0_served_srv);
+            let cr2 = Arc::clone(&chunk_reqs_attempt2_srv);
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.starts_with("GET /stop ") {
+                    return;
+                }
+                let range_hdr = req.lines().find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.eq_ignore_ascii_case("range")
+                        .then(|| v.trim().strip_prefix("bytes="))
+                        .flatten()
+                });
+                if let Some(spec) = range_hdr
+                    && let Some((s_str, e_str)) = spec.split_once('-')
+                    && let (Ok(start), Ok(end)) =
+                        (s_str.trim().parse::<usize>(), e_str.trim().parse::<usize>())
+                {
+                    if !fp.load(Ordering::Acquire) && !(start == 0 && end == 0) {
+                        cr2.fetch_add(1, Ordering::Relaxed);
+                    }
+                    // On attempt 1, wait until chunk 0 is served and saved before rejecting chunk 1.
+                    if fp.load(Ordering::Acquire) && start >= 32_768 {
+                        let wait_start = std::time::Instant::now();
+                        while !c0.load(Ordering::Acquire)
+                            && wait_start.elapsed() < std::time::Duration::from_millis(500)
+                        {
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(60));
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 4\r\nConnection: close\r\n\r\ngone",
+                        );
+                        return;
+                    }
+                    let slice = &p_clone[start..=end];
+                    let hdr = format!(
+                        "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nETag: \"m1\"\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        p_clone.len(),
+                        slice.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(slice);
+                    let _ = stream.flush();
+                    if fp.load(Ordering::Acquire) && start == 0 && end >= 16_383 {
+                        c0.store(true, Ordering::Release);
+                    }
+                } else {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nETag: \"m1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        p_clone.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(&p_clone);
+                }
+            });
+        }
+    });
+
+    let dir = std::env::temp_dir().join(format!("mioclip-dl-chunk-resume-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let dest = dir.join("model.bin");
+    let part = dir.join(".model.bin.mioclip.part");
+    let meta = dir.join(".model.bin.mioclip.part.json");
+    let dest_js = serde_json::to_string(&dest.to_string_lossy().into_owned()).unwrap();
+
+    let opts = HashMap::new();
+    let inv = test_inv("", "", &opts);
+    let url = format!("http://{addr}/model.bin");
+    let script1 = ScriptSource::Inline(format!(
+        r#"
+let err = "";
+try {{
+  await mioclip.download("{url}", {dest_js}, {{ threads: 2, timeout: 10000 }});
+}} catch (e) {{
+  err = String(e.message || e);
+}}
+return err;
+"#
+    ));
+    let script2 = ScriptSource::Inline(format!(
+        r#"
+const events = [];
+const dl = await mioclip.download("{url}", {dest_js}, {{
+  threads: 2,
+  timeout: 10000,
+  onProgress: (p) => events.push(p)
+}});
+return JSON.stringify({{ dl, events }});
+"#
+    ));
+
+    let _seg = crate::javascript::download::override_min_segment_bytes(16 * 1024);
+    let out1 = run_outcome(&script1, None, None, &inv).unwrap();
+    assert!(!out1.text.as_deref().unwrap_or("").is_empty());
+    assert!(!dest.exists(), "partial download must not create dest");
+    assert!(part.exists(), "partial data file should be retained");
+    assert!(meta.exists(), "resume metadata file should be retained");
+    let meta_json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&meta).unwrap()).unwrap();
+    assert_eq!(meta_json["state"], "downloading");
+    assert!(
+        !meta_json["completedChunks"].as_array().unwrap().is_empty(),
+        "expected completed chunks recorded in meta: {meta_json}"
+    );
+
+    fail_phase.store(false, Ordering::Release);
+    let out2 = run_outcome(&script2, None, None, &inv).unwrap();
+    drop(_seg);
+
+    let v: serde_json::Value = serde_json::from_str(out2.text.as_deref().unwrap()).unwrap();
+    assert_eq!(v["dl"]["ok"], true);
+    assert_eq!(v["dl"]["resumed"], true);
+    assert_eq!(v["dl"]["bytes"], payload.len() as u64);
+    assert_eq!(std::fs::read(&dest).unwrap(), payload);
+    assert!(!part.exists(), ".part should be removed after completion");
+    assert!(
+        !meta.exists(),
+        ".part.json should be removed after completion"
+    );
+    assert_eq!(
+        chunk_reqs_attempt2.load(Ordering::Relaxed),
+        1,
+        "only the missing chunk should be fetched on resume"
+    );
+
+    let _ = std::net::TcpStream::connect(addr)
+        .and_then(|mut s| s.write_all(b"GET /stop HTTP/1.1\r\n\r\n"));
+    drop(srv);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn download_etag_change_invalidates_stale_part_and_redownloads() {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+
+    let new_body = b"fresh-v2-model-payload-0123456789abcdef".to_vec();
+    let body_srv = new_body.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = std::thread::spawn(move || {
+        while let Ok((mut stream, _)) = listener.accept() {
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            if n == 0 {
+                continue;
+            }
+            let req = String::from_utf8_lossy(&buf[..n]);
+            if req.starts_with("GET /stop ") {
+                break;
+            }
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nETag: \"v2\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body_srv.len()
+            );
+            let _ = stream.write_all(hdr.as_bytes());
+            let _ = stream.write_all(&body_srv);
+        }
+    });
+
+    let dir = std::env::temp_dir().join(format!("mioclip-dl-etag-change-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let dest = dir.join("model.bin");
+    let part = dir.join(".model.bin.mioclip.part");
+    let meta = dir.join(".model.bin.mioclip.part.json");
+    let url = format!("http://{addr}/model.bin");
+    std::fs::write(&part, b"stale-v1").unwrap();
+    std::fs::write(
+        &meta,
+        serde_json::json!({
+            "version": 1,
+            "state": "downloading",
+            "url": url,
+            "total": new_body.len(),
+            "etag": "\"v1\"",
+            "chunkSize": 0,
+            "completedChunks": [],
+            "downloadedBytes": 8,
+            "updatedAtMs": 1
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let opts = HashMap::new();
+    let inv = test_inv("", "", &opts);
+    let dest_js = serde_json::to_string(&dest.to_string_lossy().into_owned()).unwrap();
+    let script = ScriptSource::Inline(format!(
+        r#"return JSON.stringify(await mioclip.download("{url}", {dest_js}, {{ threads: 1, timeout: 5000 }}));"#
+    ));
+    let out = run_outcome(&script, None, None, &inv).unwrap();
+    let _ = std::net::TcpStream::connect(addr)
+        .and_then(|mut s| s.write_all(b"GET /stop HTTP/1.1\r\n\r\n"));
+    let _ = srv.join();
+
+    let v: serde_json::Value = serde_json::from_str(out.text.as_deref().unwrap()).unwrap();
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["resumed"], false);
+    assert_eq!(std::fs::read(&dest).unwrap(), new_body);
+    assert!(!part.exists());
+    assert!(!meta.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn download_chunk_transient_503_retries_and_succeeds() {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let payload: Vec<u8> = (0..65_536u32)
+        .map(|i| (i.wrapping_mul(29) % 251) as u8)
+        .collect();
+    let payload_srv = payload.clone();
+    let injected_503 = Arc::new(AtomicBool::new(false));
+    let injected_srv = Arc::clone(&injected_503);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = std::thread::spawn(move || {
+        while let Ok((mut stream, _)) = listener.accept() {
+            let p_clone = payload_srv.clone();
+            let inj = Arc::clone(&injected_srv);
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            if n == 0 {
+                continue;
+            }
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            if req.starts_with("GET /stop ") {
+                break;
+            }
+            std::thread::spawn(move || {
+                let range_hdr = req.lines().find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.eq_ignore_ascii_case("range")
+                        .then(|| v.trim().strip_prefix("bytes="))
+                        .flatten()
+                });
+                if let Some(spec) = range_hdr
+                    && let Some((s_str, e_str)) = spec.split_once('-')
+                    && let (Ok(start), Ok(end)) =
+                        (s_str.trim().parse::<usize>(), e_str.trim().parse::<usize>())
+                {
+                    if start >= 16_384 && !inj.swap(true, Ordering::AcqRel) {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy",
+                        );
+                        return;
+                    }
+                    let slice = &p_clone[start..=end];
+                    let hdr = format!(
+                        "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nETag: \"r1\"\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        p_clone.len(),
+                        slice.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(slice);
+                } else {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nETag: \"r1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        p_clone.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(&p_clone);
+                }
+            });
+        }
+    });
+
+    let dir = std::env::temp_dir().join(format!("mioclip-dl-chunk-retry-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let dest = dir.join("retry.bin");
+    let dest_js = serde_json::to_string(&dest.to_string_lossy().into_owned()).unwrap();
+    let opts = HashMap::new();
+    let inv = test_inv("", "", &opts);
+    let script = ScriptSource::Inline(format!(
+        r#"return JSON.stringify(await mioclip.download("http://{addr}/retry.bin", {dest_js}, {{ threads: 4, timeout: 10000 }}));"#
+    ));
+
+    let _seg = crate::javascript::download::override_min_segment_bytes(16 * 1024);
+    let out = run_outcome(&script, None, None, &inv).unwrap();
+    drop(_seg);
+    let _ = std::net::TcpStream::connect(addr)
+        .and_then(|mut s| s.write_all(b"GET /stop HTTP/1.1\r\n\r\n"));
+    let _ = srv.join();
+
+    let v: serde_json::Value = serde_json::from_str(out.text.as_deref().unwrap()).unwrap();
+    assert_eq!(v["ok"], true);
+    assert!(injected_503.load(Ordering::Acquire));
+    assert_eq!(std::fs::read(&dest).unwrap(), payload);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn download_single_stream_resumes_after_mid_body_truncation() {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+
+    let payload: Vec<u8> = (0..4096u32)
+        .map(|i| (i.wrapping_mul(11).wrapping_add(3) % 251) as u8)
+        .collect();
+    let payload_srv = payload.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = std::thread::spawn(move || {
+        // Attempt 1: declare 4096 bytes, send only 1500 and close.
+        if let Ok((mut s1, _)) = listener.accept() {
+            let mut buf = [0u8; 4096];
+            let _ = s1.read(&mut buf);
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nETag: \"s1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                payload_srv.len()
+            );
+            let _ = s1.write_all(hdr.as_bytes());
+            let _ = s1.write_all(&payload_srv[..1500]);
+            let _ = s1.flush();
+        }
+        // Attempt 2: serve Range: bytes=1500-.
+        if let Ok((mut s2, _)) = listener.accept() {
+            let mut buf = [0u8; 4096];
+            let n = s2.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            assert!(
+                req.to_ascii_lowercase().contains("range: bytes=1500-"),
+                "expected Range resume header, got: {req}"
+            );
+            let rem = &payload_srv[1500..];
+            let end = payload_srv.len() - 1;
+            let hdr = format!(
+                "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nETag: \"s1\"\r\nContent-Range: bytes 1500-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                payload_srv.len(),
+                rem.len()
+            );
+            let _ = s2.write_all(hdr.as_bytes());
+            let _ = s2.write_all(rem);
+            let _ = s2.flush();
+        }
+    });
+
+    let dir = std::env::temp_dir().join(format!("mioclip-dl-single-resume-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let dest = dir.join("single.bin");
+    let dest_js = serde_json::to_string(&dest.to_string_lossy().into_owned()).unwrap();
+    let opts = HashMap::new();
+    let inv = test_inv("", "", &opts);
+    let url = format!("http://{addr}/single.bin");
+
+    let script1 = ScriptSource::Inline(format!(
+        r#"
+let err = "";
+try {{
+  await mioclip.download("{url}", {dest_js}, {{ threads: 1, timeout: 5000 }});
+}} catch (e) {{
+  err = String(e.message || e);
+}}
+return err;
+"#
+    ));
+    let out1 = run_outcome(&script1, None, None, &inv).unwrap();
+    let err1 = out1.text.as_deref().unwrap_or("").to_ascii_lowercase();
+    assert!(
+        err1.contains("truncated") || err1.contains("peer disconnected"),
+        "expected truncated/disconnect error, got: {:?}",
+        out1.text
+    );
+    assert!(!dest.exists());
+
+    let script2 = ScriptSource::Inline(format!(
+        r#"
+const events = [];
+const dl = await mioclip.download("{url}", {dest_js}, {{
+  threads: 1,
+  timeout: 5000,
+  onProgress: (p) => events.push(p)
+}});
+return JSON.stringify({{ dl, events }});
+"#
+    ));
+    let out2 = run_outcome(&script2, None, None, &inv).unwrap();
+    let _ = srv.join();
+
+    let v: serde_json::Value = serde_json::from_str(out2.text.as_deref().unwrap()).unwrap();
+    assert_eq!(v["dl"]["ok"], true);
+    assert_eq!(v["dl"]["resumed"], true);
+    assert_eq!(v["dl"]["bytes"], payload.len() as u64);
+    assert_eq!(std::fs::read(&dest).unwrap(), payload);
+    let last_ev = v["events"].as_array().unwrap().last().unwrap();
+    assert_eq!(last_ev["resumed"], true);
+    assert!(last_ev["speed"].is_number());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn download_cross_mirror_resumes_remaining_chunks() {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct MirrorBridge {
+        urls: Vec<String>,
+    }
+    impl crate::host_bridge::HostActionBridge for MirrorBridge {
+        fn write_clipboard_image(&self, _path: &std::path::Path) -> bool {
+            false
+        }
+        fn focus_and_paste(
+            &self,
+            _target_hwnd: isize,
+            _shortcut: mioclip_core::manifest::PasteShortcut,
+        ) -> bool {
+            false
+        }
+        fn trigger_actions(&self, _text: String, _target_hwnd: isize) -> bool {
+            false
+        }
+        fn notify_ui(&self, _extension_id: &str, _payload: serde_json::Value) -> bool {
+            false
+        }
+        fn resolve_mirror_urls(&self, _url: &str) -> Vec<String> {
+            self.urls.clone()
+        }
+    }
+
+    let payload: Vec<u8> = (0..65_536u32)
+        .map(|i| (i.wrapping_mul(23).wrapping_add(7) % 251) as u8)
+        .collect();
+    let p1 = payload.clone();
+    let p2 = payload.clone();
+    let c0_done = Arc::new(AtomicBool::new(false));
+    let c0_srv = Arc::clone(&c0_done);
+    let m2_data_chunks = Arc::new(AtomicUsize::new(0));
+    let m2_chunks_srv = Arc::clone(&m2_data_chunks);
+
+    let l1 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let a1 = l1.local_addr().unwrap();
+    let s1 = std::thread::spawn(move || {
+        while let Ok((mut stream, _)) = l1.accept() {
+            let p_clone = p1.clone();
+            let c0 = Arc::clone(&c0_srv);
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.starts_with("GET /stop ") {
+                    return;
+                }
+                let range_hdr = req.lines().find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.eq_ignore_ascii_case("range")
+                        .then(|| v.trim().strip_prefix("bytes="))
+                        .flatten()
+                });
+                if let Some(spec) = range_hdr
+                    && let Some((s_str, e_str)) = spec.split_once('-')
+                    && let (Ok(start), Ok(end)) =
+                        (s_str.trim().parse::<usize>(), e_str.trim().parse::<usize>())
+                {
+                    if start >= 32_768 {
+                        let wait_start = std::time::Instant::now();
+                        while !c0.load(Ordering::Acquire)
+                            && wait_start.elapsed() < std::time::Duration::from_millis(500)
+                        {
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(60));
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 4\r\nConnection: close\r\n\r\ngone",
+                        );
+                        return;
+                    }
+                    let slice = &p_clone[start..=end];
+                    let hdr = format!(
+                        "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nETag: \"cm1\"\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        p_clone.len(),
+                        slice.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(slice);
+                    let _ = stream.flush();
+                    c0.store(true, Ordering::Release);
+                } else {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nETag: \"cm1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        p_clone.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(&p_clone);
+                }
+            });
+        }
+    });
+
+    let l2 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let a2 = l2.local_addr().unwrap();
+    let s2 = std::thread::spawn(move || {
+        while let Ok((mut stream, _)) = l2.accept() {
+            let p_clone = p2.clone();
+            let mc = Arc::clone(&m2_chunks_srv);
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.starts_with("GET /stop ") {
+                    return;
+                }
+                let range_hdr = req.lines().find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.eq_ignore_ascii_case("range")
+                        .then(|| v.trim().strip_prefix("bytes="))
+                        .flatten()
+                });
+                if let Some(spec) = range_hdr
+                    && let Some((s_str, e_str)) = spec.split_once('-')
+                    && let (Ok(start), Ok(end)) =
+                        (s_str.trim().parse::<usize>(), e_str.trim().parse::<usize>())
+                {
+                    if !(start == 0 && end == 0) {
+                        mc.fetch_add(1, Ordering::Relaxed);
+                    }
+                    let slice = &p_clone[start..=end];
+                    let hdr = format!(
+                        "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nETag: \"cm1\"\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        p_clone.len(),
+                        slice.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(slice);
+                }
+            });
+        }
+    });
+
+    let dir = std::env::temp_dir().join(format!("mioclip-dl-cross-mirror-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let dest = dir.join("cm.bin");
+    let dest_js = serde_json::to_string(&dest.to_string_lossy().into_owned()).unwrap();
+    let bridge = Arc::new(MirrorBridge {
+        urls: vec![format!("http://{a1}/cm.bin"), format!("http://{a2}/cm.bin")],
+    });
+    let opts = HashMap::new();
+    let inv = test_inv("", "", &opts);
+    let script = ScriptSource::Inline(format!(
+        r#"return JSON.stringify(await mioclip.download("http://{a2}/cm.bin", {dest_js}, {{ useMirror: true, threads: 2, timeout: 10000 }}));"#
+    ));
+    let out = crate::host_bridge::with_host_action_bridge(bridge, || {
+        let _seg = crate::javascript::download::override_min_segment_bytes(16 * 1024);
+        run_outcome(&script, None, None, &inv).unwrap()
+    });
+    let v: serde_json::Value = serde_json::from_str(out.text.as_deref().unwrap()).unwrap();
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["resumed"], true);
+    assert_eq!(std::fs::read(&dest).unwrap(), payload);
+    assert_eq!(m2_data_chunks.load(Ordering::Relaxed), 1);
+
+    let _ = std::net::TcpStream::connect(a1)
+        .and_then(|mut s| s.write_all(b"GET /stop HTTP/1.1\r\n\r\n"));
+    let _ = std::net::TcpStream::connect(a2)
+        .and_then(|mut s| s.write_all(b"GET /stop HTTP/1.1\r\n\r\n"));
+    drop(s1);
+    drop(s2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn download_resume_false_discards_existing_part() {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+
+    let body = b"brand-new-payload-no-resume".to_vec();
+    let body_srv = body.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = std::thread::spawn(move || {
+        if let Ok((mut s, _)) = listener.accept() {
+            let mut buf = [0u8; 4096];
+            let n = s.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            assert!(
+                !req.to_ascii_lowercase().contains("range:"),
+                "resume:false must not send Range header, got: {req}"
+            );
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nETag: \"nr1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body_srv.len()
+            );
+            let _ = s.write_all(hdr.as_bytes());
+            let _ = s.write_all(&body_srv);
+        }
+    });
+
+    let dir = std::env::temp_dir().join(format!("mioclip-dl-no-resume-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let dest = dir.join("nr.bin");
+    let part = dir.join(".nr.bin.mioclip.part");
+    let meta = dir.join(".nr.bin.mioclip.part.json");
+    let url = format!("http://{addr}/nr.bin");
+    std::fs::write(&part, b"old-partial").unwrap();
+    std::fs::write(
+        &meta,
+        serde_json::json!({
+            "version": 1,
+            "state": "downloading",
+            "url": url,
+            "total": body.len(),
+            "etag": "\"nr1\"",
+            "chunkSize": 0,
+            "downloadedBytes": 11,
+            "updatedAtMs": 1
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let opts = HashMap::new();
+    let inv = test_inv("", "", &opts);
+    let dest_js = serde_json::to_string(&dest.to_string_lossy().into_owned()).unwrap();
+    let script = ScriptSource::Inline(format!(
+        r#"return JSON.stringify(await mioclip.download("{url}", {dest_js}, {{ resume: false, threads: 1, timeout: 5000 }}));"#
+    ));
+    let out = run_outcome(&script, None, None, &inv).unwrap();
+    let _ = srv.join();
+    let v: serde_json::Value = serde_json::from_str(out.text.as_deref().unwrap()).unwrap();
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["resumed"], false);
+    assert_eq!(std::fs::read(&dest).unwrap(), body);
+    assert!(!part.exists() && !meta.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn download_redirect_reuses_direct_url_strips_cross_origin_auth_and_recovers_403() {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let payload: Vec<u8> = (0..65_536u32)
+        .map(|i| (i.wrapping_mul(37).wrapping_add(5) % 251) as u8)
+        .collect();
+    let p_cdn = payload.clone();
+    let origin_hits = Arc::new(AtomicUsize::new(0));
+    let origin_hits_srv = Arc::clone(&origin_hits);
+    let cdn_auth_leaked = Arc::new(AtomicBool::new(false));
+    let cdn_auth_srv = Arc::clone(&cdn_auth_leaked);
+    let injected_403 = Arc::new(AtomicBool::new(false));
+    let inj_srv = Arc::clone(&injected_403);
+
+    let l_cdn = TcpListener::bind("127.0.0.1:0").unwrap();
+    let a_cdn = l_cdn.local_addr().unwrap();
+    let l_origin = TcpListener::bind("127.0.0.1:0").unwrap();
+    let a_origin = l_origin.local_addr().unwrap();
+
+    let s_origin = std::thread::spawn(move || {
+        while let Ok((mut stream, _)) = l_origin.accept() {
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            if n == 0 {
+                continue;
+            }
+            let req = String::from_utf8_lossy(&buf[..n]);
+            if req.starts_with("GET /stop ") {
+                break;
+            }
+            origin_hits_srv.fetch_add(1, Ordering::Relaxed);
+            let hdr = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://{a_cdn}/signed/model.bin\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(hdr.as_bytes());
+        }
+    });
+
+    let s_cdn = std::thread::spawn(move || {
+        while let Ok((mut stream, _)) = l_cdn.accept() {
+            let p_clone = p_cdn.clone();
+            let auth_flag = Arc::clone(&cdn_auth_srv);
+            let inj = Arc::clone(&inj_srv);
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.starts_with("GET /stop ") {
+                    return;
+                }
+                if req.to_ascii_lowercase().contains("authorization:") {
+                    auth_flag.store(true, Ordering::Release);
+                }
+                let range_hdr = req.lines().find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.eq_ignore_ascii_case("range")
+                        .then(|| v.trim().strip_prefix("bytes="))
+                        .flatten()
+                });
+                if let Some(spec) = range_hdr
+                    && let Some((s_str, e_str)) = spec.split_once('-')
+                    && let (Ok(start), Ok(end)) =
+                        (s_str.trim().parse::<usize>(), e_str.trim().parse::<usize>())
+                {
+                    if start >= 32_768 && !inj.swap(true, Ordering::AcqRel) {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 403 Forbidden\r\nContent-Length: 6\r\nConnection: close\r\n\r\nexpire",
+                        );
+                        return;
+                    }
+                    let slice = &p_clone[start..=end];
+                    let hdr = format!(
+                        "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nETag: \"cd1\"\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        p_clone.len(),
+                        slice.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(slice);
+                } else {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nETag: \"cd1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        p_clone.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(&p_clone);
+                }
+            });
+        }
+    });
+
+    let dir = std::env::temp_dir().join(format!("mioclip-dl-redirect-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let dest = dir.join("redir.bin");
+    let dest_js = serde_json::to_string(&dest.to_string_lossy().into_owned()).unwrap();
+    let opts = HashMap::new();
+    let inv = test_inv("", "", &opts);
+    let script = ScriptSource::Inline(format!(
+        r#"return JSON.stringify(await mioclip.download("http://{a_origin}/model.bin", {dest_js}, {{ threads: 2, headers: {{ Authorization: "Bearer secret" }}, timeout: 10000 }}));"#
+    ));
+    let _seg = crate::javascript::download::override_min_segment_bytes(16 * 1024);
+    let out = run_outcome(&script, None, None, &inv).unwrap();
+    drop(_seg);
+
+    let v: serde_json::Value = serde_json::from_str(out.text.as_deref().unwrap()).unwrap();
+    assert_eq!(v["ok"], true);
+    assert_eq!(std::fs::read(&dest).unwrap(), payload);
+    assert!(injected_403.load(Ordering::Acquire));
+    assert!(!cdn_auth_leaked.load(Ordering::Acquire));
+    assert_eq!(
+        origin_hits.load(Ordering::Relaxed),
+        2,
+        "expected initial redirect + 1 recovery redirect after 403"
+    );
+
+    let _ = std::net::TcpStream::connect(a_origin)
+        .and_then(|mut s| s.write_all(b"GET /stop HTTP/1.1\r\n\r\n"));
+    let _ = std::net::TcpStream::connect(a_cdn)
+        .and_then(|mut s| s.write_all(b"GET /stop HTTP/1.1\r\n\r\n"));
+    drop(s_origin);
+    drop(s_cdn);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn download_concurrent_same_dest_rejects_second_without_corruption() {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+
+    let body = b"concurrent-safe-download-body".to_vec();
+    let body_srv = body.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = std::thread::spawn(move || {
+        while let Ok((mut s, _)) = listener.accept() {
+            let b = body_srv.clone();
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.starts_with("GET /stop ") {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(180));
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    b.len()
+                );
+                let _ = s.write_all(hdr.as_bytes());
+                let _ = s.write_all(&b);
+            });
+        }
+    });
+
+    let dir = std::env::temp_dir().join(format!("mioclip-dl-same-dest-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let dest = dir.join("same.bin");
+    let dest_js = serde_json::to_string(&dest.to_string_lossy().into_owned()).unwrap();
+    let opts = HashMap::new();
+    let inv = test_inv("", "", &opts);
+    let script = ScriptSource::Inline(format!(
+        r#"
+const raw = await Promise.allSettled([
+  mioclip.download("http://{addr}/same.bin", {dest_js}, {{ threads: 1, timeout: 5000 }}),
+  mioclip.download("http://{addr}/same.bin", {dest_js}, {{ threads: 1, timeout: 5000 }})
+]);
+const norm = (r) => r.status === "fulfilled"
+  ? {{ status: "fulfilled", value: r.value }}
+  : {{ status: "rejected", reason: String((r.reason && r.reason.message) || r.reason || "") }};
+return JSON.stringify({{ a: norm(raw[0]), b: norm(raw[1]) }});
+"#
+    ));
+    let out = run_outcome(&script, None, None, &inv).unwrap();
+    let v: serde_json::Value = serde_json::from_str(out.text.as_deref().unwrap()).unwrap();
+    let a_ok = v["a"]["status"] == "fulfilled";
+    let b_ok = v["b"]["status"] == "fulfilled";
+    assert!(a_ok ^ b_ok, "exactly one should win the dest lock: {v}");
+    let loser = if a_ok { &v["b"] } else { &v["a"] };
+    let reason = loser["reason"].as_str().unwrap_or("");
+    assert!(
+        reason.contains("already in progress"),
+        "expected lock error, got: {loser}"
+    );
+    assert_eq!(std::fs::read(&dest).unwrap(), body);
+
+    let _ = std::net::TcpStream::connect(addr)
+        .and_then(|mut s| s.write_all(b"GET /stop HTTP/1.1\r\n\r\n"));
+    drop(srv);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn download_resume_does_not_double_count_part_against_quota() {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let payload: Vec<u8> = vec![0x42u8; 65_536];
+    let p_srv = payload.clone();
+    let fail_phase = Arc::new(AtomicBool::new(true));
+    let fp_srv = Arc::clone(&fail_phase);
+    let c0_done = Arc::new(AtomicBool::new(false));
+    let c0_srv = Arc::clone(&c0_done);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = std::thread::spawn(move || {
+        while let Ok((mut stream, _)) = listener.accept() {
+            let p_clone = p_srv.clone();
+            let fp = Arc::clone(&fp_srv);
+            let c0 = Arc::clone(&c0_srv);
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.starts_with("GET /stop ") {
+                    return;
+                }
+                let range_hdr = req.lines().find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.eq_ignore_ascii_case("range")
+                        .then(|| v.trim().strip_prefix("bytes="))
+                        .flatten()
+                });
+                if let Some(spec) = range_hdr
+                    && let Some((s_str, e_str)) = spec.split_once('-')
+                    && let (Ok(start), Ok(end)) =
+                        (s_str.trim().parse::<usize>(), e_str.trim().parse::<usize>())
+                {
+                    if fp.load(Ordering::Acquire) && start >= 32_768 {
+                        let wait_start = std::time::Instant::now();
+                        while !c0.load(Ordering::Acquire)
+                            && wait_start.elapsed() < std::time::Duration::from_millis(500)
+                        {
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(60));
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 4\r\nConnection: close\r\n\r\ngone",
+                        );
+                        return;
+                    }
+                    let slice = &p_clone[start..=end];
+                    let hdr = format!(
+                        "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nETag: \"q1\"\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        p_clone.len(),
+                        slice.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(slice);
+                    let _ = stream.flush();
+                    if fp.load(Ordering::Acquire) && start == 0 && end >= 16_383 {
+                        c0.store(true, Ordering::Release);
+                    }
+                } else {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nETag: \"q1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        p_clone.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(&p_clone);
+                }
+            });
+        }
+    });
+
+    let root = std::env::temp_dir().join(format!("mioclip-dl-quota-resume-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let data_root = root.join("data");
+    let opts = HashMap::new();
+    let inv = test_inv("", "", &opts);
+    let url = format!("http://{addr}/q.bin");
+    let s1 = ScriptSource::Inline(format!(
+        r#"
+let err = "";
+try {{
+  await mioclip.download("{url}", mioclip.context.dataDir + "/q.bin", {{ threads: 2, timeout: 10000 }});
+}} catch (e) {{ err = String(e.message || e); }}
+return err;
+"#
+    ));
+    let s2 = ScriptSource::Inline(format!(
+        r#"return JSON.stringify(await mioclip.download("{url}", mioclip.context.dataDir + "/q.bin", {{ threads: 2, timeout: 10000 }}));"#
+    ));
+
+    TEST_DATA_DIR_QUOTA_OVERRIDE.with(|c| c.set(Some(80_000)));
+    let _seg = crate::javascript::download::override_min_segment_bytes(16 * 1024);
+    let _ = crate::with_extension_scope(
+        None,
+        None,
+        Some(data_root.clone()),
+        "com.example.qresume".into(),
+        || run_outcome(&s1, None, None, &inv).unwrap(),
+    );
+    fail_phase.store(false, Ordering::Release);
+    let out2 = crate::with_extension_scope(
+        None,
+        None,
+        Some(data_root.clone()),
+        "com.example.qresume".into(),
+        || run_outcome(&s2, None, None, &inv).unwrap(),
+    );
+    drop(_seg);
+    TEST_DATA_DIR_QUOTA_OVERRIDE.with(|c| c.set(None));
+
+    let v: serde_json::Value = serde_json::from_str(out2.text.as_deref().unwrap()).unwrap();
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["resumed"], true);
+    let ext_dir = crate::storage::extension_data_dir(&data_root, "com.example.qresume");
+    assert_eq!(std::fs::read(ext_dir.join("q.bin")).unwrap(), payload);
+
+    let _ = std::net::TcpStream::connect(addr)
+        .and_then(|mut s| s.write_all(b"GET /stop HTTP/1.1\r\n\r\n"));
+    drop(srv);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn download_zero_byte_file_and_206_without_content_range_fallback() {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+
+    let payload: Vec<u8> = vec![0x55u8; 32_768];
+    let p_srv = payload.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = std::thread::spawn(move || {
+        while let Ok((mut s, _)) = listener.accept() {
+            let p_clone = p_srv.clone();
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.starts_with("GET /stop ") {
+                    return;
+                }
+                if req.starts_with("GET /empty.bin ") {
+                    let _ = s.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                    return;
+                }
+                if req.to_ascii_lowercase().contains("range:") {
+                    // Malformed 206 missing Content-Range must fall back to single stream.
+                    let _ = s.write_all(
+                        b"HTTP/1.1 206 Partial Content\r\nContent-Length: 3\r\nConnection: close\r\n\r\nbad",
+                    );
+                    return;
+                }
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    p_clone.len()
+                );
+                let _ = s.write_all(hdr.as_bytes());
+                let _ = s.write_all(&p_clone);
+            });
+        }
+    });
+
+    let dir = std::env::temp_dir().join(format!("mioclip-dl-edge-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let empty_js =
+        serde_json::to_string(&dir.join("empty.bin").to_string_lossy().into_owned()).unwrap();
+    let bad206_js =
+        serde_json::to_string(&dir.join("bad206.bin").to_string_lossy().into_owned()).unwrap();
+    let opts = HashMap::new();
+    let inv = test_inv("", "", &opts);
+    let script = ScriptSource::Inline(format!(
+        r#"
+const rEmpty = await mioclip.download("http://{addr}/empty.bin", {empty_js}, {{ timeout: 5000 }});
+const rFallback = await mioclip.download("http://{addr}/bad206.bin", {bad206_js}, {{ threads: 2, timeout: 5000 }});
+return JSON.stringify({{ rEmpty, rFallback }});
+"#
+    ));
+    let _seg = crate::javascript::download::override_min_segment_bytes(16 * 1024);
+    let out = run_outcome(&script, None, None, &inv).unwrap();
+    drop(_seg);
+    let v: serde_json::Value = serde_json::from_str(out.text.as_deref().unwrap()).unwrap();
+    assert_eq!(v["rEmpty"]["ok"], true);
+    assert_eq!(v["rEmpty"]["bytes"], 0);
+    assert_eq!(std::fs::read(dir.join("empty.bin")).unwrap().len(), 0);
+    assert_eq!(v["rFallback"]["ok"], true);
+    assert_eq!(std::fs::read(dir.join("bad206.bin")).unwrap(), payload);
+
+    let _ = std::net::TcpStream::connect(addr)
+        .and_then(|mut s| s.write_all(b"GET /stop HTTP/1.1\r\n\r\n"));
+    drop(srv);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn fs_remove_cleans_sibling_unfinished_part_files() {
+    let root = std::env::temp_dir().join(format!("mioclip-fs-rm-part-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let data_root = root.join("data");
+    let ext_dir = crate::storage::extension_data_dir(&data_root, "com.example.rmpart");
+    std::fs::create_dir_all(&ext_dir).unwrap();
+    let part = ext_dir.join(".model.bin.mioclip.part");
+    let meta = ext_dir.join(".model.bin.mioclip.part.json");
+    std::fs::write(&part, b"half").unwrap();
+    std::fs::write(&meta, b"{}").unwrap();
+
+    let opts = HashMap::new();
+    let inv = test_inv("", "", &opts);
+    let script = ScriptSource::Inline(
+        r#"return JSON.stringify(mioclip.fs.remove(mioclip.context.dataDir + "/model.bin"));"#
+            .into(),
+    );
+    let out = crate::with_extension_scope(
+        None,
+        None,
+        Some(data_root.clone()),
+        "com.example.rmpart".into(),
+        || run_outcome(&script, None, None, &inv).unwrap(),
+    );
+    assert_eq!(out.text.as_deref(), Some("true"));
+    assert!(!part.exists() && !meta.exists());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn download_large_70mib_streamed_chunked_and_verified() {
+    use sha2::{Digest as _, Sha256};
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+
+    struct RemoveDirGuard(std::path::PathBuf);
+    impl Drop for RemoveDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const BLOCK_LEN: usize = 64 * 1024;
+    const NUM_BLOCKS: usize = 70 * 16; // 70 MiB (73,400,320 bytes > 64 MiB)
+    const TOTAL_LEN: usize = BLOCK_LEN * NUM_BLOCKS;
+
+    let block: Vec<u8> = (0..BLOCK_LEN)
+        .map(|i| ((i.wrapping_mul(31).wrapping_add(17)) & 0xff) as u8)
+        .collect();
+    let mut hasher = Sha256::new();
+    for _ in 0..NUM_BLOCKS {
+        hasher.update(&block);
+    }
+    let expected_sha256: String = hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let block_arc = std::sync::Arc::new(block);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = std::thread::spawn(move || {
+        while let Ok((mut stream, _)) = listener.accept() {
+            let blk = std::sync::Arc::clone(&block_arc);
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.starts_with("GET /stop ") {
+                    return;
+                }
+                let range_hdr = req.lines().find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.eq_ignore_ascii_case("range")
+                        .then(|| v.trim().strip_prefix("bytes="))
+                        .flatten()
+                });
+                let (status_line, start, end, is_range) = if let Some(spec) = range_hdr
+                    && let Some((s_str, e_str)) = spec.split_once('-')
+                    && let (Ok(s), Ok(e)) =
+                        (s_str.trim().parse::<usize>(), e_str.trim().parse::<usize>())
+                {
+                    ("206 Partial Content", s, e.min(TOTAL_LEN - 1), true)
+                } else {
+                    ("200 OK", 0, TOTAL_LEN - 1, false)
+                };
+                let body_len = end - start + 1;
+                let mut hdr = format!(
+                    "HTTP/1.1 {status_line}\r\nAccept-Ranges: bytes\r\nETag: \"70m\"\r\nContent-Length: {body_len}\r\nConnection: close\r\n"
+                );
+                if is_range {
+                    hdr.push_str(&format!(
+                        "Content-Range: bytes {start}-{end}/{TOTAL_LEN}\r\n"
+                    ));
+                }
+                hdr.push_str("\r\n");
+                if stream.write_all(hdr.as_bytes()).is_err() {
+                    return;
+                }
+                let mut pos = start;
+                while pos <= end {
+                    let off = pos % BLOCK_LEN;
+                    let take = (BLOCK_LEN - off).min(end - pos + 1);
+                    if stream.write_all(&blk[off..off + take]).is_err() {
+                        break;
+                    }
+                    pos += take;
+                }
+                let _ = stream.flush();
+            });
+        }
+    });
+
+    let dir = std::env::temp_dir().join(format!("mioclip-dl-70mib-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let _cleanup = RemoveDirGuard(dir.clone());
+    let dest = dir.join("model-70mib.bin");
+    let part = dir.join(".model-70mib.bin.mioclip.part");
+    let meta = dir.join(".model-70mib.bin.mioclip.part.json");
+    let dest_js = serde_json::to_string(&dest.to_string_lossy().into_owned()).unwrap();
+
+    let opts = HashMap::new();
+    let inv = test_inv("", "", &opts);
+    let script = ScriptSource::Inline(format!(
+        r#"
+const dl = await mioclip.download("http://{addr}/model-70mib.bin", {dest_js}, {{ threads: 4, timeout: 60000 }});
+const hash = mioclip.crypto.hashFile("sha256", {dest_js});
+return JSON.stringify({{ dl, hash }});
+"#
+    ));
+    let out = run_outcome(&script, None, None, &inv).unwrap();
+    let v: serde_json::Value = serde_json::from_str(out.text.as_deref().unwrap()).unwrap();
+    assert_eq!(v["dl"]["ok"], true);
+    assert_eq!(v["dl"]["bytes"], TOTAL_LEN as u64);
+    assert_eq!(v["hash"], expected_sha256);
+    assert!(!part.exists() && !meta.exists());
+
+    let _ = std::net::TcpStream::connect(addr)
+        .and_then(|mut s| s.write_all(b"GET /stop HTTP/1.1\r\n\r\n"));
+    drop(srv);
+}
+
+#[test]
+fn download_cancel_mid_flight_preserves_part_and_resumes_cleanly() {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let payload: Vec<u8> = (0..65_536u32)
+        .map(|i| (i.wrapping_mul(41).wrapping_add(9) % 251) as u8)
+        .collect();
+    let p_srv = payload.clone();
+    let cancel_phase = Arc::new(AtomicBool::new(true));
+    let cp_srv = Arc::clone(&cancel_phase);
+    let c0_done = Arc::new(AtomicBool::new(false));
+    let c0_srv = Arc::clone(&c0_done);
+    let stop_stall = Arc::new(AtomicBool::new(false));
+    let ss_srv = Arc::clone(&stop_stall);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = std::thread::spawn(move || {
+        while let Ok((mut stream, _)) = listener.accept() {
+            let p_clone = p_srv.clone();
+            let cp = Arc::clone(&cp_srv);
+            let c0 = Arc::clone(&c0_srv);
+            let ss = Arc::clone(&ss_srv);
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.starts_with("GET /stop ") {
+                    return;
+                }
+                let range_hdr = req.lines().find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.eq_ignore_ascii_case("range")
+                        .then(|| v.trim().strip_prefix("bytes="))
+                        .flatten()
+                });
+                if let Some(spec) = range_hdr
+                    && let Some((s_str, e_str)) = spec.split_once('-')
+                    && let (Ok(start), Ok(end)) =
+                        (s_str.trim().parse::<usize>(), e_str.trim().parse::<usize>())
+                {
+                    if cp.load(Ordering::Acquire) && start >= 32_768 {
+                        let t0 = std::time::Instant::now();
+                        while !ss.load(Ordering::Acquire)
+                            && t0.elapsed() < std::time::Duration::from_secs(3)
+                        {
+                            std::thread::sleep(std::time::Duration::from_millis(20));
+                        }
+                        return;
+                    }
+                    let slice = &p_clone[start..=end];
+                    let hdr = format!(
+                        "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nETag: \"cx1\"\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        p_clone.len(),
+                        slice.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(slice);
+                    let _ = stream.flush();
+                    if cp.load(Ordering::Acquire) && start == 0 && end >= 16_383 {
+                        c0.store(true, Ordering::Release);
+                    }
+                } else {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nETag: \"cx1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        p_clone.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(&p_clone);
+                }
+            });
+        }
+    });
+
+    let dir = std::env::temp_dir().join(format!("mioclip-dl-cancel-resume-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let dest = dir.join("cancel.bin");
+    let part = dir.join(".cancel.bin.mioclip.part");
+    let meta = dir.join(".cancel.bin.mioclip.part.json");
+    let dest_js = serde_json::to_string(&dest.to_string_lossy().into_owned()).unwrap();
+    let opts = HashMap::new();
+    let inv = test_inv("", "", &opts);
+    let url = format!("http://{addr}/cancel.bin");
+    let script = ScriptSource::Inline(format!(
+        r#"return JSON.stringify(await mioclip.download("{url}", {dest_js}, {{ threads: 2, timeout: 10000 }}));"#
+    ));
+
+    let _seg = crate::javascript::download::override_min_segment_bytes(16 * 1024);
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let cf_watcher = Arc::clone(&cancel_flag);
+    let c0_watcher = Arc::clone(&c0_done);
+    let ss_watcher = Arc::clone(&stop_stall);
+    let watcher = std::thread::spawn(move || {
+        let t0 = std::time::Instant::now();
+        while !c0_watcher.load(Ordering::Acquire)
+            && t0.elapsed() < std::time::Duration::from_secs(2)
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        cf_watcher.store(true, Ordering::Release);
+        ss_watcher.store(true, Ordering::Release);
+    });
+    let res1 = crate::with_cancel(Arc::clone(&cancel_flag), || {
+        run_outcome(&script, None, None, &inv)
+    });
+    let _ = watcher.join();
+    assert!(
+        matches!(res1, Err(crate::ExecError::Cancelled)),
+        "expected Cancelled, got: {:?}",
+        res1.as_ref().err()
+    );
+    assert!(!dest.exists());
+    assert!(part.exists() && meta.exists());
+    let meta_json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&meta).unwrap()).unwrap();
+    assert_eq!(meta_json["state"], "downloading");
+    assert!(
+        meta_json["completedChunks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_u64() == Some(0)),
+        "expected chunk 0 saved before cancel: {meta_json}"
+    );
+
+    // Wait briefly for cancelled worker thread to release ActiveDownloadGuard.
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    cancel_phase.store(false, Ordering::Release);
+    let out2 = run_outcome(&script, None, None, &inv).unwrap();
+    drop(_seg);
+    let v: serde_json::Value = serde_json::from_str(out2.text.as_deref().unwrap()).unwrap();
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["resumed"], true);
+    assert_eq!(std::fs::read(&dest).unwrap(), payload);
+    assert!(!part.exists() && !meta.exists());
+
+    let _ = std::net::TcpStream::connect(addr)
+        .and_then(|mut s| s.write_all(b"GET /stop HTTP/1.1\r\n\r\n"));
+    drop(srv);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn download_overwrite_true_replaces_existing_and_preserves_on_failure() {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = std::thread::spawn(move || {
+        while let Ok((mut s, _)) = listener.accept() {
+            let mut buf = [0u8; 4096];
+            let n = s.read(&mut buf).unwrap_or(0);
+            if n == 0 {
+                continue;
+            }
+            let req = String::from_utf8_lossy(&buf[..n]);
+            if req.starts_with("GET /stop ") {
+                break;
+            }
+            if req.starts_with("GET /fail-500 ") {
+                let _ = s.write_all(
+                    b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 3\r\nConnection: close\r\n\r\nerr",
+                );
+            } else {
+                let body = b"updated-v2-content";
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = s.write_all(hdr.as_bytes());
+                let _ = s.write_all(body);
+            }
+        }
+    });
+
+    let dir = std::env::temp_dir().join(format!("mioclip-dl-overwrite-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let dest = dir.join("cfg.bin");
+    let part = dir.join(".cfg.bin.mioclip.part");
+    std::fs::write(&dest, b"original-v1-content").unwrap();
+    let dest_js = serde_json::to_string(&dest.to_string_lossy().into_owned()).unwrap();
+    let opts = HashMap::new();
+    let inv = test_inv("", "", &opts);
+    let script = ScriptSource::Inline(format!(
+        r#"
+const r1 = await mioclip.download("http://{addr}/fail-500", {dest_js}, {{ overwrite: true, timeout: 5000 }});
+const afterFail = mioclip.fs.readText({dest_js});
+const r2 = await mioclip.download("http://{addr}/ok-v2", {dest_js}, {{ overwrite: true, timeout: 5000 }});
+const afterOk = mioclip.fs.readText({dest_js});
+return JSON.stringify({{ r1, afterFail, r2, afterOk }});
+"#
+    ));
+    let out = run_outcome(&script, None, None, &inv).unwrap();
+    let v: serde_json::Value = serde_json::from_str(out.text.as_deref().unwrap()).unwrap();
+    assert_eq!(v["r1"]["ok"], false);
+    assert_eq!(v["afterFail"], "original-v1-content");
+    assert_eq!(v["r2"]["ok"], true);
+    assert_eq!(v["afterOk"], "updated-v2-content");
+    assert!(!part.exists());
+
+    let _ = std::net::TcpStream::connect(addr)
+        .and_then(|mut s| s.write_all(b"GET /stop HTTP/1.1\r\n\r\n"));
+    drop(srv);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn download_cdn_short_range_206_continues_without_burning_retries() {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+
+    let payload: Vec<u8> = (0..65_536u32)
+        .map(|i| (i.wrapping_mul(13).wrapping_add(19) % 251) as u8)
+        .collect();
+    let p_srv = payload.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = std::thread::spawn(move || {
+        while let Ok((mut stream, _)) = listener.accept() {
+            let p_clone = p_srv.clone();
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.starts_with("GET /stop ") {
+                    return;
+                }
+                let range_hdr = req.lines().find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.eq_ignore_ascii_case("range")
+                        .then(|| v.trim().strip_prefix("bytes="))
+                        .flatten()
+                });
+                if let Some(spec) = range_hdr
+                    && let Some((s_str, e_str)) = spec.split_once('-')
+                    && let (Ok(start), Ok(end)) =
+                        (s_str.trim().parse::<usize>(), e_str.trim().parse::<usize>())
+                {
+                    // Cap every 206 response to 4096 bytes -> 8 valid short responses per 32 KiB chunk.
+                    let actual_end = end.min(start + 4095).min(p_clone.len() - 1);
+                    let slice = &p_clone[start..=actual_end];
+                    let hdr = format!(
+                        "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nETag: \"short1\"\r\nContent-Range: bytes {start}-{actual_end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        p_clone.len(),
+                        slice.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(slice);
+                } else {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nETag: \"short1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        p_clone.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(&p_clone);
+                }
+            });
+        }
+    });
+
+    let dir = std::env::temp_dir().join(format!("mioclip-dl-short-range-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let dest = dir.join("short.bin");
+    let dest_js = serde_json::to_string(&dest.to_string_lossy().into_owned()).unwrap();
+    let opts = HashMap::new();
+    let inv = test_inv("", "", &opts);
+    let script = ScriptSource::Inline(format!(
+        r#"return JSON.stringify(await mioclip.download("http://{addr}/short.bin", {dest_js}, {{ threads: 2, timeout: 10000 }}));"#
+    ));
+    let _seg = crate::javascript::download::override_min_segment_bytes(16 * 1024);
+    let out = run_outcome(&script, None, None, &inv).unwrap();
+    drop(_seg);
+    let v: serde_json::Value = serde_json::from_str(out.text.as_deref().unwrap()).unwrap();
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["bytes"], payload.len() as u64);
+    assert_eq!(std::fs::read(&dest).unwrap(), payload);
+
+    let _ = std::net::TcpStream::connect(addr)
+        .and_then(|mut s| s.write_all(b"GET /stop HTTP/1.1\r\n\r\n"));
+    drop(srv);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[ignore = "requires live network access to modelscope.cn"]
+fn live_modelscope_73mib_interrupt_resume_and_sha256() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    struct RemoveDirGuard(std::path::PathBuf);
+    impl Drop for RemoveDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const URL: &str = "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.1/onnx/PP-OCRv6/rec/PP-OCRv6_rec_medium.onnx";
+    const EXPECTED_BYTES: u64 = 76_629_984;
+    const EXPECTED_SHA256: &str =
+        "eef444829dbbe18d7fea59a3f6eb75647518d2b3a9568d27c92e42940204894b";
+
+    let dir = std::env::temp_dir().join(format!("mioclip-live-ms-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let _cleanup = RemoveDirGuard(dir.clone());
+    let dest = dir.join("PP-OCRv6_rec_medium.onnx");
+    let part = dir.join(".PP-OCRv6_rec_medium.onnx.mioclip.part");
+    let meta = dir.join(".PP-OCRv6_rec_medium.onnx.mioclip.part.json");
+    let dest_js = serde_json::to_string(&dest.to_string_lossy().into_owned()).unwrap();
+
+    let opts = HashMap::new();
+    let inv = test_inv("", "", &opts);
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let cf_w = Arc::clone(&cancel_flag);
+    let meta_w = meta.clone();
+    let watcher = std::thread::spawn(move || {
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_secs(120) {
+            if let Ok(raw) = std::fs::read(&meta_w)
+                && let Ok(v) = serde_json::from_slice::<serde_json::Value>(&raw)
+                && v["completedChunks"]
+                    .as_array()
+                    .is_some_and(|arr| arr.len() >= 2)
+            {
+                cf_w.store(true, Ordering::Release);
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    });
+
+    let script1 = ScriptSource::Inline(format!(
+        r#"return JSON.stringify(await mioclip.download("{URL}", {dest_js}, {{ threads: 4, timeout: 300000, idleTimeout: 15000 }}));"#
+    ));
+    let t1 = Instant::now();
+    let res1 = crate::with_cancel(Arc::clone(&cancel_flag), || {
+        run_outcome(&script1, None, None, &inv)
+    });
+    let phase1_ms = t1.elapsed().as_millis();
+    let _ = watcher.join();
+    assert!(
+        matches!(res1, Err(crate::ExecError::Cancelled)),
+        "phase 1 expected Cancelled, got: {:?}",
+        res1.as_ref().err()
+    );
+    assert!(!dest.exists(), "phase 1 must not leave final dest");
+    assert!(
+        part.exists() && meta.exists(),
+        "phase 1 must persist .part + .part.json"
+    );
+    let meta_json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&meta).unwrap()).unwrap();
+    let saved_chunks = meta_json["completedChunks"].as_array().unwrap().len();
+    let saved_bytes = meta_json["downloadedBytes"].as_u64().unwrap_or(0);
+    println!(
+        "[live-ms] phase1 cancelled in {phase1_ms}ms: saved_chunks={saved_chunks}, saved_bytes={saved_bytes}"
+    );
+    assert!(saved_chunks >= 2);
+
+    std::thread::sleep(Duration::from_millis(250));
+    let script2 = ScriptSource::Inline(format!(
+        r#"
+let maxSpeed = 0;
+let sawResumed = false;
+const dl = await mioclip.download("{URL}", {dest_js}, {{
+  threads: 4,
+  timeout: 300000,
+  idleTimeout: 15000,
+  onProgress: (p) => {{
+    if (p && p.speed > maxSpeed) maxSpeed = p.speed;
+    if (p && p.resumed) sawResumed = true;
+  }}
+}});
+const sha256 = mioclip.crypto.hashFile("sha256", {dest_js});
+return JSON.stringify({{ dl, maxSpeed, sawResumed, sha256 }});
+"#
+    ));
+    let t2 = Instant::now();
+    let out2 = run_outcome(&script2, None, None, &inv).unwrap();
+    let phase2_ms = t2.elapsed().as_millis();
+    let v: serde_json::Value = serde_json::from_str(out2.text.as_deref().unwrap()).unwrap();
+    let max_speed_mb = v["maxSpeed"].as_f64().unwrap_or(0.0) / (1024.0 * 1024.0);
+    let rem_bytes = EXPECTED_BYTES.saturating_sub(saved_bytes) as f64;
+    let avg_mb = (rem_bytes / (1024.0 * 1024.0)) / (phase2_ms.max(1) as f64 / 1000.0);
+    println!(
+        "[live-ms] phase2 resumed in {phase2_ms}ms: avg={avg_mb:.2} MiB/s, peak={max_speed_mb:.2} MiB/s, resumed={}, sha256={}",
+        v["dl"]["resumed"], v["sha256"]
+    );
+    assert_eq!(v["dl"]["ok"], true);
+    assert_eq!(v["dl"]["resumed"], true);
+    assert_eq!(v["sawResumed"], true);
+    assert_eq!(v["dl"]["bytes"], EXPECTED_BYTES);
+    assert_eq!(v["sha256"], EXPECTED_SHA256);
+    assert!(!part.exists() && !meta.exists());
+}
+
+#[test]
+fn download_content_length_fail_fast_respects_max_bytes_over_64mib() {
+    use std::io::Write as _;
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut buf = [0u8; 2048];
+            let _ = std::io::Read::read(&mut stream, &mut buf);
+            let hdr = "HTTP/1.1 200 OK\r\nContent-Length: 209715200\r\nConnection: close\r\n\r\n";
+            let _ = stream.write_all(hdr.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    let dir = std::env::temp_dir().join(format!("mioclip-dl-cl-failfast-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let dest = dir.join("model.onnx");
+    let dest_js = serde_json::to_string(&dest.to_string_lossy().into_owned()).unwrap();
+
+    let opts = HashMap::new();
+    let inv = test_inv("", "", &opts);
+    let script = ScriptSource::Inline(format!(
+        r#"
+let err = "";
+try {{
+  await mioclip.download("http://{addr}/large.onnx", {dest_js}, {{
+    threads: 1,
+    maxBytes: 150 * 1024 * 1024,
+    timeout: 5000
+  }});
+}} catch (e) {{
+  err = String(e.message || e);
+}}
+return err;
+"#
+    ));
+    let out = run_outcome(&script, None, None, &inv).unwrap();
+    let _ = server.join();
+    let err = out.text.as_deref().unwrap_or("");
+    let expected_limit = (150u64 * 1024 * 1024).to_string();
+    assert!(
+        err.contains(&expected_limit),
+        "expected fail-fast error mentioning 150 MiB ({expected_limit}), got: {err}"
+    );
+    assert!(
+        !dest.exists(),
+        "destination file should not be created on Content-Length rejection"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn download_header_stall_times_out_at_idle_timeout() {
     use std::net::TcpListener;
     use std::time::{Duration, Instant};

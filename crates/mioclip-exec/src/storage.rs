@@ -14,8 +14,8 @@ use serde_json::Value;
 pub const MAX_STORAGE_BYTES: usize = 256 * 1024;
 /// Maximum number of keys per extension storage file.
 pub const MAX_STORAGE_KEYS: usize = 256;
-/// Maximum total disk usage allowed inside a single extension's `dataDir` (200 MiB).
-pub const MAX_DATA_DIR_BYTES: u64 = 200 * 1024 * 1024;
+/// Maximum total disk usage allowed inside a single extension's `dataDir` (4 GiB).
+pub const MAX_DATA_DIR_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct StoredEntry {

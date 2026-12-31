@@ -70,6 +70,24 @@ pub fn ensure_app_initialized() {
         backend::init_tracing();
         backend::init_panic_hook();
         backend::protocol::register_if_packaged();
+        let _ = std::thread::Builder::new()
+            .name("mioclip-part-gc".to_owned())
+            .spawn(|| {
+                let mut removed = 0usize;
+                for dir in [
+                    mioclip_runtime::settings::extension_data_dir(),
+                    mioclip_runtime::settings::extension_cache_dir(),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    removed =
+                        removed.saturating_add(mioclip_exec::cleanup_stale_download_parts(&dir));
+                }
+                if removed > 0 {
+                    tracing::info!(removed, "cleaned stale download .part files");
+                }
+            });
         #[cfg(target_os = "macos")]
         {
             mioclip_core::win::init_frontmost_observer();

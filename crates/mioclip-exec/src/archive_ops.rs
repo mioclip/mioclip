@@ -15,10 +15,10 @@ use serde::{Deserialize, Serialize};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
-/// Maximum cumulative uncompressed bytes allowed when creating or extracting an archive (128 MiB).
-pub const MAX_ARCHIVE_BYTES: u64 = 128 * 1024 * 1024;
-/// Maximum single uncompressed entry size allowed when zipping or extracting (32 MiB).
-pub const MAX_ARCHIVE_ENTRY_BYTES: u64 = 32 * 1024 * 1024;
+/// Maximum cumulative uncompressed bytes allowed when creating or extracting an archive (4 GiB).
+pub const MAX_ARCHIVE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+/// Maximum single uncompressed entry size allowed when zipping or extracting (2 GiB).
+pub const MAX_ARCHIVE_ENTRY_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// Maximum number of entries allowed inside an archive.
 pub const MAX_ARCHIVE_ENTRIES: usize = 4096;
 

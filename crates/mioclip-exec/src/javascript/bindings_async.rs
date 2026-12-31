@@ -14,8 +14,9 @@ use rquickjs::{Ctx, Function, Object};
 use crate::ExecError;
 
 use super::download::{
-    DEFAULT_SEGMENT_THREADS, MAX_DOWNLOAD_BYTES, MAX_SEGMENT_THREADS, current_cache_dir_quota,
-    current_data_dir_quota, current_download_secret_dir, execute_download_with_candidates,
+    DEFAULT_DOWNLOAD_TIMEOUT_MS, DEFAULT_SEGMENT_THREADS, MAX_DOWNLOAD_BYTES, MAX_DOWNLOAD_TIMEOUT,
+    MAX_SEGMENT_THREADS, current_cache_dir_quota, current_data_dir_quota,
+    current_download_secret_dir, execute_download_with_candidates,
 };
 use super::http::{AsyncSemaphore, AsyncTaskResult, execute_single_fetch, parse_fetch_opts};
 use super::process::allow_foreground_process;
@@ -25,6 +26,8 @@ pub(super) struct AsyncBindingsCtx {
     pub async_tx: Sender<AsyncTaskResult>,
     pub pending_async: Rc<RefCell<usize>>,
     pub pending_dialogs: Arc<AtomicUsize>,
+    pub pending_downloads: Arc<AtomicUsize>,
+    pub paused_ms: Arc<AtomicU64>,
     pub next_async_id: Rc<Cell<u64>>,
     pub async_cancel: Arc<AtomicBool>,
     pub ext_cancel: Option<Arc<AtomicBool>>,
@@ -262,6 +265,8 @@ pub(super) fn register_async_bindings<'js>(
     let da_ext = ext_cancel.clone();
     let da_sem = Arc::clone(&async_sem);
     let da_deadline = Arc::clone(&deadline_ms);
+    let da_downloads = Arc::clone(&state.pending_downloads);
+    let da_paused_ms = Arc::clone(&state.paused_ms);
     let da_log_scope = js_log_scope.clone();
     let download_async_fn = Function::new(
         ctx.clone(),
@@ -273,7 +278,10 @@ pub(super) fn register_async_bindings<'js>(
             da_next.set(id + 1);
             *da_pending.borrow_mut() += 1;
 
-            if started.elapsed() >= MAX_TOTAL_SCRIPT_TIMEOUT {
+            let active_elapsed = started
+                .elapsed()
+                .saturating_sub(Duration::from_millis(da_paused_ms.load(Ordering::Acquire)));
+            if active_elapsed >= MAX_TOTAL_SCRIPT_TIMEOUT {
                 let _ = da_tx.send(AsyncTaskResult::Download(
                     id,
                     serde_json::json!({
@@ -295,6 +303,10 @@ pub(super) fn register_async_bindings<'js>(
             let fetch_opts = parse_fetch_opts(&opts_json);
             let overwrite = opts_val
                 .get("overwrite")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let resume = opts_val
+                .get("resume")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true);
             let use_mirror = opts_val
@@ -326,20 +338,17 @@ pub(super) fn register_async_bindings<'js>(
             let max_bytes = opts_val
                 .get("maxBytes")
                 .and_then(|v| v.as_u64())
-                .map(|n| (n as usize).clamp(1, MAX_DOWNLOAD_BYTES))
+                .map(|n| n.clamp(1, MAX_DOWNLOAD_BYTES))
                 .unwrap_or(MAX_DOWNLOAD_BYTES);
             let elapsed = started.elapsed();
-            let total_remaining = MAX_TOTAL_SCRIPT_TIMEOUT
-                .saturating_sub(elapsed)
-                .max(Duration::from_millis(1));
+            let dl_timeout_ms = opts_val
+                .get("timeout")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(DEFAULT_DOWNLOAD_TIMEOUT_MS);
             let effective_timeout = Duration::from_millis(
-                fetch_opts
-                    .timeout_ms
-                    .clamp(1, MAX_FETCH_TIMEOUT.as_millis() as u64),
-            )
-            .min(total_remaining);
+                dl_timeout_ms.clamp(1, MAX_DOWNLOAD_TIMEOUT.as_millis() as u64),
+            );
             let fetch_deadline_ms = (elapsed + effective_timeout + Duration::from_secs(5))
-                .min(MAX_TOTAL_SCRIPT_TIMEOUT)
                 .as_millis() as u64;
             da_deadline.fetch_max(fetch_deadline_ms, Ordering::Relaxed);
             let log_url = url.split('?').next().unwrap_or(&url).to_owned();
@@ -355,14 +364,26 @@ pub(super) fn register_async_bindings<'js>(
             let data_dir_quota = current_data_dir_quota();
             let cache_dir_quota = current_cache_dir_quota();
             let secret_dir = current_download_secret_dir(data_dir_quota.as_ref());
+            da_downloads.fetch_add(1, Ordering::AcqRel);
+            let dl_count_w = Arc::clone(&da_downloads);
+            struct DownloadPendingGuard(Option<Arc<AtomicUsize>>);
+            impl Drop for DownloadPendingGuard {
+                fn drop(&mut self) {
+                    if let Some(c) = self.0.take() {
+                        c.fetch_sub(1, Ordering::AcqRel);
+                    }
+                }
+            }
             let spawned = std::thread::Builder::new()
                 .name("js-async-download".to_owned())
                 .spawn(move || {
+                    let dl_guard = DownloadPendingGuard(Some(dl_count_w));
                     let mut cancel_flags = vec![ac_w];
                     if let Some(ec) = ec_w {
                         cancel_flags.push(ec);
                     }
                     let Some(_permit) = sem_w.acquire(&cancel_flags) else {
+                        drop(dl_guard);
                         let _ = tx_w.send(AsyncTaskResult::Download(
                             id,
                             serde_json::json!({
@@ -379,24 +400,29 @@ pub(super) fn register_async_bindings<'js>(
                         return;
                     };
                     let progress_tx = tx_w.clone();
-                    let progress_cb = move |loaded: u64, total: Option<u64>| {
-                        let percent = total
+                    let progress_cb = move |p: super::download::DownloadProgress| {
+                        let percent = p
+                            .total
                             .filter(|&t| t > 0)
-                            .map(|t| ((loaded as f64 / t as f64) * 100.0).min(100.0));
+                            .map(|t| ((p.loaded as f64 / t as f64) * 100.0).min(100.0));
                         let _ = progress_tx.send(AsyncTaskResult::DownloadProgress(
                             id,
                             serde_json::json!({
-                                "loaded": loaded,
-                                "total": total,
-                                "percent": percent
+                                "loaded": p.loaded,
+                                "total": p.total,
+                                "percent": percent,
+                                "speed": p.speed,
+                                "resumed": p.resumed
                             }),
                         ));
                     };
                     let val = match execute_download_with_candidates(
                         &candidate_urls,
+                        &url,
                         &dest_path,
                         &fetch_opts,
                         overwrite,
+                        resume,
                         max_bytes,
                         effective_timeout,
                         &cancel_flags,
@@ -418,6 +444,7 @@ pub(super) fn register_async_bindings<'js>(
                                 status = r.status,
                                 bytes = r.bytes,
                                 cached = r.cached,
+                                resumed = r.resumed,
                                 "async download completed"
                             );
                             serde_json::json!({
@@ -427,7 +454,8 @@ pub(super) fn register_async_bindings<'js>(
                                 "path": r.path,
                                 "bytes": r.bytes,
                                 "contentType": r.content_type,
-                                "cached": r.cached
+                                "cached": r.cached,
+                                "resumed": r.resumed
                             })
                         }
                         Err(e) => {
@@ -444,13 +472,16 @@ pub(super) fn register_async_bindings<'js>(
                                 "bytes": 0,
                                 "contentType": "",
                                 "cached": false,
+                                "resumed": false,
                                 "error": e
                             })
                         }
                     };
+                    drop(dl_guard);
                     let _ = tx_w.send(AsyncTaskResult::Download(id, val));
                 });
             if spawned.is_err() {
+                da_downloads.fetch_sub(1, Ordering::AcqRel);
                 let mut p = da_pending.borrow_mut();
                 *p = p.saturating_sub(1);
                 return -1.0;

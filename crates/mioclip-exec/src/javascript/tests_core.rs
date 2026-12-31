@@ -2029,11 +2029,8 @@ fn js_download_segmented_range_progress_and_download_all_mirror() {
     ));
 
     let res = crate::host_bridge::with_host_action_bridge(bridge, || {
-        crate::javascript::download::TEST_MIN_SEGMENT_BYTES_OVERRIDE
-            .store(16 * 1024, Ordering::Relaxed);
-        let r = run(&code, None, None, &inv);
-        crate::javascript::download::TEST_MIN_SEGMENT_BYTES_OVERRIDE.store(0, Ordering::Relaxed);
-        r.unwrap().unwrap()
+        let _seg = crate::javascript::download::override_min_segment_bytes(16 * 1024);
+        run(&code, None, None, &inv).unwrap().unwrap()
     });
     let _ = srv.join();
 
