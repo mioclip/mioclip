@@ -127,9 +127,9 @@ npx skills add mioclip/mioclip-extensions
 npx skills add mioclip/mioclip-rules
 ```
 
-也可以直接将 `SKILL.md` 原始链接喂给 AI 助手：
-- **扩展开发 Skill**：`https://raw.githubusercontent.com/mioclip/mioclip-extensions/main/skills/mioclip-extension-developer/SKILL.md`
-- **规则订阅 Skill**：`https://raw.githubusercontent.com/mioclip/mioclip-rules/main/skills/mioclip-rules-developer/SKILL.md`
+两个 Skill 均采用渐进式披露结构（`SKILL.md` + `references/`），请优先使用 `npx skills add` 安装完整目录（不要只复制单个 `SKILL.md`）。若在无终端的网页端使用，请下载或上传整个目录：
+- **扩展开发 Skill**：[`skills/mioclip-extension-developer/`](https://github.com/mioclip/mioclip-extensions/tree/main/skills/mioclip-extension-developer)
+- **规则订阅 Skill**：[`skills/mioclip-rules-developer/`](https://github.com/mioclip/mioclip-rules/tree/main/skills/mioclip-rules-developer)
 
 ### 2. 开发扩展
 

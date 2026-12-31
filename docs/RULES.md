@@ -63,7 +63,7 @@ MioClip 的核心原则是 **「绝不打扰」**。但在不同桌面软件与�
 - **官方规则仓库**：[mioclip/mioclip-rules](https://github.com/mioclip/mioclip-rules)（内置离线初始副本 [`seed_official.json`](../crates/mioclip-runtime/src/subscriptions/seed_official.json)，并在后台自动通过 ETag 与镜像故障转移保持最新）
 - **JSON Schema**：[`mioclip.rules.v1.schema.json`](https://github.com/mioclip/mioclip-rules/blob/main/schema/mioclip.rules.v1.schema.json)
 - **官网制作指南**：[mioclip.github.io/zh/dev/rules](https://mioclip.github.io/zh/dev/rules)
-- **AI 规则开发 Skill**：[`mioclip-rules/skills/mioclip-rules-developer/SKILL.md`](https://github.com/mioclip/mioclip-rules/blob/main/skills/mioclip-rules-developer/SKILL.md)
+- **AI 规则开发 Skill**：运行 `npx skills add mioclip/mioclip-rules` 安装完整 Skill 目录（渐进式披露：`SKILL.md` + `references/`），或浏览 [`mioclip-rules/skills/mioclip-rules-developer/`](https://github.com/mioclip/mioclip-rules/tree/main/skills/mioclip-rules-developer)
 
 ### 4.1 优先级覆盖模型
 1. **用户手动规则永远最高优先**：用户在本地「规则管理 → 应用规则 / 网址规则」中添加的条目，始终覆盖一切订阅规则（例如用户手动将 `winword.exe` 设为「完全静默」，立即覆盖订阅中的 Word 适配）。

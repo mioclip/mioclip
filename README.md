@@ -127,9 +127,9 @@ npx skills add mioclip/mioclip-extensions
 npx skills add mioclip/mioclip-rules
 ```
 
-Or reference the raw `SKILL.md` URLs directly in your AI tool:
-- **Extensions Skill**: `https://raw.githubusercontent.com/mioclip/mioclip-extensions/main/skills/mioclip-extension-developer/SKILL.md`
-- **Rules Skill**: `https://raw.githubusercontent.com/mioclip/mioclip-rules/main/skills/mioclip-rules-developer/SKILL.md`
+Both skills use progressive disclosure (`SKILL.md` + `references/`), so install the full skill directory via `npx skills add` rather than pasting `SKILL.md` alone. For web chats without CLI access, download the folder directly:
+- **Extensions Skill**: [`skills/mioclip-extension-developer/`](https://github.com/mioclip/mioclip-extensions/tree/main/skills/mioclip-extension-developer)
+- **Rules Skill**: [`skills/mioclip-rules-developer/`](https://github.com/mioclip/mioclip-rules/tree/main/skills/mioclip-rules-developer)
 
 ### 2. Develop Extensions
 
