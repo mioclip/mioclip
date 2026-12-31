@@ -13,8 +13,20 @@ body:
     id: app_name
     attributes:
       label: "软件名称与进程名 / App Name & Process"
-      description: "进程名可在任务管理器「详细信息」中查看 / Check the process name in Task Manager → Details"
-      placeholder: "例如 / e.g. WeChat (WeChat.exe) / Typora (Typora.exe)"
+      description: "Windows 可在任务管理器「详细信息」查看进程名；macOS 可填应用名或 Bundle ID（如 com.tencent.xinWeChat）；Linux 可填进程名 / Windows: check Task Manager → Details; macOS: app name or Bundle ID; Linux: process name"
+      placeholder: "例如 / e.g. WeChat (WeChat.exe / com.tencent.xinWeChat) / Typora"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: "操作系统 / Operating System"
+      options:
+        - "Windows"
+        - "macOS"
+        - "Linux (X11)"
+        - "Linux (Wayland)"
     validations:
       required: true
 
@@ -36,7 +48,7 @@ body:
     id: mioclip_version
     attributes:
       label: "MioClip 版本 / MioClip Version"
-      placeholder: "例如 / e.g. v0.2.0"
+      placeholder: "例如 / e.g. v0.8.0"
     validations:
       required: true
 
