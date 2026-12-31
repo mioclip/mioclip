@@ -832,6 +832,8 @@ fn max_added_text_bytes(patch: &NodePropsPatch) -> usize {
         .as_deref()
         .map_or(0, str::len)
         .saturating_add(patch.append_text.as_deref().map_or(0, str::len))
+        .saturating_add(patch.original.as_deref().map_or(0, str::len))
+        .saturating_add(patch.modified.as_deref().map_or(0, str::len))
         .saturating_add(patch.title.as_deref().map_or(0, str::len))
         .saturating_add(pf_len(&patch.status))
         .saturating_add(pf_len(&patch.subtitle))

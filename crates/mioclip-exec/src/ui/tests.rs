@@ -1965,3 +1965,78 @@ fn slider_sanitizes_registers_form_value_and_patches() {
         other => panic!("expected slider, got {other:?}"),
     }
 }
+
+#[test]
+fn diff_node_parses_sanitizes_and_patches_live() {
+    let raw = serde_json::json!({
+        "title": "Diff Card",
+        "blocks": [
+            {
+                "type": "diff",
+                "id": "d1",
+                "original": "hello old world",
+                "modified": "hello new",
+                "mode": "SPLIT",
+                "originalLabel": "Before",
+                "modifiedLabel": "After",
+                "showModeSwitch": true
+            }
+        ]
+    })
+    .to_string();
+    let doc = parse_ui_doc_json(&raw).expect("diff doc parses");
+    let mut session = UiSession::new(WindowId(1), doc).unwrap();
+    let (eid, _) = session
+        .executions
+        .begin_execution(ViewId(1), 1, Some("diff".into()));
+
+    let key = session.view_by_id(ViewId(1)).unwrap().model.id_to_key["d1"];
+    match &session.view_by_id(ViewId(1)).unwrap().model.nodes[&key] {
+        UiNode::Diff {
+            original,
+            modified,
+            mode,
+            original_label,
+            modified_label,
+            show_mode_switch,
+            ..
+        } => {
+            assert_eq!(original, "hello old world");
+            assert_eq!(modified, "hello new");
+            assert_eq!(mode.as_deref(), Some("split"));
+            assert_eq!(original_label.as_deref(), Some("Before"));
+            assert_eq!(modified_label.as_deref(), Some("After"));
+            assert!(*show_mode_switch);
+        }
+        other => panic!("expected diff node, got {other:?}"),
+    }
+
+    let upd = UiUpdate::single_op(UiOp::PatchNode {
+        id: "d1".into(),
+        patch: Box::new(NodePropsPatch {
+            append_text: Some(" world!".into()),
+            mode: PatchField::Set("inline".into()),
+            ..Default::default()
+        }),
+    });
+    assert!(matches!(
+        session.apply_envelope(UiEnvelope {
+            window_id: WindowId(1),
+            view_id: ViewId(1),
+            generation: 1,
+            execution_id: eid,
+            sequence: 1,
+            update: upd,
+            single_entry_ignore_missing: false,
+        }),
+        EnvelopeOutcome::Applied { .. }
+    ));
+
+    match &session.view_by_id(ViewId(1)).unwrap().model.nodes[&key] {
+        UiNode::Diff { modified, mode, .. } => {
+            assert_eq!(modified, "hello new world!");
+            assert_eq!(mode.as_deref(), Some("inline"));
+        }
+        other => panic!("expected diff node, got {other:?}"),
+    }
+}

@@ -462,6 +462,7 @@ pub(super) fn build_bootstrap_code(
 }})();
 
 // MioClip & PopClip runtime objects
+var __mioclip_diff_active = false;
 globalThis.mioclip = {{
     input: {input_json},
     context: {context_json},
@@ -530,7 +531,91 @@ globalThis.mioclip = {{
     }},
     showUI: function(doc) {{
         if (!doc || typeof doc !== "object") return false;
+        __mioclip_diff_active = false;
         return !!__mioclip_native_show_ui(JSON.stringify(doc));
+    }},
+    showDiff: function(original, modified, opts) {{
+        var o = (opts && typeof opts === "object") ? opts : {{}};
+        var origStr = original == null
+            ? String((globalThis.mioclip.input && globalThis.mioclip.input.text) || "")
+            : String(original);
+        var modStr = String(modified == null ? "" : modified);
+        var rawMode = String(o.mode || "inline").toLowerCase();
+        var mode = (rawMode === "split" || rawMode === "result") ? rawMode : "inline";
+        if (__mioclip_diff_active && !o.reset) {{
+            return !!globalThis.mioclip.patchUI([
+                {{ op: "patchNode", id: "__mioclip_diff_node", patch: {{ original: origStr, modified: modStr }} }},
+                {{ op: "setMeta", copyText: modStr }},
+                {{ op: "setState", value: {{ original: origStr, modified: modStr }}, merge: true }}
+            ], {{ mode: "atomic" }});
+        }}
+        var isEn = String((globalThis.mioclip.context && globalThis.mioclip.context.language) || "").toLowerCase().indexOf("en") === 0;
+        var winDefaults = {{
+            movable: true,
+            resizable: true,
+            closeOnBlur: true,
+            minWidth: 380,
+            minHeight: 220,
+            showCopy: false,
+            showPin: true,
+            showSettings: false
+        }};
+        var winOpts = (o.window && typeof o.window === "object")
+            ? Object.assign({{}}, winDefaults, o.window)
+            : winDefaults;
+        var footerChildren = [
+            {{ type: "spacer" }},
+            {{
+                type: "button",
+                id: "__mioclip_diff_copy",
+                icon: "copy",
+                label: isEn ? "Copy Result" : "复制结果",
+                variant: "secondary",
+                copy: "{{{{state.modified}}}}"
+            }}
+        ];
+        if (o.pastable !== false && !!(globalThis.mioclip.context && globalThis.mioclip.context.canPaste)) {{
+            footerChildren.push({{
+                type: "button",
+                id: "__mioclip_diff_paste",
+                icon: "clipboard",
+                label: isEn ? "Paste" : "粘贴替换",
+                variant: "primary",
+                paste: "{{{{state.modified}}}}",
+                close: true
+            }});
+        }}
+        var diffNode = {{
+            type: "diff",
+            id: "__mioclip_diff_node",
+            original: origStr,
+            modified: modStr,
+            mode: mode,
+            showModeSwitch: o.showModeSwitch !== false,
+            mono: !!o.mono,
+            style: {{ flex: 1 }}
+        }};
+        if (o.originalLabel != null) diffNode.originalLabel = String(o.originalLabel);
+        if (o.modifiedLabel != null) diffNode.modifiedLabel = String(o.modifiedLabel);
+        var doc = {{
+            title: o.title ? String(o.title) : (isEn ? "Diff" : "差异对比"),
+            icon: o.icon ? String(o.icon) : "git-branch",
+            width: typeof o.width === "number" ? o.width : (mode === "split" ? 680 : 560),
+            maxHeight: typeof o.maxHeight === "number" ? o.maxHeight : 540,
+            copyText: modStr,
+            window: winOpts,
+            state: {{ original: origStr, modified: modStr }},
+            blocks: [diffNode],
+            footer: {{
+                type: "row",
+                gap: "xs",
+                align: "center",
+                children: footerChildren
+            }}
+        }};
+        var ok = !!__mioclip_native_show_ui(JSON.stringify(doc));
+        if (ok) __mioclip_diff_active = true;
+        return ok;
     }},
     patchUI: function(idOrOps, patchOrOpts) {{
         if (Array.isArray(idOrOps)) {{
@@ -608,7 +693,8 @@ globalThis.mioclip = {{
         combobox: function(id, value, options, opts) {{ return Object.assign({{ type: "select", id: String(id), value: String(value == null ? "" : value), options: options || [], searchable: true }}, opts || {{}}); }},
         toggle: function(id, checked, opts) {{ return Object.assign({{ type: "toggle", id: String(id), checked: !!checked }}, opts || {{}}); }},
         slider: function(id, value, opts) {{ return Object.assign({{ type: "slider", id: String(id), value: Number(value) || 0 }}, opts || {{}}); }},
-        input: function(id, value, opts) {{ return Object.assign({{ type: "input", id: String(id), value: String(value == null ? "" : value) }}, opts || {{}}); }}
+        input: function(id, value, opts) {{ return Object.assign({{ type: "input", id: String(id), value: String(value == null ? "" : value) }}, opts || {{}}); }},
+        diff: function(original, modified, opts) {{ return Object.assign({{ type: "diff", original: String(original == null ? "" : original), modified: String(modified == null ? "" : modified) }}, opts || {{}}); }}
     }},
     fetchAll: function(reqs, onEach) {{
         var raw = __mioclip_native_fetch_all(JSON.stringify(reqs || []), function(idx, itemRaw) {{
@@ -1266,6 +1352,7 @@ globalThis.popclip = {{
     showImage: globalThis.mioclip.showImage,
     notify: globalThis.mioclip.notify,
     showUI: globalThis.mioclip.showUI,
+    showDiff: globalThis.mioclip.showDiff,
     patchUI: globalThis.mioclip.patchUI,
     setUIState: globalThis.mioclip.setUIState,
     toast: globalThis.mioclip.toast,

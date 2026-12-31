@@ -640,6 +640,25 @@ pub enum UiNode {
         #[serde(default)]
         text: String,
     },
+    #[serde(rename_all = "camelCase")]
+    Diff {
+        #[serde(flatten)]
+        common: NodeCommon,
+        #[serde(default)]
+        original: String,
+        #[serde(default)]
+        modified: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        original_label: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        modified_label: Option<String>,
+        #[serde(default)]
+        show_mode_switch: bool,
+        #[serde(default)]
+        mono: bool,
+    },
     Icon {
         #[serde(flatten)]
         common: NodeCommon,
@@ -865,6 +884,7 @@ impl UiNode {
             | Self::ListItem { common, .. }
             | Self::Text { common, .. }
             | Self::Markdown { common, .. }
+            | Self::Diff { common, .. }
             | Self::Icon { common, .. }
             | Self::Image { common, .. }
             | Self::Progress { common, .. }
@@ -891,6 +911,7 @@ impl UiNode {
             | Self::ListItem { common, .. }
             | Self::Text { common, .. }
             | Self::Markdown { common, .. }
+            | Self::Diff { common, .. }
             | Self::Icon { common, .. }
             | Self::Image { common, .. }
             | Self::Progress { common, .. }
@@ -952,6 +973,7 @@ impl UiNode {
             Self::ListItem { .. } => "listItem",
             Self::Text { .. } => "text",
             Self::Markdown { .. } => "markdown",
+            Self::Diff { .. } => "diff",
             Self::Icon { .. } => "icon",
             Self::Image { .. } => "image",
             Self::Progress { .. } => "progress",
@@ -971,6 +993,9 @@ impl UiNode {
     pub fn text_byte_len(&self) -> usize {
         let base = match self {
             Self::Text { text, .. } | Self::Markdown { text, .. } => text.len(),
+            Self::Diff {
+                original, modified, ..
+            } => original.len() + modified.len(),
             Self::Group { title, status, .. } => {
                 title.len() + status.as_deref().map_or(0, str::len)
             }

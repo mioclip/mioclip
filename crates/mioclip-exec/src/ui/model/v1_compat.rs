@@ -199,6 +199,35 @@ fn v1_patch_node_recursive(node: &mut UiNode, target_id: &str, patch: &UiNodePat
                 }
                 return hit;
             }
+            UiNode::Diff {
+                original,
+                modified,
+                mode,
+                ..
+            } => {
+                let mut hit = patch.hidden.is_some() || patch.style.is_some();
+                if let Some(o) = &patch.original {
+                    *original = o.clone();
+                    hit = true;
+                }
+                if let Some(m) = &patch.modified {
+                    *modified = m.clone();
+                    hit = true;
+                } else if patch.append_text.is_some() {
+                    v1_apply_text_patch(modified, patch);
+                    hit = true;
+                }
+                if let Some(m) = &patch.mode {
+                    *mode = match m.trim().to_ascii_lowercase().as_str() {
+                        "inline" => Some("inline".to_owned()),
+                        "split" => Some("split".to_owned()),
+                        "result" => Some("result".to_owned()),
+                        _ => None,
+                    };
+                    hit = true;
+                }
+                return hit;
+            }
             UiNode::Progress { value, label, .. } => {
                 let mut hit = patch.hidden.is_some() || patch.style.is_some();
                 if let Some(v) = &patch.value

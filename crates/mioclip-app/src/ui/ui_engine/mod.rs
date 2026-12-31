@@ -6,6 +6,7 @@
 
 mod containers;
 mod controls;
+mod diff;
 mod display;
 mod interaction;
 mod store;
@@ -175,6 +176,7 @@ pub(crate) fn render_node_by_key(
         | UiNode::Scroll { .. }
         | UiNode::Group { .. }
         | UiNode::Tabs { .. } => containers::render_container_node(key, &node, ctx, in_row),
+        UiNode::Diff { .. } => diff::render_diff_node(key, &node, ctx, in_row),
         UiNode::ListItem { .. }
         | UiNode::Text { .. }
         | UiNode::Markdown { .. }

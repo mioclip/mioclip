@@ -1578,3 +1578,44 @@ try {
             .is_some_and(|m| m.contains("unavailable"))
     );
 }
+
+#[test]
+fn show_diff_emits_initial_replace_and_streams_patches() {
+    let opts = HashMap::new();
+    let inv = test_inv("old text", "old text", &opts);
+    let script = r#"
+mioclip.showDiff("old text", "new", { mode: "split", title: "Rewrite" });
+mioclip.showDiff("old text", "new text!", { mode: "split", title: "Rewrite" });
+return "ok";
+"#;
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen_cb = std::sync::Arc::clone(&seen);
+    let live = crate::with_live_ui(
+        std::sync::Arc::new(move |u, _ign| seen_cb.lock().unwrap().push(u)),
+        || run_outcome(&ScriptSource::Inline(script.into()), None, None, &inv).unwrap(),
+    );
+    assert!(live.show_ui.is_none());
+    let evs = seen.lock().unwrap();
+    assert_eq!(evs.len(), 2, "expected Replace + atomic Patch batch");
+    match &evs[0] {
+        crate::ui::UiUpdate::Replace { doc } => {
+            assert_eq!(doc.title.as_deref(), Some("Rewrite"));
+            assert_eq!(doc.width, Some(680.0));
+            match &doc.blocks[0] {
+                crate::ui::UiNode::Diff {
+                    original,
+                    modified,
+                    mode,
+                    ..
+                } => {
+                    assert_eq!(original, "old text");
+                    assert_eq!(modified, "new");
+                    assert_eq!(mode.as_deref(), Some("split"));
+                }
+                other => panic!("expected UiNode::Diff, got {other:?}"),
+            }
+        }
+        other => panic!("expected Replace, got {other:?}"),
+    }
+    assert!(matches!(evs[1], crate::ui::UiUpdate::Batch { .. }));
+}

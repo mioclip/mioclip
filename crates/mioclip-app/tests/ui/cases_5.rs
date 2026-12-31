@@ -1467,3 +1467,120 @@ fn ui_engine_reactive_style_and_image_src_patch() -> Result<(), String> {
     );
     Ok(())
 }
+
+#[test]
+fn card_diff_node_switches_modes_and_streams_updates() -> Result<(), String> {
+    use mioclip_app::ui::action_bar::{BarPlace, ResultBubbleState, result_bubble_with_session};
+    use mioclip_app::ui::ui_engine::{UiCallbacks, UiSessionHandle};
+    use mioclip_exec::ui::{
+        ExecutionId, NodePropsPatch, UiDoc, UiEnvelope, UiOp, UiUpdate, ViewId, WindowId,
+    };
+    use nsh_base::button;
+    use nsh_core::prelude::*;
+
+    let doc = serde_json::from_value::<UiDoc>(serde_json::json!({
+        "title": "差异对比",
+        "width": 560,
+        "maxHeight": 480,
+        "blocks": [
+            {
+                "type": "diff",
+                "id": "d1",
+                "original": "我昨天去吃了一顿好吃的晚饭。",
+                "modified": "我昨天吃了一顿美味的晚饭。",
+                "mode": "inline",
+                "showModeSwitch": true,
+                "style": { "flex": 1 }
+            }
+        ]
+    }))
+    .unwrap()
+    .sanitize()
+    .unwrap();
+
+    let fid = register_test_fixture(move || {
+        let sess = UiSessionHandle::new(WindowId(991), doc.clone());
+        let sess_patch = sess.clone();
+        let state = ResultBubbleState {
+            x: 80.0,
+            y: 80.0,
+            rev: 1,
+            place: BarPlace::Below,
+            text: "modified".into(),
+            ok: true,
+            pastable: false,
+            large: false,
+            preview: true,
+            image_svg: None,
+            image_data_uri: None,
+            image_file_path: None,
+            image_size: None,
+            bubble_id: 991,
+            window: doc.window.clone(),
+            ui_doc: Some(doc.clone()),
+            work_area: Some([0.0, 0.0, 1920.0, 1080.0]),
+        };
+        view()
+            .p(px(16.0))
+            .w(px(640.0))
+            .h(px(560.0))
+            .gap(px(8.0))
+            .child(
+                button()
+                    .test_id("btn-stream-diff")
+                    .child(text("stream"))
+                    .on_press(move || {
+                        sess_patch.apply_envelope(UiEnvelope {
+                            window_id: WindowId(991),
+                            view_id: ViewId(1),
+                            generation: 1,
+                            execution_id: ExecutionId(1),
+                            sequence: 1,
+                            update: UiUpdate::single_op(UiOp::PatchNode {
+                                id: "d1".into(),
+                                patch: Box::new(NodePropsPatch {
+                                    modified: Some("我昨天吃了一顿超级美味的晚饭。".into()),
+                                    ..Default::default()
+                                }),
+                            }),
+                            single_entry_ignore_missing: false,
+                        });
+                    }),
+            )
+            .child(result_bubble_with_session(
+                state,
+                Some(sess),
+                Some(UiCallbacks::default()),
+                |_| {},
+                |_| {},
+                |_| {},
+                || {},
+                None,
+            ))
+            .into_element()
+    });
+
+    let cfg = EngineConfig {
+        viewport: Size::new(Points(640.0), Points(560.0)),
+        ..EngineConfig::new(windowed_root_with::<TestHost>(move || TestHostProps {
+            id: fid,
+        }))
+    };
+    let mut app = Headless::start(cfg).expect("start diff node ui test");
+    app.wait_for("id:card-diff-d1")?;
+    app.wait_for("行内")?;
+    app.wait_for("左右")?;
+    app.wait_for("结果")?;
+
+    // Switch to Split view and verify both Original & Modified column headers appear.
+    app.press("label:左右")?;
+    app.wait_for("原文")?;
+    app.wait_for("修改后")?;
+
+    // Switch to Result view and verify live patchNode updates cleanly.
+    app.press("label:结果")?;
+    app.wait_for("我昨天吃了一顿美味的晚饭。")?;
+    app.press("id:btn-stream-diff")?;
+    app.wait_for("我昨天吃了一顿超级美味的晚饭。")?;
+    Ok(())
+}

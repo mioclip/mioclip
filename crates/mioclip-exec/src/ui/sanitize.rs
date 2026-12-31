@@ -451,6 +451,30 @@ pub(crate) fn sanitize_node(
         UiNode::Text { text, .. } | UiNode::Markdown { text, .. } => {
             clamp_text(text);
         }
+        UiNode::Diff {
+            original,
+            modified,
+            mode,
+            original_label,
+            modified_label,
+            ..
+        } => {
+            clamp_text(original);
+            clamp_text(modified);
+            *mode = mode
+                .as_deref()
+                .and_then(|m| match m.trim().to_ascii_lowercase().as_str() {
+                    "inline" => Some("inline".to_owned()),
+                    "split" => Some("split".to_owned()),
+                    "result" => Some("result".to_owned()),
+                    _ => None,
+                });
+            for lbl in [original_label, modified_label] {
+                if let Some(s) = lbl.as_mut() {
+                    *s = s.chars().take(64).collect();
+                }
+            }
+        }
         UiNode::Icon { size, .. } => {
             *size = size.filter(|x| x.is_finite()).map(|x| x.clamp(10.0, 64.0));
         }

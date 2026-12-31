@@ -204,6 +204,12 @@ pub struct NodePropsPatch {
     pub text: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub append_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modified: Option<String>,
+    #[serde(default, skip_serializing_if = "PatchField::is_absent")]
+    pub mode: PatchField<String>,
     #[serde(default, skip_serializing_if = "PatchField::is_absent")]
     pub label: PatchField<String>,
     #[serde(default, skip_serializing_if = "PatchField::is_absent")]
@@ -256,6 +262,9 @@ impl NodePropsPatch {
             && self.collapsed.is_none()
             && self.text.is_none()
             && self.append_text.is_none()
+            && self.original.is_none()
+            && self.modified.is_none()
+            && self.mode.is_absent()
             && self.label.is_absent()
             && self.variant.is_absent()
             && self.disabled.is_none()
@@ -285,6 +294,9 @@ impl NodePropsPatch {
             collapsed: p.collapsed,
             text: p.text.clone(),
             append_text: p.append_text.clone(),
+            original: p.original.clone(),
+            modified: p.modified.clone(),
+            mode: opt_to_pf(&p.mode),
             label: opt_to_pf(&p.label),
             variant: opt_to_pf(&p.variant),
             disabled: p.disabled,
@@ -334,6 +346,12 @@ pub struct UiNodePatch {
     pub text: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub append_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modified: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

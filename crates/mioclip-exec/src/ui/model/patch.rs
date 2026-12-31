@@ -194,6 +194,41 @@ impl UiModel {
                     text.push_str(&add);
                 }
             }
+            UiNode::Diff {
+                original,
+                modified,
+                mode,
+                ..
+            } => {
+                if let Some(mut o) = patch.original {
+                    clamp_text(&mut o);
+                    *original = o;
+                }
+                if let Some(mut m) = patch.modified {
+                    clamp_text(&mut m);
+                    *modified = m;
+                } else if let Some(add) = patch.append_text {
+                    let combined_chars = modified.chars().count() + add.chars().count();
+                    if combined_chars > MAX_TEXT_CHARS {
+                        return Err(UiTxError::BudgetExceeded(format!(
+                            "node `{id}` modified text exceeds MAX_TEXT_CHARS ({MAX_TEXT_CHARS})"
+                        )));
+                    }
+                    modified.push_str(&add);
+                }
+                match patch.mode {
+                    PatchField::Absent => {}
+                    PatchField::Clear => *mode = None,
+                    PatchField::Set(m) => {
+                        *mode = match m.trim().to_ascii_lowercase().as_str() {
+                            "inline" => Some("inline".to_owned()),
+                            "split" => Some("split".to_owned()),
+                            "result" => Some("result".to_owned()),
+                            _ => None,
+                        };
+                    }
+                }
+            }
             UiNode::Progress {
                 value, label, tone, ..
             } => {
