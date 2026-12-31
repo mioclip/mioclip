@@ -60,7 +60,7 @@ MioClip 在启动时会自动扫描并加载用户扩展目录：
 | `description` | `string \| i18n` | 否 | 扩展的功能描述，在设置页信息弹窗中展示 |
 | `icon` | `string` | 否 | 扩展图标。支持 `labeled:<icon>`、`appicon:<path>`（动作条/工具条/UI 卡片）、`iconify:<prefix>:<name>`、内联 `<svg>`（≤ 4 KiB、≤ 128 图元）、125 个内置 Lucide 图标或纯文字（`text` / `text:译`） |
 | `version` | `string \| number` | 否 | 扩展版本号（如 `1.0.2`） |
-| `mioclip version` | `string` | 否 | 最低 MioClip 主程序版本要求（如 `"0.8.0"`）；低于该版本时触发升级提示 |
+| `mioclip version` | `string` | 否 | 最低 MioClip 主程序版本要求（如 `"0.8.0"`、`"0.9.0"`）；低于该版本时触发升级提示 |
 | `author` | `string \| object` | 否 | 作者署名（如 `{ name, url }`），用于扩展商店展示 |
 | `platforms` | `list<string>` | 否 | 支持的操作系统平台限制（`windows` / `macos` / `linux`）。未声明则默认全平台激活 |
 | `entitlements` | `list<string>` | 否 | 声明所需权限（如 `[clipboard]`，配合 `events: [clipboard.change]`） |
@@ -190,19 +190,20 @@ MioClip 内置极速轻量 QuickJS 引擎，亚毫秒级冷启动，支持现代
 | `mioclip.dialog` | `object` | **异步 Promise** 原生文件/文件夹对话框（单飞锁、暂停脚本超时至 30 分钟、`populate`/`populateCommand` 中禁用）：`openFile(opts?)`、`openFolder(opts?)`、`saveFile(opts?)` |
 | `mioclip.pressKey(combo)` | `function(combo: string)` | 模拟硬件按键（如 `mioclip.pressKey("ctrl c")`） |
 | `mioclip.showText(text, opts?)` | `function(text: string, opts?)` | 弹出结果气泡（自动支持 Markdown、滚动；`opts` 支持 `style: "large"`, `preview`, `window: { movable?, resizable?, closeOnBlur?, alwaysOnTop?, rememberPosition?, showCopy?, showPin?, showSettings? }`） |
+| `mioclip.showDiff(original, modified, opts?)` | `function(original: string, modified: string, opts?)` | **v0.9.0+** 弹出原生 Diff 差异对比气泡（支持行内 / 分栏 / 结果视图切换、流式 `patchUI` 更新、复制结果与粘贴替换）；省略 `opts.mode` 时自动继承用户本次运行期上次选择的行内/分栏视图（`opts` 支持 `title?`, `icon?`, `mode?`, `originalLabel?`, `modifiedLabel?`, `showModeSwitch?`, `mono?`, `pastable?`, `width?`, `maxHeight?`, `reset?`, `window?`） |
 | `mioclip.showImage(src, opts?)` | `function(src: string, opts?)` | 展示安全校验后的 SVG、data URI、本地路径或远程 `https://` 图片（同样支持 `opts.window`） |
 | `mioclip.showSettings()` | `function()` | 打开当前扩展的设置弹窗 |
-| `mioclip.showUI(doc)` | `function(doc: UiDoc)` | 弹出声明式原生 UI 弹窗（**20 个原语**含 `slider`、`progress` 与 `menu`、`contextMenu`、`on.fileDrop`、文档级 `on.paste`、`UiDoc.help`、`shortcuts`、`hidden` 三态、`window.resizable`/`positionMode`/`lockPositionMode`），详见 [UI 扩展专题 RESULT_CARDS.md](./RESULT_CARDS.md) |
+| `mioclip.showUI(doc)` | `function(doc: UiDoc)` | 弹出声明式原生 UI 弹窗（**21 个原语**含 `diff`、`slider`、`progress` 与 `menu`、`contextMenu`、`on.fileDrop`、文档级 `on.paste`、`UiDoc.help`、`shortcuts`、`hidden` 三态、`window.resizable`/`positionMode`/`lockPositionMode`），详见 [UI 扩展专题 RESULT_CARDS.md](./RESULT_CARDS.md) |
 | `mioclip.patchUI(idOrOps, patchOrOpts?)` | `function(id, patch) \| function(ops[], opts?)` | 按 `id` 原地局部刷新或提交原子批量事务（16 种 `UiOp`，默认 `mode: "atomic"`，可选 `"bestEffort"`） |
 | `mioclip.setUIState(value, opts?)` | `function(value, { merge?: boolean })` | 更新当前视图根 `state`（默认浅合并，`null` 视为空对象 `{}`，上限 `256 KiB`） |
-| `mioclip.toast(msg, tone?, durationMs?)` | `function(msg, tone?, ms?)` | 弹出原生非阻塞轻提示（`success`/`warning`/`error`/默认深色胶囊，`800..=10000ms`） |
+| `mioclip.toast(msg, tone?, durationMs?)` | `function(msg, tone?, ms?)` | 弹出原生非阻塞轻提示（`success`/`warning`/`error`/`loading`/默认深色胶囊，`800..=10000ms`；**v0.9.0+** 无打开窗口时独立 `toast(msg, "loading")` 自动复用原生悬浮状态胶囊动画） |
 | `mioclip.pushUI(doc)` / `mioclip.popUI(doc?)` | `function(doc) / function(doc?)` | 压入/弹出 `ViewStack` 子页面（上限 4 层）；`popUI(doc)` 弹栈并替换新顶层文档 |
 | `mioclip.closeUI()` | `function()` | 关闭当前 UI 弹窗 |
 | `mioclip.notifyUI(payload)` | `function(payload): boolean` | 向该扩展所有已打开的独立/置顶窗口投递 `hostNotify` 事件（常用于后台事件 VM 实时刷新界面） |
 | `mioclip.fetchAll(reqs, onEach?)` | `function(reqs[], onEach?)` | 并发发起最多 **16** 路 HTTP 请求（每路 `2 MiB` 上限），先到先回调 |
 | `mioclip.download(url, destPath, opts?)` | `function(url, path, opts?)` | 流式下载二进制文件到指定路径（仅 `http://`/`https://`，硬上限 `64 MiB`，原子落盘，支持 `overwrite: false` 缓存复用、`useMirror` 镜像回退、`threads` `1..=8`（默认 `4`，`>= 4 MiB` 自动 HTTP Range 多线程分片下载）与节流 `onProgress(loaded, total)`（`150ms`）） |
 | `mioclip.downloadAll(tasks, onEach?, opts?)` | `function(tasks[], onEach?, opts?)` | 并发批量下载多个文件（最多 32 个任务，`concurrency` 默认 `4`、范围 `1..=8`，完成即回调） |
-| `mioclip.ui` | `object` | 20 个声明式 UI 节点构造器：`row`、`col`、`canvas`、`scroll`、`group`、`tabs`、`listItem`、`text`、`markdown`、`icon`、`image`、`progress`、`divider`、`spacer`、`button`、`menu`、`select`、`combobox`（`select` 快捷构造器，默认 `searchable: true`，支持 `clearable`/`emptyText`/分组与关键词匹配）、`toggle`、`slider`（**v0.8.0+** 原生滑块）、`input` |
+| `mioclip.ui` | `object` | 21 个声明式 UI 节点构造器：`row`、`col`、`canvas`、`scroll`、`group`、`tabs`、`listItem`、`text`、`markdown`、`diff`（**v0.9.0+** 原生差异对比）、`icon`、`image`、`progress`、`divider`、`spacer`、`button`、`menu`、`select`、`combobox`（`select` 快捷构造器，默认 `searchable: true`，支持 `clearable`/`emptyText`/分组与关键词匹配）、`toggle`、`slider`（**v0.8.0+** 原生滑块）、`input` |
 | `mioclip.showSuccess(text?)` | `function(text?: string)` | 标记成功并展示可选提示文本 |
 | `mioclip.showFailure(text?)` | `function(text?: string)` | 中止动作并将失败原因返回/记录到日志 |
 | `mioclip.run(cmd, args?, opts?)` | `function` | 同步执行本地命令，返回 `{ stdout, stderr, code }` |

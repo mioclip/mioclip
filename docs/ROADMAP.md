@@ -1,11 +1,11 @@
 # mioclip 开发计划与进度
 
 > 状态口径：**已完成** = 代码合入 + 测试通过 + 发布或实机验证；**进行中/部分完成** = 核心代码已就绪但仍有明确缺口；**已规划** = 方向已确认，待逐项确认设计后实施。
-> 最后更新：2026-12-30（当前版本：`v0.8.0`）
+> 最后更新：2026-12-31（当前版本：`v0.9.0`）
 
 ---
 
-## 架构与里程碑总览（截至 v0.8.0）
+## 架构与里程碑总览（截至 v0.9.0）
 
 当前技术栈为纯 Rust（edition 2024，`resolver = "3"`）+ **NSH (`0.11.1`)** + **`resvg` (`0.51.0`)** + **`quickjs-jit`**，工作区采用 5-crate 单向分层：
 
@@ -19,13 +19,13 @@
 |---|---|---|
 | **选区引擎（Windows / Linux）** | ✅ 已完成 | Windows：Win32 `Edit`/`RichEdit`/WinForms/Delphi 直读 + MSAA 角色/密码检测（fail-closed）→ UIA（含 Chromium 冷启动唤醒重试）→ `ElementFromPoint` → OLE/Win32 剪贴板兜底；Linux：纯 Rust `zbus` AT-SPI2 监听（密码框严格拦截、真实可编辑态探测、GTK 4 懒加载树） |
 | **桌面界面、工具条与引导** | ✅ 已完成 | NSH 主窗口 + 动作条（支持竖向子菜单与防出屏）+ 独立 **Tools Bar**（独立尺寸、中键长按防游戏误触、热键、`tools_rules`）、独立剪贴板热键、简繁拼音搜索、交互式首次使用引导、UI 缩放、5 语言 i18n 与外置语言包 |
-| **声明式 UI 引擎与扩展生态** | ✅ 已完成 | 20 个原语（含 `slider` / `menu` / `progress` / 可搜索 `combobox`）、`contextMenu`、`on.fileDrop`、文档级 `on.paste`、原子 `patchUI(ops[])`、`ViewStack`、可缩放无边框窗口、`positionMode`、`settings ui: true`、`commands`（含 `defaultEnabled`）+ `populateCommand`、`provides`/`services` 跨扩展调用（`list`/`invoke`/`call`）、`legacyOptions`、`extension.installed`、常驻事件 VM + `notifyUI`、异步 `fetch`（含 `responseType: "base64"`）/`download`（镜像感知多线程 `64 MiB`，代理镜像自动退回单流）/`dialog`、原生 `wsConnect` WebSocket、`mioclip.audio`、`screen.captureRegion`/`ocr.recognize`、`image.{info, process, scanCodes}`、`text.{segment, pinyinFilter}`、`archive`/`crypto.hashFile`（`8 GiB` 单遍多算法）、`fs.{mkdir, rename, trash, readDir recursive}`、`context.{theme, homeDir, desktopDir, downloadsDir, tempDir}`、`storage.sync`/`secret`、`appicon:`（128×128 高清）/ `labeled:`、应用内商店与批量更新 |
-| **官方旗舰扩展（0.8.0）** | ✅ 已完成 | `ScanCode`（v1.0.0）、`FileHash`（v1.0.0）、`ClipboardHistory`（v1.2.0）、`QRCode`（v1.1.1）、`ScreenOCR`（v1.2.0）、`CopyEdit`（v1.0.0）、`Say`（v2.0.2）及 20+ 兼容 `provides` 的翻译/AI 扩展 |
+| **声明式 UI 引擎与扩展生态** | ✅ 已完成 | 21 个原语（含 `diff` / `slider` / `menu` / `progress` / 可搜索 `combobox`）、`mioclip.showDiff`、`contextMenu`、`on.fileDrop`、文档级 `on.paste`、自适应多行 `input`（`Enter` 提交）、独立 `toast("loading")` 胶囊、服务/命令流式 UI、原子 `patchUI(ops[])`、`ViewStack`、可缩放无边框窗口、`positionMode`、`settings ui: true`、`commands`（含 `defaultEnabled`）+ `populateCommand`、`provides`/`services` 跨扩展调用（`list`/`invoke`/`call`）、`legacyOptions`、`extension.installed`、常驻事件 VM + `notifyUI`、异步 `fetch`（含 `responseType: "base64"`）/`download`（镜像感知多线程 `64 MiB`，代理镜像自动退回单流）/`dialog`、原生 `wsConnect` WebSocket、`mioclip.audio`、`screen.captureRegion`/`ocr.recognize`、`image.{info, process, scanCodes}`、`text.{segment, pinyinFilter}`、`archive`/`crypto.hashFile`（`8 GiB` 单遍多算法）、`fs.{mkdir, rename, trash, readDir recursive}`、`context.{theme, homeDir, desktopDir, downloadsDir, tempDir}`、`storage.sync`/`secret`、`appicon:`（128×128 高清）/ `labeled:`、应用内商店与批量更新 |
+| **官方旗舰扩展（0.9.0）** | ✅ 已完成 | `TextDiff`（v1.0.0）、`CertDecoder`（v1.0.0）、`ImageToolkit`（v1.0.0）、`AIRewrite`（v2.2.1，含 Diff 对比预览与思考等级）、`MultiTranslate`（v1.1.1）、`ScreenOCR`（v2.0.2）、`ScanCode`（v1.0.0）、`FileHash`（v1.0.0）、`ClipboardHistory`（v1.2.0）及 140+ 官方扩展 |
 | **诊断日志与可观测性** | ✅ 已完成 | 有界 `5 MiB` 诊断日志查看器（异步写入、panic 崩溃日志、源筛选含 `ext:<id>`、防抖搜索、详细日志开关） |
 | **规则与订阅** | ✅ 已完成 | 应用/网址/工具条规则、600ms LRU 缓存、规则订阅管理（`.miocliprules` 文件关联） |
 | **安全与同步** | ✅ 已完成 | `secrets.json` 与 `secret_storage/` 系统加密（Windows DPAPI / macOS Keychain）、WebDAV / S3 云同步与备份 |
-| **分发与跨平台打包** | ✅ 已完成 | Windows 安装包 / 便携版 + macOS Apple Silicon (`arm64`) DMG、签名自更新、`.mioclipextz`/`.miocliprules` 文件关联与 `mioclip://` 协议 |
-| **Linux 桌面发行打包** | 🟡 规划中 | 核心代码已兼容 Linux，待真机验收与 `.AppImage` / `.deb` 自动化流水线 |
+| **分发与跨平台打包** | ✅ 已完成 | Windows 安装包 / 便携版（含 UAC 提权自更新）+ macOS Apple Silicon (`arm64`) DMG、Linux 便携打包测试工作流、签名自更新、`.mioclipextz`/`.miocliprules` 文件关联与 `mioclip://` 协议 |
+| **Linux 桌面支持与发行打包** | 🟡 进行中 | X11 / GTK 4 剪贴板监听、工具条触发、截图 OCR、AT-SPI2 捕获与便携打包工作流已完成，待真机回归并纳入正式 Release 产物 |
 
 ---
 

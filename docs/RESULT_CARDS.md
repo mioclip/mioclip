@@ -146,13 +146,14 @@ mioclip.showText("result", { preview: true, window: { movable: true } });
 | `group` | `ui.group(id, title, children \| opts, children?)` | `title`, `icon`, `collapsible`, `collapsed`, `status` (`ok`\|`loading`\|`error`), `on: { toggle? }`, `children` | 可折叠懒渲染分组区块 |
 | `tabs` | `ui.tabs(id, value, tabs, opts?)` | `value`, `variant` (`"underline"` 或默认分段式), `tabs: [{ id, label, icon?, disabled?, children }]`, `on: { change?, rightClick? }` | 本地 60fps 瞬切页签，支持通过 `tab.id` 局部 patch |
 
-### 4.2 展示元素（8 个）
+### 4.2 展示元素（9 个）
 
 | `type` | `mioclip.ui` 构造器 | 关键字段 | 说明 |
 | :--- | :--- | :--- | :--- |
 | `listItem` | `ui.listItem(title \| opts)` | `title`, `subtitle`, `icon`, `trailing`, `searchText`, `selected`, `disabled`, 简写动作, `on: { press?, rightClick? }` | Apple 风格列表行；`searchText` 供 `filterBy` 零 JS 匹配，`selected` 与键盘 `activeKey` 分离 |
 | `text` | `ui.text(text, opts?)` | `text`, `tone`, `size` (`xs`\|`sm`\|`md`\|`lg`\|`xl`), `weight`, `mono` | 轻量单/多行文本 |
 | `markdown` | `ui.markdown(text, opts?)` | `text` | NSH 原生 `text_view()` 渲染，支持可选中复制、流式闭合与点击打开链接 |
+| `diff` | `ui.diff(original, modified, opts?)` | `original`, `modified`, `mode?` (`"inline"`\|`"split"`\|`"result"`), `originalLabel`, `modifiedLabel`, `showModeSwitch`, `mono` | **v0.9.0+** 纯 Rust 中英文词/字级 Diff（超长文本自动回退行级），支持 `patchNode` `{ original, modified, appendText, mode }` 流式更新；省略 `mode` 时自动继承用户本次运行期上次选择的行内/分栏视图 |
 | `icon` | `ui.icon(name, opts?)` | `name`, `size` (`10..=64`), `tone` | 支持 125 个内置图标名、`iconify:<prefix>:<name>`、`appicon:<path>` 与内联 `<svg>` |
 | `image` | `ui.image(src, opts?)` | `src`, `width`/`height` (`16..=640`), `fit` (`contain`\|`cover`), `on: { press?, rightClick? }` | 支持内联 `<svg>`（≤ `128 KiB`）、data URI、本地路径（≤ `16 MiB`、≤ `4096×4096`）与异步 `https://`/回环远程图片（LRU 缓存） |
 | `progress` | `ui.progress(value?, opts?)` | `value` (`0..=1` 确定态；`null`/省略为不定态), `label`, `tone` | 确定/不定态进度条 |
@@ -168,7 +169,7 @@ mioclip.showText("result", { preview: true, window: { movable: true } });
 | `select` | `ui.select(id, value, options, opts?)` / `ui.combobox(...)` | `value`, `placeholder`, `variant` (`"ghost"` 或默认), `options` (≤ `256`，支持分组与关键词), `searchable`, `clearable`, `emptyText`, `disabled`, `on: { change?, rightClick? }` | 首次渲染将 `value` 注入 `values[id]`；支持 `patchUI(id, { options, value })`。**v0.7.0+** 新增 `searchable`/`clearable`/`emptyText` 及快捷构造器 `ui.combobox`（底层 `apple_combobox`） |
 | `toggle` | `ui.toggle(id, checked, opts?)` | `label`, `checked`, `variant` (`"pill"` 或默认开关), `disabled`, `on: { toggle?, change?, rightClick? }` | 首次渲染将 `checked` 注入 `values[id]` |
 | `slider` | `ui.slider(id, value, opts?)` | `min`, `max`, `step`, `value`, `label`, `unit`, `showValue`, `disabled`, `on: { change? }` | **v0.8.0+** 原生连续/步进滑块控件，首次渲染将 `value` 注入 `values[id]`，支持 `patchNode` 实时更新 |
-| `input` | `ui.input(id, value, opts?)` | `value`, `placeholder`, `variant` (`"ghost"` 或默认), `inputType` (`text`\|`password`\|`integer`\|`int`\|`number`\|`decimal`), `maxLength` (`1..=4000`), `multiline`, `rows` (`2..=12`), `disabled`, `readOnly`, `autoFocus`, `on: { change?, submit?, blur?, rightClick? }` | 默认单行过滤换行；`multiline: true` 为多行文本域；支持 `debounceMs` 防抖与 IME 保护 |
+| `input` | `ui.input(id, value, opts?)` | `value`, `placeholder`, `variant` (`"ghost"` 或默认), `inputType` (`text`\|`password`\|`integer`\|`int`\|`number`\|`decimal`), `maxLength` (`1..=4000`), `multiline`, `rows` (`2..=12`), `disabled`, `readOnly`, `autoFocus`, `on: { change?, submit?, blur?, rightClick? }` | 默认单行过滤换行；`multiline: true` 为多行文本域（**v0.9.0+** 仅设 `style.maxHeight` 不设固定 `height` 时随内容自动增高，配 `on.submit` 时 `Enter` 提交、`Shift+Enter`/`Alt(Option)+Enter` 换行）；支持 `debounceMs` 防抖与 IME 保护 |
 
 ---
 
