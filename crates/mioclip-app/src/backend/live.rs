@@ -79,7 +79,7 @@ impl AppBackend for LiveBackend {
     }
 
     fn trigger_tools_bar(&self) -> bool {
-        trigger_tools_bar_with_source(mioclip_core::manifest::ToolsBarTriggerSource::Hotkey)
+        dispatch_tools_bar_trigger(mioclip_core::manifest::ToolsBarTriggerSource::Hotkey, true)
     }
 
     fn trigger_clipboard_bar(&self) -> bool {
@@ -431,7 +431,7 @@ impl AppBackend for LiveBackend {
         if tutorial::stage() != TutorialStage::Tools {
             return false;
         }
-        trigger_tools_bar_with_source(mioclip_core::manifest::ToolsBarTriggerSource::Hotkey)
+        dispatch_tools_bar_trigger(mioclip_core::manifest::ToolsBarTriggerSource::Hotkey, true)
     }
 
     fn has_middle_button_mouse(&self) -> bool {
@@ -4272,6 +4272,86 @@ fn remove_legacy_options(
 }
 
 #[cfg(not(test))]
+struct ToolsTriggerJob {
+    source: mioclip_core::manifest::ToolsBarTriggerSource,
+    reply: Option<std::sync::mpsc::Sender<bool>>,
+}
+
+#[cfg(not(test))]
+const TOOLS_WORKER_IDLE_EVICT: std::time::Duration = std::time::Duration::from_secs(60);
+
+#[cfg(not(test))]
+static TOOLS_TRIGGER_WORKER: std::sync::LazyLock<std::sync::mpsc::Sender<ToolsTriggerJob>> =
+    std::sync::LazyLock::new(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<ToolsTriggerJob>();
+        let _ = std::thread::Builder::new()
+            .name("mioclip-tools-worker".into())
+            .spawn(move || {
+                let mut has_warm_vm = false;
+                loop {
+                    let job = if has_warm_vm {
+                        match rx.recv_timeout(TOOLS_WORKER_IDLE_EVICT) {
+                            Ok(j) => j,
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                                if mioclip_exec::module_rt::clear_thread_populate_cmd_cache() {
+                                    mioclip_core::win::trim_working_set();
+                                }
+                                has_warm_vm = false;
+                                continue;
+                            }
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                        }
+                    } else {
+                        match rx.recv() {
+                            Ok(j) => j,
+                            Err(_) => break,
+                        }
+                    };
+                    let ok = trigger_tools_bar_with_source(job.source);
+                    has_warm_vm = true;
+                    if let Some(reply) = job.reply {
+                        let _ = reply.send(ok);
+                    }
+                }
+            });
+        tx
+    });
+
+fn dispatch_tools_bar_trigger(
+    source: mioclip_core::manifest::ToolsBarTriggerSource,
+    wait_reply: bool,
+) -> bool {
+    #[cfg(not(test))]
+    {
+        if wait_reply {
+            let (tx, rx) = std::sync::mpsc::channel();
+            if TOOLS_TRIGGER_WORKER
+                .send(ToolsTriggerJob {
+                    source,
+                    reply: Some(tx),
+                })
+                .is_err()
+            {
+                return false;
+            }
+            rx.recv().unwrap_or(false)
+        } else {
+            TOOLS_TRIGGER_WORKER
+                .send(ToolsTriggerJob {
+                    source,
+                    reply: None,
+                })
+                .is_ok()
+        }
+    }
+    #[cfg(test)]
+    {
+        let _ = wait_reply;
+        trigger_tools_bar_with_source(source)
+    }
+}
+
+#[cfg(not(test))]
 static TOOLS_TRIGGER_MONITOR: std::sync::LazyLock<
     std::sync::Mutex<Option<mioclip_core::tools_trigger::ToolsTriggerMonitor>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(None));
@@ -4295,13 +4375,10 @@ pub(super) fn sync_tools_extra_trigger(
         if should_run {
             if guard.is_none() {
                 match mioclip_core::tools_trigger::ToolsTriggerMonitor::start(|| {
-                    let _ = std::thread::Builder::new()
-                        .name("mioclip-tools-trigger".into())
-                        .spawn(|| {
-                            let _ = trigger_tools_bar_with_source(
-                                mioclip_core::manifest::ToolsBarTriggerSource::Extra,
-                            );
-                        });
+                    let _ = dispatch_tools_bar_trigger(
+                        mioclip_core::manifest::ToolsBarTriggerSource::Extra,
+                        false,
+                    );
                 }) {
                     Ok(mon) => *guard = Some(mon),
                     Err(e) => {
@@ -4320,13 +4397,8 @@ pub(super) fn sync_tools_extra_trigger(
 pub(super) fn trigger_tools_bar_with_source(
     source: mioclip_core::manifest::ToolsBarTriggerSource,
 ) -> bool {
-    if source == mioclip_core::manifest::ToolsBarTriggerSource::Extra
-        && mioclip_core::tools_trigger::is_gaming_or_fullscreen()
-    {
-        tracing::debug!("tools bar extra trigger suppressed: gaming/fullscreen");
-        return false;
-    }
-
+    // `ToolsTriggerMonitor` already enforces `!is_gaming_or_fullscreen()` immediately
+    // before firing `Extra` on both Windows and macOS, so skip repeating that AX/Win32 IPC here.
     let (x, y) = LiveBackend
         .cursor_pos_dip()
         .map(|(cx, cy)| (cx as f64, cy as f64))
@@ -4421,8 +4493,13 @@ pub(super) fn trigger_tools_bar_with_source(
         "workArea": work_area,
     })
     .to_string();
+    let wheel_grace_ms = if source == mioclip_core::manifest::ToolsBarTriggerSource::Extra {
+        mioclip_core::tools_trigger::MIDDLE_HOLD_DISMISS_WHEEL_GRACE_MS
+    } else {
+        0
+    };
+    m.shared.record_external_bar_shown(wheel_grace_ms);
     mioclip_core::hook::MouseHook::set_bar_active(true);
-    m.shared.mark_bar_shown(mioclip_core::win::tick_count());
     EVENT_WAITER.notify();
     true
 }

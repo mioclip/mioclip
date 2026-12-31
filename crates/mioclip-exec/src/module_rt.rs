@@ -24,6 +24,7 @@ const POPULATE_MEMORY_LIMIT: usize = 16 * 1024 * 1024;
 const MAX_DYNAMIC_ITEMS: usize = 24;
 const MAX_DYNAMIC_DEPTH: usize = 4;
 const MAX_CACHED_POPULATE_VMS: usize = 24;
+const MAX_ABSENT_POPULATE_CMD_ENTRIES: usize = 128;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum PopulateVmKey {
@@ -73,6 +74,20 @@ impl PopulateVmCache {
 thread_local! {
     static POPULATE_VM_CACHE: RefCell<PopulateVmCache> = RefCell::new(PopulateVmCache::default());
     static POPULATE_CMD_VM_CACHE: RefCell<PopulateVmCache> = RefCell::new(PopulateVmCache::default());
+    static POPULATE_CMD_ABSENT_CACHE: RefCell<std::collections::HashSet<PopulateVmKey>> =
+        RefCell::new(std::collections::HashSet::new());
+}
+
+/// Releases cached `populateCommand` QuickJS VMs on the current thread
+/// (e.g. after an idle period on the Tools Bar trigger worker thread).
+/// Returns `true` if at least one cached VM was dropped.
+pub fn clear_thread_populate_cmd_cache() -> bool {
+    POPULATE_CMD_VM_CACHE.with(|cache| {
+        let mut c = cache.borrow_mut();
+        let had = !c.entries.is_empty();
+        c.entries.clear();
+        had
+    })
 }
 
 fn resolve_populate_vm_key(
@@ -938,6 +953,9 @@ pub fn populate_module_command(
     timeout_ms: u64,
 ) -> Result<Vec<DynamicCommandItem>, ExecError> {
     let key = resolve_populate_vm_key(source, base)?;
+    if POPULATE_CMD_ABSENT_CACHE.with(|set| set.borrow().contains(&key)) {
+        return Ok(Vec::new());
+    }
     let cmd_json = serde_json::to_string(command_id).unwrap_or_else(|_| "\"\"".into());
     let options_json =
         serde_json::to_string(&build_typed_options_value(inv)).unwrap_or_else(|_| "{}".into());
@@ -963,6 +981,13 @@ pub fn populate_module_command(
 
     let transformed = prepare_module_source(source, base)?;
     if !transformed.contains("populateCommand") {
+        POPULATE_CMD_ABSENT_CACHE.with(|set| {
+            let mut s = set.borrow_mut();
+            if s.len() >= MAX_ABSENT_POPULATE_CMD_ENTRIES {
+                s.clear();
+            }
+            s.insert(key);
+        });
         return Ok(Vec::new());
     }
 
@@ -3810,5 +3835,49 @@ module.exports = {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn populate_command_caches_absent_and_evicts_warm_vms() {
+        let opts = std::collections::HashMap::new();
+        let inv = Invocation {
+            full_text: "",
+            matched: "",
+            html: None,
+            markdown: None,
+            options: &opts,
+            boolean_options: None,
+            number_options: None,
+            item: None,
+            modifiers: mioclip_ext::keycombo::Modifiers::default(),
+            can_paste: false,
+            can_cut: false,
+            app_name: "",
+            process: "",
+            copy_shortcut: mioclip_core::manifest::CopyShortcut::default(),
+            paste_shortcut: mioclip_core::manifest::PasteShortcut::default(),
+            paste_settle_ms: None,
+        };
+
+        let absent_src = ScriptSource::Inline("module.exports = { commands: {} };".to_owned());
+        let empty = super::populate_module_command(&absent_src, None, "run", &inv, 200).unwrap();
+        assert!(empty.is_empty());
+        let key = super::resolve_populate_vm_key(&absent_src, None).unwrap();
+        assert!(super::POPULATE_CMD_ABSENT_CACHE.with(|s| s.borrow().contains(&key)));
+
+        let warm_src = ScriptSource::Inline(
+            r#"module.exports = {
+                populateCommand(cmdId) {
+                    return cmdId === "launch" ? [{ id: "a", title: "Item A" }] : [];
+                }
+            };"#
+            .to_owned(),
+        );
+        let items = super::populate_module_command(&warm_src, None, "launch", &inv, 200).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, "a");
+
+        assert!(super::clear_thread_populate_cmd_cache());
+        assert!(!super::clear_thread_populate_cmd_cache());
     }
 }

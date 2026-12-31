@@ -14,6 +14,69 @@ use mioclip_core::hook::MouseHook;
 use mioclip_core::hook::gesture::{MouseEventKind, Trigger, TriggerKind};
 use mioclip_core::{Engine, Event, GestureDetector, PosLevel, Selection, win};
 
+#[derive(Debug, Default)]
+struct WheelDismissGuard {
+    active_until: u32,
+    raw_net_y: i64,
+    raw_net_x: i64,
+    raw_travel: i64,
+    pts_net_y: i64,
+    pts_net_x: i64,
+    pts_travel: i64,
+}
+
+impl WheelDismissGuard {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Returns `true` once signed per-axis scroll displacement (or total absolute
+    /// travel backstop) exceeds the post-show protection threshold.
+    fn should_dismiss(&mut self, grace_until: u32, dy: i32, dx: i32, continuous: bool) -> bool {
+        if self.active_until != grace_until {
+            self.reset();
+            self.active_until = grace_until;
+        }
+        if continuous {
+            let dy = i64::from(dy);
+            let dx = i64::from(dx);
+            self.pts_net_y = self.pts_net_y.saturating_add(dy);
+            self.pts_net_x = self.pts_net_x.saturating_add(dx);
+            self.pts_travel = self
+                .pts_travel
+                .saturating_add(dy.saturating_abs())
+                .saturating_add(dx.saturating_abs());
+            self.pts_net_y.saturating_abs()
+                > mioclip_core::tools_trigger::MIDDLE_HOLD_DISMISS_WHEEL_POINTS
+                || self.pts_net_x.saturating_abs()
+                    > mioclip_core::tools_trigger::MIDDLE_HOLD_DISMISS_WHEEL_POINTS
+                || self.pts_travel
+                    > mioclip_core::tools_trigger::MIDDLE_HOLD_DISMISS_WHEEL_POINTS_TRAVEL
+        } else {
+            let (dy, dx) = if dy == 0 && dx == 0 {
+                (
+                    mioclip_core::tools_trigger::MIDDLE_HOLD_WHEEL_DELTA_PER_NOTCH,
+                    0,
+                )
+            } else {
+                (i64::from(dy), i64::from(dx))
+            };
+            self.raw_net_y = self.raw_net_y.saturating_add(dy);
+            self.raw_net_x = self.raw_net_x.saturating_add(dx);
+            self.raw_travel = self
+                .raw_travel
+                .saturating_add(dy.saturating_abs())
+                .saturating_add(dx.saturating_abs());
+            self.raw_net_y.saturating_abs()
+                > mioclip_core::tools_trigger::MIDDLE_HOLD_DISMISS_WHEEL_RAW_DELTA
+                || self.raw_net_x.saturating_abs()
+                    > mioclip_core::tools_trigger::MIDDLE_HOLD_DISMISS_WHEEL_RAW_DELTA
+                || self.raw_travel
+                    > mioclip_core::tools_trigger::MIDDLE_HOLD_DISMISS_WHEEL_RAW_TRAVEL
+        }
+    }
+}
+
 /// Settings the capture thread watches, shared with the UI thread.
 #[derive(Debug, Default)]
 pub struct Shared {
@@ -47,6 +110,9 @@ pub struct Shared {
     pub compiled_rules: std::sync::RwLock<Arc<mioclip_core::manifest::CompiledRules>>,
     /// Monotonically increasing generation counter for real-time rule updates.
     pub app_rules_generation: AtomicU64,
+    /// Deadline on `win::tick_count()` clock (`0` = unset) during which scroll wheel
+    /// events must exceed a distance threshold to dismiss a bar just summoned by middle-button hold.
+    pub wheel_dismiss_grace_until: AtomicU32,
 }
 
 impl Shared {
@@ -72,7 +138,25 @@ impl Shared {
             app_rules: std::sync::RwLock::new(app_rules),
             compiled_rules: std::sync::RwLock::new(compiled),
             app_rules_generation: AtomicU64::new(1),
+            wheel_dismiss_grace_until: AtomicU32::new(0),
         })
+    }
+
+    /// Records that the action/tools bar was shown outside the capture loop (e.g.
+    /// Tools Bar hotkey or middle-button hold) so queued pre-show events do not
+    /// immediately dismiss it, and optionally sets a wheel-dismiss grace window
+    /// to absorb scroll-wheel rebound when releasing the middle button.
+    pub fn record_external_bar_shown(&self, wheel_grace_ms: u32) {
+        let now = win::tick_count();
+        self.mark_bar_shown(now);
+        if wheel_grace_ms > 0 {
+            let until = now.wrapping_add(wheel_grace_ms);
+            let until = if until == 0 { 1 } else { until };
+            self.wheel_dismiss_grace_until
+                .store(until, Ordering::Release);
+        } else {
+            self.wheel_dismiss_grace_until.store(0, Ordering::Release);
+        }
     }
 
     /// Update the local application rules in real-time when settings change.
@@ -108,6 +192,7 @@ impl Shared {
 
     pub fn clear_bar_shown(&self) {
         self.bar_shown_at.store(0, Ordering::Release);
+        self.wheel_dismiss_grace_until.store(0, Ordering::Release);
     }
 
     pub fn bar_shown_at(&self) -> Option<u32> {
@@ -219,6 +304,7 @@ fn run(shared: &Shared, sink: fn(Message)) {
     // otherwise dismiss the bar the instant it appears. A press that happened
     // *before* the bar existed cannot be a press that dismisses it, so the
     // comparison is against when the event happened, never when it arrived.
+    let mut wheel_guard = WheelDismissGuard::default();
 
     loop {
         let tutorial_active = mioclip_core::tutorial_allow_own_window();
@@ -328,8 +414,34 @@ fn run(shared: &Shared, sink: fn(Message)) {
                     );
                     continue;
                 }
+                if raw.kind == MouseEventKind::Wheel {
+                    let grace_until = shared.wheel_dismiss_grace_until.load(Ordering::Acquire);
+                    if grace_until != 0 {
+                        if stale(happened_at, grace_until) {
+                            if !wheel_guard.should_dismiss(
+                                grace_until,
+                                raw.wheel_dy,
+                                raw.wheel_dx,
+                                raw.wheel_continuous,
+                            ) {
+                                tracing::debug!(
+                                    remaining_ms = grace_until.wrapping_sub(happened_at),
+                                    dy = raw.wheel_dy,
+                                    dx = raw.wheel_dx,
+                                    continuous = raw.wheel_continuous,
+                                    "ignoring small wheel event during post-show protection"
+                                );
+                                continue;
+                            }
+                        } else {
+                            shared.wheel_dismiss_grace_until.store(0, Ordering::Release);
+                            wheel_guard.reset();
+                        }
+                    }
+                }
                 let was_shown = shared.bar_shown_at().is_some();
                 shared.clear_bar_shown();
+                wheel_guard.reset();
                 if was_shown {
                     tracing::debug!(
                         kind = ?raw.kind,
@@ -467,5 +579,62 @@ mod tests {
 
         assert!(stale(95, 100));
         assert!(!stale(105, 100));
+    }
+
+    #[test]
+    fn external_bar_shown_sets_and_clears_wheel_grace_window() {
+        let shared = super::Shared::new(true, false, false, 600, Vec::new());
+        assert_eq!(shared.bar_shown_at(), None);
+        assert_eq!(
+            shared
+                .wheel_dismiss_grace_until
+                .load(super::Ordering::Acquire),
+            0
+        );
+
+        shared.record_external_bar_shown(800);
+        let shown = shared.bar_shown_at().expect("bar_shown_at should be set");
+        let until = shared
+            .wheel_dismiss_grace_until
+            .load(super::Ordering::Acquire);
+        assert_ne!(until, 0);
+        assert!(stale(shown, until));
+        assert!(!stale(until, until));
+
+        shared.clear_bar_shown();
+        assert_eq!(shared.bar_shown_at(), None);
+        assert_eq!(
+            shared
+                .wheel_dismiss_grace_until
+                .load(super::Ordering::Acquire),
+            0
+        );
+    }
+
+    #[test]
+    fn wheel_dismiss_guard_requires_distance_during_protection() {
+        let mut g = super::WheelDismissGuard::default();
+
+        // Discrete/raw deltas: 2 notches (240) and alternating +30/-30 stay open; 3rd notch dismisses.
+        assert!(!g.should_dismiss(1000, 120, 0, false));
+        assert!(!g.should_dismiss(1000, 120, 0, false));
+        assert!(g.should_dismiss(1000, 1, 0, false));
+
+        // Reset on new grace deadline: alternating jitter up to 6 notches (720) travel stays open.
+        for _ in 0..12 {
+            assert!(!g.should_dismiss(2000, 30, 0, false));
+            assert!(!g.should_dismiss(2000, -30, 0, false));
+        }
+        assert!(g.should_dismiss(2000, 1, 0, false));
+
+        // Orthogonal axes do not cancel each other.
+        assert!(!g.should_dismiss(3000, 200, 0, false));
+        assert!(!g.should_dismiss(3000, 0, -200, false));
+        assert!(g.should_dismiss(3000, 41, 0, false));
+
+        // Continuous points: up to 40pt net stays open, exceeding 40pt dismisses.
+        assert!(!g.should_dismiss(4000, 20, 0, true));
+        assert!(!g.should_dismiss(4000, 20, 0, true));
+        assert!(g.should_dismiss(4000, 1, 0, true));
     }
 }

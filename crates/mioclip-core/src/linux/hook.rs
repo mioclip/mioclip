@@ -388,6 +388,9 @@ fn wayland_primary_watcher(stop: Arc<AtomicBool>, child_slot: Arc<Mutex<Option<C
                     cursor: 1,
                     saw_ibeam: true,
                     clipboard_sequence: 0,
+                    wheel_dy: 0,
+                    wheel_dx: 0,
+                    wheel_continuous: false,
                 };
                 let mv = RawMouseEvent {
                     kind: MouseEventKind::Move,
@@ -649,6 +652,9 @@ fn parse_xrecord_event(chunk: &[u8], keymap: Option<&KeymapCache>) -> Option<Raw
                 cursor: 0,
                 saw_ibeam: false,
                 clipboard_sequence: 0,
+                wheel_dy: 0,
+                wheel_dx: 0,
+                wheel_continuous: false,
             })
         }
         _ => None,
@@ -709,6 +715,13 @@ fn build_mouse_event(
         } else {
             0
         },
+        wheel_dy: if kind == MouseEventKind::Wheel {
+            120
+        } else {
+            0
+        },
+        wheel_dx: 0,
+        wheel_continuous: false,
     }
 }
 

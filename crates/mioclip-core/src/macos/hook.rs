@@ -18,8 +18,11 @@ use crate::macos::ffi::{
     K_CG_EVENT_LEFT_MOUSE_UP, K_CG_EVENT_OTHER_MOUSE_DOWN, K_CG_EVENT_RIGHT_MOUSE_DOWN,
     K_CG_EVENT_SCROLL_WHEEL, K_CG_EVENT_SOURCE_USER_DATA, K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT,
     K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT, K_CG_EVENT_TAP_OPTION_LISTEN_ONLY,
-    K_CG_HEAD_INSERT_EVENT_TAP, K_CG_KEYBOARD_EVENT_KEYCODE, K_CG_SESSION_EVENT_TAP,
-    MIOCLIP_SYNTHETIC_EVENT_TAG, kCFRunLoopCommonModes,
+    K_CG_HEAD_INSERT_EVENT_TAP, K_CG_KEYBOARD_EVENT_KEYCODE, K_CG_SCROLL_WHEEL_EVENT_DELTA_AXIS1,
+    K_CG_SCROLL_WHEEL_EVENT_DELTA_AXIS2, K_CG_SCROLL_WHEEL_EVENT_IS_CONTINUOUS,
+    K_CG_SCROLL_WHEEL_EVENT_MOMENTUM_PHASE, K_CG_SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS1,
+    K_CG_SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS2, K_CG_SESSION_EVENT_TAP, MIOCLIP_SYNTHETIC_EVENT_TAG,
+    kCFRunLoopCommonModes,
 };
 use crate::types::{Point, Rect};
 
@@ -272,6 +275,9 @@ fn snapshot(event_type: CGEventType, event: CGEventRef) -> Option<RawMouseEvent>
     let point = Point::new(loc.x.round() as i32, loc.y.round() as i32);
     let flags: CGEventFlags = unsafe { CGEventGetFlags(event) };
     let mut saw_ibeam = false;
+    let mut wheel_dy: i32 = 0;
+    let mut wheel_dx: i32 = 0;
+    let mut wheel_continuous = false;
 
     let kind = match event_type {
         K_CG_EVENT_LEFT_MOUSE_DOWN => {
@@ -339,6 +345,43 @@ fn snapshot(event_type: CGEventType, event: CGEventRef) -> Option<RawMouseEvent>
             MouseEventKind::Move
         }
         K_CG_EVENT_SCROLL_WHEEL => {
+            let momentum = unsafe {
+                CGEventGetIntegerValueField(event, K_CG_SCROLL_WHEEL_EVENT_MOMENTUM_PHASE)
+            };
+            if momentum != 0 {
+                return None;
+            }
+            let is_continuous = unsafe {
+                CGEventGetIntegerValueField(event, K_CG_SCROLL_WHEEL_EVENT_IS_CONTINUOUS)
+            } != 0;
+            let d1 =
+                unsafe { CGEventGetIntegerValueField(event, K_CG_SCROLL_WHEEL_EVENT_DELTA_AXIS1) };
+            let d2 =
+                unsafe { CGEventGetIntegerValueField(event, K_CG_SCROLL_WHEEL_EVENT_DELTA_AXIS2) };
+            let p1 = unsafe {
+                CGEventGetIntegerValueField(event, K_CG_SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS1)
+            };
+            let p2 = unsafe {
+                CGEventGetIntegerValueField(event, K_CG_SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS2)
+            };
+            if d1 == 0 && d2 == 0 && p1 == 0 && p2 == 0 {
+                return None;
+            }
+            if is_continuous && (p1 != 0 || p2 != 0) {
+                wheel_dy = p1.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+                wheel_dx = p2.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+                wheel_continuous = true;
+            } else if d1 != 0 || d2 != 0 {
+                wheel_dy = d1
+                    .saturating_mul(120)
+                    .clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+                wheel_dx = d2
+                    .saturating_mul(120)
+                    .clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+                wheel_continuous = false;
+            } else {
+                return None;
+            }
             crate::hook::record_input_activity();
             MouseEventKind::Wheel
         }
@@ -418,6 +461,9 @@ fn snapshot(event_type: CGEventType, event: CGEventRef) -> Option<RawMouseEvent>
         cursor,
         saw_ibeam,
         clipboard_sequence: up_clipboard_seq,
+        wheel_dy,
+        wheel_dx,
+        wheel_continuous,
     })
 }
 

@@ -255,7 +255,8 @@ pub(super) fn try_deliver_selection(m: &mut Model, s: &Selection) -> bool {
     .to_string();
     lock_sandbox().active_rev = Some(rev);
     MouseHook::set_bar_active(true);
-    m.shared.mark_bar_shown(mioclip_core::win::tick_count());
+    m.shared
+        .record_external_bar_shown(mioclip_core::tools_trigger::MIDDLE_HOLD_DISMISS_WHEEL_GRACE_MS);
     EVENT_WAITER.notify();
     true
 }
@@ -317,7 +318,8 @@ pub(super) fn try_deliver_tools_bar(
         sb.progress.revision = sb.progress.revision.wrapping_add(1);
     }
     MouseHook::set_bar_active(true);
-    m.shared.mark_bar_shown(mioclip_core::win::tick_count());
+    m.shared
+        .record_external_bar_shown(mioclip_core::tools_trigger::MIDDLE_HOLD_DISMISS_WHEEL_GRACE_MS);
     EVENT_WAITER.notify();
     true
 }

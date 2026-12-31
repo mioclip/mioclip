@@ -60,6 +60,10 @@ fn macos_dev_icon_path() -> Option<std::path::PathBuf> {
 
 #[cfg(target_os = "macos")]
 fn main() -> impl std::process::Termination {
+    if let Some(code) = mioclip_app::try_run_internal_ocr_worker() {
+        std::process::exit(code);
+    }
+
     use nsh_core::platform::Appearance;
     use nsh_platform_macos::{AppOptions, AppSource, Limits, Root, run_app};
 

@@ -1015,7 +1015,7 @@ mod platform {
     use std::ffi::{CString, c_void};
     use std::fs;
     use std::path::{Path, PathBuf};
-    use std::process::Command;
+    use std::process::{Command, Stdio};
     use std::ptr;
     use std::sync::{OnceLock, mpsc};
 
@@ -1269,28 +1269,68 @@ mod platform {
         }
     }
 
+    extern "C" fn release_overlay_objects_on_main(ctx: *mut c_void) {
+        let objs = unsafe { Box::from_raw(ctx.cast::<Vec<(usize, usize, usize)>>()) };
+        autoreleasepool(|_| {
+            for (win_ptr, view_ptr, img_ptr) in *objs {
+                unsafe {
+                    if win_ptr != 0 {
+                        let _: () = msg_send![win_ptr as *mut AnyObject, release];
+                    }
+                    if view_ptr != 0 {
+                        let _: () = msg_send![view_ptr as *mut AnyObject, release];
+                    }
+                    if img_ptr != 0 {
+                        let _: () = msg_send![img_ptr as *mut AnyObject, release];
+                    }
+                }
+            }
+        });
+        mioclip_core::win::trim_working_set();
+    }
+
     fn finish_overlay(selection: Option<OverlaySelection>) {
         let taken = ACTIVE_OVERLAY.with(|slot| slot.borrow_mut().take());
         let Some(session) = taken else {
             return;
         };
-        for entry in session.entries {
-            unsafe {
-                let win = entry.win_ptr as *mut AnyObject;
-                if !win.is_null() {
-                    let _: () = msg_send![win, orderOut: ptr::null_mut::<AnyObject>()];
-                    let _: () = msg_send![win, close];
-                    let _: () = msg_send![win, release];
+        let mut to_release = Vec::with_capacity(session.entries.len());
+        autoreleasepool(|_| {
+            let tiny = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1.0, 1.0));
+            for entry in session.entries {
+                unsafe {
+                    let win = entry.win_ptr as *mut AnyObject;
+                    let view = entry.view_ptr as *mut AnyObject;
+                    if !win.is_null() {
+                        let _: () = msg_send![win, orderOut: ptr::null_mut::<AnyObject>()];
+                        let _: () = msg_send![win, setContentView: ptr::null_mut::<AnyObject>()];
+                    }
+                    if !view.is_null() {
+                        let _: () = msg_send![view, removeFromSuperview];
+                    }
+                    if !win.is_null() {
+                        // Shrink before closing so CoreAnimation drops the fullscreen IOSurface immediately.
+                        let _: () = msg_send![win, setFrame: tiny, display: Bool::NO];
+                        let _: () = msg_send![win, close];
+                    }
                 }
-                let view = entry.view_ptr as *mut AnyObject;
-                if !view.is_null() {
-                    let _: () = msg_send![view, release];
-                }
-                let img = entry.image_ptr as *mut AnyObject;
-                if !img.is_null() {
-                    let _: () = msg_send![img, release];
+                to_release.push((entry.win_ptr, entry.view_ptr, entry.image_ptr));
+            }
+            if let Some(cat_cls) = AnyClass::get(c"CATransaction") {
+                unsafe {
+                    let _: () = msg_send![cat_cls, flush];
                 }
             }
+        });
+        // Defer final release to the next main-queue turn so active mouseUp:/keyDown:
+        // stack frames finish unwinding cleanly before deallocating the window & view.
+        let boxed = Box::new(to_release);
+        unsafe {
+            dispatch_async_f(
+                ptr::addr_of!(_dispatch_main_q),
+                Box::into_raw(boxed).cast::<c_void>(),
+                release_overlay_objects_on_main,
+            );
         }
         let _ = session.tx.send(selection);
     }
@@ -1771,6 +1811,14 @@ mod platform {
                 }
                 unsafe {
                     let _: () = msg_send![win, setReleasedWhenClosed: Bool::NO];
+                    // Force 8-bit sRGB backing store so macOS does not retain a 16-bit
+                    // half-float HDR (RGhA, ~43 MB) fullscreen IOSurface drawable.
+                    if let Some(cs_cls) = AnyClass::get(c"NSColorSpace") {
+                        let srgb: *mut AnyObject = msg_send![cs_cls, sRGBColorSpace];
+                        if !srgb.is_null() {
+                            let _: () = msg_send![win, setColorSpace: srgb];
+                        }
+                    }
                     let _: () = msg_send![win, setHidesOnDeactivate: Bool::NO];
                     let _: () = msg_send![win, setCanHide: Bool::NO];
                     let _: () = msg_send![win, setLevel: 1000isize];
@@ -2080,6 +2128,7 @@ mod platform {
             }
         };
         cleanup_temps(&screens);
+        mioclip_core::win::trim_working_set();
         result
     }
 
@@ -2110,7 +2159,69 @@ mod platform {
         }
     }
 
+    pub(super) const INTERNAL_OCR_WORKER_FLAG: &str = "--mioclip-internal-ocr";
+
     pub(super) fn recognize_ocr(
+        image_path: &Path,
+        language: Option<&str>,
+    ) -> Result<OcrResult, String> {
+        let meta = fs::metadata(image_path).map_err(|e| format!("failed to stat image: {e}"))?;
+        if !meta.is_file() {
+            return Err("OCR target is not a regular file".into());
+        }
+        if meta.len() == 0 || meta.len() > MAX_OCR_IMAGE_BYTES {
+            return Err(format!(
+                "OCR image size out of range (max {MAX_OCR_IMAGE_BYTES} bytes)"
+            ));
+        }
+        let path_str = image_path
+            .to_str()
+            .ok_or_else(|| "invalid UTF-8 image path".to_owned())?;
+
+        #[cfg(not(test))]
+        {
+            // Run Apple Vision OCR in a short-lived headless subprocess so the OS
+            // immediately reclaims ~25-30 MB of Espresso/CoreML buffers on exit instead
+            // of keeping them resident in the background menu-bar process forever.
+            let spawn_res = std::env::current_exe().and_then(|exe| {
+                let mut cmd = Command::new(exe);
+                cmd.arg(INTERNAL_OCR_WORKER_FLAG).arg(path_str);
+                if let Some(lang) = language.map(str::trim).filter(|s| !s.is_empty()) {
+                    cmd.arg(lang);
+                }
+                cmd.stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .output()
+            });
+            match spawn_res {
+                Ok(out) if out.status.success() => {
+                    return serde_json::from_slice::<OcrResult>(&out.stdout)
+                        .map_err(|e| format!("failed to decode OCR worker output: {e}"));
+                }
+                Ok(out) => {
+                    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                    return Err(if stderr.is_empty() {
+                        format!("OCR worker exited with {}", out.status)
+                    } else {
+                        stderr
+                    });
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "failed to spawn headless OCR worker, falling back to in-process Vision OCR"
+                    );
+                }
+            }
+        }
+        #[cfg(test)]
+        let _ = (Stdio::null, path_str);
+
+        recognize_ocr_in_process(image_path, language)
+    }
+
+    pub(super) fn recognize_ocr_in_process(
         image_path: &Path,
         language: Option<&str>,
     ) -> Result<OcrResult, String> {
@@ -2558,6 +2669,42 @@ pub(crate) fn recognize_ocr(
             "OCR recognition failed"
         );
     })
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn try_run_internal_ocr_worker() -> Option<i32> {
+    let mut args = std::env::args_os().skip(1);
+    let flag = args.next()?;
+    if flag != platform::INTERNAL_OCR_WORKER_FLAG {
+        return None;
+    }
+    let Some(path_os) = args.next() else {
+        eprintln!(
+            "missing image path for {}",
+            platform::INTERNAL_OCR_WORKER_FLAG
+        );
+        return Some(2);
+    };
+    let path = std::path::PathBuf::from(path_os);
+    let lang = args
+        .next()
+        .and_then(|s| s.into_string().ok())
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    match platform::recognize_ocr_in_process(&path, lang.as_deref()) {
+        Ok(res) => {
+            if let Err(err) = serde_json::to_writer(std::io::stdout().lock(), &res) {
+                eprintln!("failed to write OCR worker JSON: {err}");
+                Some(1)
+            } else {
+                Some(0)
+            }
+        }
+        Err(msg) => {
+            eprintln!("{msg}");
+            Some(1)
+        }
+    }
 }
 
 #[cfg(test)]

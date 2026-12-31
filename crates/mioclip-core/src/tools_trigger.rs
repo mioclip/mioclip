@@ -8,7 +8,7 @@
 //!   hold events with `AXFullScreen` suppression.
 
 use std::sync::atomic::{AtomicI32, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 pub const MIDDLE_HOLD_MS: u32 = 300;
 /// Logical drift tolerance (DIP / macOS pt) while holding the middle button.
@@ -29,10 +29,38 @@ pub fn set_middle_hold_drift_dip(dip: i32) {
 pub fn middle_hold_drift_dip() -> i32 {
     MIDDLE_HOLD_DRIFT_DIP.load(Ordering::Acquire).clamp(1, 64)
 }
-/// Grace window after middle-button down to tolerate up to 1 incidental scroll tick
-/// caused by depressing a loose or free-spin scroll wheel.
-pub const MIDDLE_HOLD_WHEEL_GRACE_MS: u64 = 80;
-const MIDDLE_HOLD_WHEEL_GRACE_TICKS: u8 = 1;
+/// Cumulative discrete wheel notches tolerated while holding the middle button
+/// before treating the input as deliberate scrolling (helps free-spin / magnetic
+/// wheels like Logitech MX Anywhere 3 / Master 3).
+pub const MIDDLE_HOLD_MAX_WHEEL_NOTCHES: i64 = 3;
+/// Standard Windows `WHEEL_DELTA` units per discrete scroll notch.
+pub const MIDDLE_HOLD_WHEEL_DELTA_PER_NOTCH: i64 = 120;
+/// Cumulative raw wheel delta units tolerated while holding the middle button
+/// (supports high-resolution / magnetic smooth-scroll wheels emitting sub-120 deltas).
+pub const MIDDLE_HOLD_MAX_WHEEL_RAW_DELTA: i64 =
+    MIDDLE_HOLD_MAX_WHEEL_NOTCHES * MIDDLE_HOLD_WHEEL_DELTA_PER_NOTCH;
+/// Total absolute raw wheel travel tolerated across alternating back-and-forth jitter
+/// (8 notches = 960) even when signed net displacement stays near zero.
+pub const MIDDLE_HOLD_MAX_WHEEL_RAW_TRAVEL: i64 = 8 * MIDDLE_HOLD_WHEEL_DELTA_PER_NOTCH;
+/// Cumulative macOS continuous scroll points tolerated while holding the middle button.
+pub const MIDDLE_HOLD_MAX_WHEEL_POINTS: i64 = 60;
+/// Total absolute macOS continuous scroll travel tolerated across alternating jitter.
+pub const MIDDLE_HOLD_MAX_WHEEL_POINTS_TRAVEL: i64 = 180;
+/// Grace window (ms) after opening the Tools Bar via middle-button hold during which
+/// incidental scroll wheel rebound on finger lift requires crossing a distance threshold
+/// before dismissing the bar.
+pub const MIDDLE_HOLD_DISMISS_WHEEL_GRACE_MS: u32 = 800;
+/// Signed per-axis discrete notches required to dismiss the Tools Bar during the
+/// post-show wheel protection window (2 notches = 240 raw `WHEEL_DELTA` units).
+pub const MIDDLE_HOLD_DISMISS_WHEEL_NOTCHES: i64 = 2;
+pub const MIDDLE_HOLD_DISMISS_WHEEL_RAW_DELTA: i64 =
+    MIDDLE_HOLD_DISMISS_WHEEL_NOTCHES * MIDDLE_HOLD_WHEEL_DELTA_PER_NOTCH;
+/// Total absolute raw wheel travel backstop during the post-show protection window (6 notches).
+pub const MIDDLE_HOLD_DISMISS_WHEEL_RAW_TRAVEL: i64 = 6 * MIDDLE_HOLD_WHEEL_DELTA_PER_NOTCH;
+/// Signed per-axis macOS continuous scroll points required to dismiss during protection.
+pub const MIDDLE_HOLD_DISMISS_WHEEL_POINTS: i64 = 40;
+/// Total absolute macOS continuous scroll travel backstop during protection.
+pub const MIDDLE_HOLD_DISMISS_WHEEL_POINTS_TRAVEL: i64 = 120;
 
 /// Converts a logical DIP drift radius into physical pixels for a given monitor scale.
 #[allow(dead_code)]
@@ -51,8 +79,12 @@ pub(crate) struct MiddleHoldTracker {
     start_x: i32,
     start_y: i32,
     max_drift_px: i32,
-    down_at: Option<Instant>,
-    grace_wheel_ticks: u8,
+    wheel_raw_net_y: i64,
+    wheel_raw_net_x: i64,
+    wheel_raw_travel: i64,
+    wheel_pts_net_y: i64,
+    wheel_pts_net_x: i64,
+    wheel_pts_travel: i64,
 }
 
 impl Default for MiddleHoldTracker {
@@ -68,8 +100,12 @@ impl MiddleHoldTracker {
             start_x: 0,
             start_y: 0,
             max_drift_px: MIDDLE_HOLD_MAX_DRIFT_DIP,
-            down_at: None,
-            grace_wheel_ticks: 0,
+            wheel_raw_net_y: 0,
+            wheel_raw_net_x: 0,
+            wheel_raw_travel: 0,
+            wheel_pts_net_y: 0,
+            wheel_pts_net_x: 0,
+            wheel_pts_travel: 0,
         }
     }
 
@@ -87,13 +123,17 @@ impl MiddleHoldTracker {
     }
 
     #[allow(dead_code)]
-    pub(crate) fn on_down_at(&mut self, x: i32, y: i32, max_drift_px: i32, now: Instant) {
+    pub(crate) fn on_down_at(&mut self, x: i32, y: i32, max_drift_px: i32, _now: Instant) {
         self.active = true;
         self.start_x = x;
         self.start_y = y;
         self.max_drift_px = max_drift_px.max(1);
-        self.down_at = Some(now);
-        self.grace_wheel_ticks = 0;
+        self.wheel_raw_net_y = 0;
+        self.wheel_raw_net_x = 0;
+        self.wheel_raw_travel = 0;
+        self.wheel_pts_net_y = 0;
+        self.wheel_pts_net_x = 0;
+        self.wheel_pts_travel = 0;
     }
 
     #[allow(dead_code)]
@@ -115,29 +155,88 @@ impl MiddleHoldTracker {
         }
     }
 
-    /// Tolerates up to [`MIDDLE_HOLD_WHEEL_GRACE_TICKS`] incidental scroll event within
-    /// [`MIDDLE_HOLD_WHEEL_GRACE_MS`] of middle-button down; returns `true` when cancelled.
+    /// Tracks signed per-axis raw wheel displacement plus a wider absolute travel backstop
+    /// so magnetic/free-spin wheel jitter (e.g. `+15, -15`) cancels out instead of aborting
+    /// middle-button hold, while deliberate unidirectional scrolling or violent back-and-forth
+    /// spinning cancels promptly.
     #[allow(dead_code)]
-    pub(crate) fn on_wheel_at(&mut self, now: Instant) -> bool {
-        if !self.active {
+    pub(crate) fn on_wheel_raw_delta_xy(&mut self, dy: i64, dx: i64) -> bool {
+        if !self.active || (dy == 0 && dx == 0) {
             return false;
         }
-        let in_grace = self.down_at.is_some_and(|t| {
-            now.saturating_duration_since(t) <= Duration::from_millis(MIDDLE_HOLD_WHEEL_GRACE_MS)
-        });
-        if in_grace && self.grace_wheel_ticks < MIDDLE_HOLD_WHEEL_GRACE_TICKS {
-            self.grace_wheel_ticks += 1;
+        self.wheel_raw_net_y = self.wheel_raw_net_y.saturating_add(dy);
+        self.wheel_raw_net_x = self.wheel_raw_net_x.saturating_add(dx);
+        self.wheel_raw_travel = self
+            .wheel_raw_travel
+            .saturating_add(dy.saturating_abs())
+            .saturating_add(dx.saturating_abs());
+        if self.wheel_raw_net_y.saturating_abs() > MIDDLE_HOLD_MAX_WHEEL_RAW_DELTA
+            || self.wheel_raw_net_x.saturating_abs() > MIDDLE_HOLD_MAX_WHEEL_RAW_DELTA
+            || self.wheel_raw_travel > MIDDLE_HOLD_MAX_WHEEL_RAW_TRAVEL
+        {
+            self.on_cancel();
+            true
+        } else {
+            false
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn on_wheel_raw_delta(&mut self, dy: i64) -> bool {
+        self.on_wheel_raw_delta_xy(dy, 0)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn on_wheel_discrete_xy(&mut self, dy_notches: i64, dx_notches: i64) -> bool {
+        self.on_wheel_raw_delta_xy(
+            dy_notches.saturating_mul(MIDDLE_HOLD_WHEEL_DELTA_PER_NOTCH),
+            dx_notches.saturating_mul(MIDDLE_HOLD_WHEEL_DELTA_PER_NOTCH),
+        )
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn on_wheel_discrete(&mut self, dy_notches: i64) -> bool {
+        self.on_wheel_discrete_xy(dy_notches, 0)
+    }
+
+    /// Tracks signed per-axis macOS continuous scroll points plus a wider absolute travel
+    /// backstop so alternating micro-jitter cancels out while real scrolling cancels promptly.
+    #[allow(dead_code)]
+    pub(crate) fn on_wheel_continuous_xy(&mut self, dy_pts: i64, dx_pts: i64) -> bool {
+        if !self.active || (dy_pts == 0 && dx_pts == 0) {
             return false;
         }
-        self.on_cancel();
-        true
+        self.wheel_pts_net_y = self.wheel_pts_net_y.saturating_add(dy_pts);
+        self.wheel_pts_net_x = self.wheel_pts_net_x.saturating_add(dx_pts);
+        self.wheel_pts_travel = self
+            .wheel_pts_travel
+            .saturating_add(dy_pts.saturating_abs())
+            .saturating_add(dx_pts.saturating_abs());
+        if self.wheel_pts_net_y.saturating_abs() > MIDDLE_HOLD_MAX_WHEEL_POINTS
+            || self.wheel_pts_net_x.saturating_abs() > MIDDLE_HOLD_MAX_WHEEL_POINTS
+            || self.wheel_pts_travel > MIDDLE_HOLD_MAX_WHEEL_POINTS_TRAVEL
+        {
+            self.on_cancel();
+            true
+        } else {
+            false
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn on_wheel_continuous(&mut self, dy_pts: i64) -> bool {
+        self.on_wheel_continuous_xy(dy_pts, 0)
     }
 
     #[allow(dead_code)]
     pub(crate) fn on_cancel(&mut self) {
         self.active = false;
-        self.down_at = None;
-        self.grace_wheel_ticks = 0;
+        self.wheel_raw_net_y = 0;
+        self.wheel_raw_net_x = 0;
+        self.wheel_raw_travel = 0;
+        self.wheel_pts_net_y = 0;
+        self.wheel_pts_net_x = 0;
+        self.wheel_pts_travel = 0;
     }
 
     /// Returns `true` if hold remained active and within circular drift tolerance, then resets state.
@@ -353,8 +452,20 @@ mod platform {
                         }
                         if has_wheel {
                             if active {
+                                let raw_delta = (unsafe { mouse.Anonymous.Anonymous.usButtonData }
+                                    as i16) as i64;
+                                let signed_delta = if raw_delta == 0 {
+                                    super::MIDDLE_HOLD_WHEEL_DELTA_PER_NOTCH
+                                } else {
+                                    raw_delta
+                                };
+                                let (dy, dx) = if (flags & RI_MOUSE_HWHEEL) != 0 {
+                                    (0, signed_delta)
+                                } else {
+                                    (signed_delta, 0)
+                                };
                                 let cancelled =
-                                    TRACKER.with(|t| t.borrow_mut().on_wheel_at(Instant::now()));
+                                    TRACKER.with(|t| t.borrow_mut().on_wheel_raw_delta_xy(dy, dx));
                                 if cancelled {
                                     unsafe {
                                         let _ = KillTimer(Some(hwnd), HOLD_TIMER_ID);
@@ -615,8 +726,11 @@ mod platform {
         K_CG_EVENT_OTHER_MOUSE_DRAGGED, K_CG_EVENT_OTHER_MOUSE_UP, K_CG_EVENT_RIGHT_MOUSE_DOWN,
         K_CG_EVENT_SCROLL_WHEEL, K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT,
         K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT, K_CG_EVENT_TAP_OPTION_LISTEN_ONLY,
-        K_CG_HEAD_INSERT_EVENT_TAP, K_CG_MOUSE_EVENT_BUTTON_NUMBER, K_CG_SESSION_EVENT_TAP,
-        ax_copy_attr, ax_copy_bool, kCFRunLoopCommonModes,
+        K_CG_HEAD_INSERT_EVENT_TAP, K_CG_MOUSE_EVENT_BUTTON_NUMBER,
+        K_CG_SCROLL_WHEEL_EVENT_DELTA_AXIS1, K_CG_SCROLL_WHEEL_EVENT_DELTA_AXIS2,
+        K_CG_SCROLL_WHEEL_EVENT_IS_CONTINUOUS, K_CG_SCROLL_WHEEL_EVENT_MOMENTUM_PHASE,
+        K_CG_SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS1, K_CG_SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS2,
+        K_CG_SESSION_EVENT_TAP, ax_copy_attr, ax_copy_bool, kCFRunLoopCommonModes,
     };
 
     use super::{MIDDLE_HOLD_MS, MiddleHoldTracker, middle_hold_drift_dip};
@@ -684,7 +798,10 @@ mod platform {
                     let btn = unsafe {
                         CGEventGetIntegerValueField(event, K_CG_MOUSE_EVENT_BUTTON_NUMBER)
                     };
-                    if btn == 2 && !is_gaming_or_fullscreen() {
+                    if btn == 2 {
+                        // Do NOT call `is_gaming_or_fullscreen()` synchronously inside the
+                        // CGEventTap callback: cross-process AX IPC can stall and trigger
+                        // TAP_DISABLED_BY_TIMEOUT. The worker thread re-checks before firing.
                         let pt = unsafe { CGEventGetLocation(event) };
                         let x = pt.x.round() as i32;
                         let y = pt.y.round() as i32;
@@ -737,17 +854,57 @@ mod platform {
                         cancel_hold();
                     }
                 }
-                K_CG_EVENT_OTHER_MOUSE_UP
-                | K_CG_EVENT_LEFT_MOUSE_DOWN
-                | K_CG_EVENT_RIGHT_MOUSE_DOWN
-                | K_CG_EVENT_KEY_DOWN => {
+                K_CG_EVENT_OTHER_MOUSE_UP => {
+                    let btn = unsafe {
+                        CGEventGetIntegerValueField(event, K_CG_MOUSE_EVENT_BUTTON_NUMBER)
+                    };
+                    if btn == 2 {
+                        cancel_hold();
+                    }
+                }
+                K_CG_EVENT_LEFT_MOUSE_DOWN | K_CG_EVENT_RIGHT_MOUSE_DOWN | K_CG_EVENT_KEY_DOWN => {
                     cancel_hold();
                 }
                 K_CG_EVENT_SCROLL_WHEEL => {
-                    let cancelled = TRACKER
-                        .lock()
-                        .ok()
-                        .is_some_and(|mut t| t.on_wheel_at(Instant::now()));
+                    let momentum = unsafe {
+                        CGEventGetIntegerValueField(event, K_CG_SCROLL_WHEEL_EVENT_MOMENTUM_PHASE)
+                    };
+                    if momentum != 0 {
+                        return;
+                    }
+                    let is_continuous = unsafe {
+                        CGEventGetIntegerValueField(event, K_CG_SCROLL_WHEEL_EVENT_IS_CONTINUOUS)
+                    } != 0;
+                    let d1 = unsafe {
+                        CGEventGetIntegerValueField(event, K_CG_SCROLL_WHEEL_EVENT_DELTA_AXIS1)
+                    };
+                    let d2 = unsafe {
+                        CGEventGetIntegerValueField(event, K_CG_SCROLL_WHEEL_EVENT_DELTA_AXIS2)
+                    };
+                    let p1 = unsafe {
+                        CGEventGetIntegerValueField(
+                            event,
+                            K_CG_SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS1,
+                        )
+                    };
+                    let p2 = unsafe {
+                        CGEventGetIntegerValueField(
+                            event,
+                            K_CG_SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS2,
+                        )
+                    };
+                    if d1 == 0 && d2 == 0 && p1 == 0 && p2 == 0 {
+                        return;
+                    }
+                    let cancelled = TRACKER.lock().ok().is_some_and(|mut t| {
+                        if is_continuous && (p1 != 0 || p2 != 0) {
+                            t.on_wheel_continuous_xy(p1, p2)
+                        } else if d1 != 0 || d2 != 0 {
+                            t.on_wheel_discrete_xy(d1, d2)
+                        } else {
+                            false
+                        }
+                    });
                     if cancelled {
                         HOLD_GEN.fetch_add(1, Ordering::AcqRel);
                     }
@@ -1171,8 +1328,14 @@ mod platform {
                                 }
                             }
                             4..=7 => {
+                                let (dy, dx) = match bp.detail {
+                                    4 => (1, 0),
+                                    5 => (-1, 0),
+                                    6 => (0, -1),
+                                    _ => (0, 1),
+                                };
                                 if let Ok(mut st) = lock.lock()
-                                    && st.tracker.on_wheel_at(now)
+                                    && st.tracker.on_wheel_discrete_xy(dy, dx)
                                 {
                                     st.deadline = None;
                                     cv.notify_all();
@@ -1345,16 +1508,67 @@ mod tests {
         assert!(t.on_move(121, 200));
         assert!(!t.is_active());
 
-        // Wheel grace window: 1st tick within 80ms is tolerated, 2nd tick cancels.
+        // Discrete wheel tolerance: up to MIDDLE_HOLD_MAX_WHEEL_NOTCHES (3) are tolerated
+        // regardless of elapsed time, and the 4th notch cancels.
         t.on_down_at(50, 50, MIDDLE_HOLD_MAX_DRIFT_DIP, t0);
-        assert!(!t.on_wheel_at(t0 + Duration::from_millis(30)));
+        assert!(!t.on_wheel_discrete(0));
+        assert!(!t.on_wheel_discrete(1));
+        assert!(!t.on_wheel_discrete(1));
+        assert!(!t.on_wheel_discrete(1));
         assert!(t.is_active());
-        assert!(t.on_wheel_at(t0 + Duration::from_millis(50)));
+        assert!(t.on_wheel_discrete(1));
         assert!(!t.is_active());
 
-        // Wheel tick after 80ms cancels immediately on the first tick.
+        // Continuous scroll tolerance: ignores 0-delta phase events, allows cumulative
+        // points up to MIDDLE_HOLD_MAX_WHEEL_POINTS (60), and cancels once exceeded.
         t.on_down_at(50, 50, MIDDLE_HOLD_MAX_DRIFT_DIP, t0);
-        assert!(t.on_wheel_at(t0 + Duration::from_millis(120)));
+        assert!(!t.on_wheel_continuous(0));
+        assert!(!t.on_wheel_continuous(25));
+        assert!(!t.on_wheel_continuous(35));
+        assert!(t.is_active());
+        assert!(t.on_wheel_continuous(1));
+        assert!(!t.is_active());
+
+        // Windows high-resolution wheel raw deltas: 12 micro-events of 30 (= 360, 3 notches)
+        // stay active, and the next unit cancels.
+        t.on_down_at(50, 50, MIDDLE_HOLD_MAX_DRIFT_DIP, t0);
+        assert!(!t.on_wheel_raw_delta(0));
+        for _ in 0..12 {
+            assert!(!t.on_wheel_raw_delta(30));
+        }
+        assert!(t.is_active());
+        assert!(t.on_wheel_raw_delta(1));
+        assert!(!t.is_active());
+
+        // Alternating signed raw jitter (+30, -30, ...) stays active up to 960 travel
+        // (8 notches) with net displacement 0, then cancels once travel exceeds 960.
+        t.on_down_at(50, 50, MIDDLE_HOLD_MAX_DRIFT_DIP, t0);
+        for _ in 0..16 {
+            assert!(!t.on_wheel_raw_delta(30));
+            assert!(!t.on_wheel_raw_delta(-30));
+        }
+        assert!(t.is_active());
+        assert!(t.on_wheel_raw_delta(1));
+        assert!(!t.is_active());
+
+        // Alternating signed continuous jitter (+30, -30, ...) stays active up to 180pt
+        // travel with net displacement 0, then cancels once travel exceeds 180pt.
+        t.on_down_at(50, 50, MIDDLE_HOLD_MAX_DRIFT_DIP, t0);
+        for _ in 0..3 {
+            assert!(!t.on_wheel_continuous(30));
+            assert!(!t.on_wheel_continuous(-30));
+        }
+        assert!(t.is_active());
+        assert!(t.on_wheel_continuous(1));
+        assert!(!t.is_active());
+
+        // Independent per-axis net tracking: +300 Y and -300 X do not cancel each other
+        // (travel 600 <= 960, |net_y|=300 <= 360, |net_x|=300 <= 360); +61 Y cancels.
+        t.on_down_at(50, 50, MIDDLE_HOLD_MAX_DRIFT_DIP, t0);
+        assert!(!t.on_wheel_raw_delta_xy(300, 0));
+        assert!(!t.on_wheel_raw_delta_xy(0, -300));
+        assert!(t.is_active());
+        assert!(t.on_wheel_raw_delta_xy(61, 0));
         assert!(!t.is_active());
 
         // Explicit cancel -> timer does not fire.

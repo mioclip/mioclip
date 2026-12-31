@@ -69,6 +69,13 @@ pub struct RawMouseEvent {
     pub saw_ibeam: bool,
     /// `GetClipboardSequenceNumber()`, sampled before the target receives left button up.
     pub clipboard_sequence: u32,
+    /// Signed vertical scroll wheel delta (`WHEEL_DELTA` units where 120 = 1 notch,
+    /// or macOS continuous points when `wheel_continuous` is `true`).
+    pub wheel_dy: i32,
+    /// Signed horizontal scroll wheel delta (same units as `wheel_dy`).
+    pub wheel_dx: i32,
+    /// Whether `wheel_dy`/`wheel_dx` are continuous scroll points rather than `WHEEL_DELTA` units.
+    pub wheel_continuous: bool,
 }
 
 impl RawMouseEvent {
@@ -89,6 +96,9 @@ impl RawMouseEvent {
             cursor: 0,
             saw_ibeam: false,
             clipboard_sequence: 0,
+            wheel_dy: 0,
+            wheel_dx: 0,
+            wheel_continuous: false,
         }
     }
 
@@ -110,6 +120,9 @@ impl RawMouseEvent {
             cursor: 0,
             saw_ibeam: false,
             clipboard_sequence: 0,
+            wheel_dy: 0,
+            wheel_dx: 0,
+            wheel_continuous: false,
         }
     }
 }
@@ -581,6 +594,9 @@ mod tests {
             cursor: 0,
             saw_ibeam: false,
             clipboard_sequence: 0,
+            wheel_dy: 0,
+            wheel_dx: 0,
+            wheel_continuous: false,
         }
     }
 

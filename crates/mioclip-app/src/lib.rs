@@ -60,6 +60,11 @@ pub fn flush_on_exit() {
     backend::stats::flush_pending();
 }
 
+#[cfg(target_os = "macos")]
+pub fn try_run_internal_ocr_worker() -> Option<i32> {
+    backend::screen_ocr::try_run_internal_ocr_worker()
+}
+
 pub fn ensure_app_initialized() {
     APP_INIT.call_once(|| {
         backend::init_tracing();

@@ -299,6 +299,8 @@ mod windows_impl {
     /// the modifier keys, the cursor shape and the window rect have all moved on.
     fn snapshot(message: u32, info: &MSLLHOOKSTRUCT) -> Option<RawMouseEvent> {
         let mut saw_ibeam = false;
+        let mut wheel_dy: i32 = 0;
+        let mut wheel_dx: i32 = 0;
         let kind = match message {
             WM_LBUTTONDOWN => {
                 super::record_input_activity();
@@ -362,6 +364,13 @@ mod windows_impl {
                 }
             }
             WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+                let signed = ((info.mouseData >> 16) as i16) as i32;
+                let delta = if signed == 0 { 120 } else { signed };
+                if message == WM_MOUSEHWHEEL {
+                    wheel_dx = delta;
+                } else {
+                    wheel_dy = delta;
+                }
                 super::record_input_activity();
                 MouseEventKind::Wheel
             }
@@ -495,6 +504,9 @@ mod windows_impl {
             } else {
                 0
             },
+            wheel_dy,
+            wheel_dx,
+            wheel_continuous: false,
         })
     }
 
