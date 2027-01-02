@@ -55,7 +55,7 @@ Built with **pure Rust** and the **NSH (`nsh` 0.11.1)** native UI runtime, MioCl
 Visit the [Official Website](https://mioclip.github.io/) or [GitHub Releases](https://github.com/mioclip/mioclip/releases/latest) to download:
 
 - **Windows Installer (`*-setup.exe`)** *(recommended)*: Standard Inno Setup installer with start-menu shortcut, `mioclip://` one-click web install protocol registration, `.mioclipextz` / `.miocliprules` file associations, and clean uninstall.
-- **Portable Archive (`*-windows-x86_64.zip`)**: Extract anywhere and run `MioClip.exe` alongside its `nsh/` resource folder. Note: portable builds do not write to the registry, so use the in-app **Discover** tab or **Extensions → Install from URL** instead of `mioclip://` web one-click install.
+- **No-Installer Zip (`*-windows-x86_64.zip`)**: Extract anywhere and run `MioClip.exe` alongside its `nsh/` resource folder. Note: the no-installer build does not write to the registry, so use the in-app **Discover** tab or **Extensions → Install from URL** instead of `mioclip://` web one-click install.
 - **macOS Disk Image (`*-macos-arm64.dmg`)**: Drag `MioClip.app` into **Applications** (Apple Silicon `arm64`). Registers `.mioclipextz` / `.miocliprules` file associations and the `mioclip://` URL scheme (`x86_64` supported via source/custom build).
 - **Built-in Signed Updater**: Automatic update checks with priority mirror switching and signature verification.
 

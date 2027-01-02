@@ -55,7 +55,7 @@ https://github.com/user-attachments/assets/305e7b97-6d74-47ee-a752-aa7cce8de56b
 前往 [MioClip 官网](https://mioclip.github.io/zh/) 或 [GitHub Releases 最新发布页](https://github.com/mioclip/mioclip/releases/latest) 下载：
 
 - **Windows 安装包（`*-setup.exe`）**（推荐）：标准 Inno Setup 安装程序，支持开始菜单快捷方式、`mioclip://` 网页一键安装协议注册、`.mioclipextz` / `.miocliprules` 文件关联与规范卸载。
-- **免安装便携版（`*-windows-x86_64.zip`）**：解压后保持 `MioClip.exe` 与同级 `nsh/` 目录完整即可直接运行。注意：便携版不写注册表，不支持网页一键安装（请在客户端内使用「发现扩展」商店或「扩展 → 通过链接安装」）。
+- **免安装压缩包（`*-windows-x86_64.zip`）**：解压后保持 `MioClip.exe` 与同级 `nsh/` 目录完整即可直接运行。注意：免安装版不写注册表，不支持网页一键安装（请在客户端内使用「发现扩展」商店或「扩展 → 通过链接安装」）。
 - **macOS 磁盘镜像（`*-macos-arm64.dmg`）**：将 `MioClip.app` 拖入「应用程序」即可使用（默认提供 Apple Silicon `arm64` 包，关联 `.mioclipextz` / `.miocliprules` 与 `mioclip://` 协议，`x86_64` 可自行构建）。
 - **应用内签名热更新**：内置国内镜像优先级切换与签名校验，检查、下载与重启更新一键完成。
 

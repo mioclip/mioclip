@@ -24,7 +24,7 @@
 | **诊断日志与可观测性** | ✅ 已完成 | 有界 `5 MiB` 诊断日志查看器（异步写入、panic 崩溃日志、源筛选含 `ext:<id>`、防抖搜索、详细日志开关） |
 | **规则与订阅** | ✅ 已完成 | 应用/网址/工具条规则、600ms LRU 缓存、规则订阅管理（`.miocliprules` 文件关联） |
 | **安全与同步** | ✅ 已完成 | `secrets.json` 与 `secret_storage/` 系统加密（Windows DPAPI / macOS Keychain）、WebDAV / S3 云同步与备份 |
-| **分发与跨平台打包** | ✅ 已完成 | Windows 安装包 / 便携版（含 UAC 提权自更新）+ macOS Apple Silicon (`arm64`) DMG、Linux 便携打包测试工作流、签名自更新、`.mioclipextz`/`.miocliprules` 文件关联与 `mioclip://` 协议 |
+| **分发与跨平台打包** | ✅ 已完成 | Windows 安装包 / 免安装版（含 UAC 提权自更新）+ macOS Apple Silicon (`arm64`) DMG、Linux 便携打包测试工作流、签名自更新、`.mioclipextz`/`.miocliprules` 文件关联与 `mioclip://` 协议 |
 | **Linux 桌面支持与发行打包** | 🟡 进行中 | X11 / GTK 4 剪贴板监听、工具条触发、截图 OCR、AT-SPI2 捕获与便携打包工作流已完成，待真机回归并纳入正式 Release 产物 |
 
 ---

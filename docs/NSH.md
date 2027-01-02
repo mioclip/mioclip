@@ -4,7 +4,7 @@ Windows / macOS 版 NSH `0.11.1` 桌面界面，依托 `mioclip-runtime` 的取�
 
 在仓库根目录运行 `nsh check` 和 `nsh package --target windows`。解压 `.nsh/out/MioClip.zip` 后，保留 EXE 旁边的 `nsh` 资源目录。
 
-MioClip 默认开启自动划词。安装版和便携版共用 `%LOCALAPPDATA%\com.unifan.mioclip\`。只运行信任的扩展。
+MioClip 默认开启自动划词。安装版和免安装版共用 `%LOCALAPPDATA%\com.unifan.mioclip\`。只运行信任的扩展。
 
 ## 配置与同步边界
 
