@@ -20,12 +20,12 @@ fn seed_official_manifest_parses_cleanly_with_zero_incompatibilities() {
     let manifest = &mgr.manifests[OFFICIAL_SUBSCRIPTION_ID];
     #[cfg(target_os = "linux")]
     {
-        assert_eq!(manifest.version, "1.3.6");
+        assert_eq!(manifest.version, "1.3.7");
         assert!(manifest.items.is_empty());
     }
     #[cfg(target_os = "macos")]
     {
-        assert_eq!(manifest.version, "1.3.6");
+        assert_eq!(manifest.version, "1.3.7");
         assert_eq!(manifest.items.len(), 9);
         assert!(manifest.items.iter().all(|i| i.status
             == mioclip_core::manifest::RuleSupportStatus::Supported
@@ -33,7 +33,7 @@ fn seed_official_manifest_parses_cleanly_with_zero_incompatibilities() {
     }
     #[cfg(windows)]
     {
-        assert_eq!(manifest.items.len(), 13);
+        assert_eq!(manifest.items.len(), 14);
         assert!(
             manifest
                 .items
@@ -42,7 +42,7 @@ fn seed_official_manifest_parses_cleanly_with_zero_incompatibilities() {
         );
 
         let compiled = mgr.compile(&Settings::default());
-        assert_eq!(compiled.active_rule_count(), 13);
+        assert_eq!(compiled.active_rule_count(), 14);
         assert!(compiled.is_process_disabled("gameviewer.exe"));
         assert!(compiled.is_process_disabled("gameviewerserver.exe"));
         assert_eq!(
@@ -116,6 +116,32 @@ fn seed_official_manifest_parses_cleanly_with_zero_incompatibilities() {
             mintty_policy.paste_shortcut,
             mioclip_core::manifest::PasteShortcut::ShiftInsert
         );
+        let coodesker_rename = mioclip_core::manifest::WindowSnapshot {
+            process: "explorer.exe".to_owned(),
+            class_name: Some("_cls_xedit_".to_owned()),
+            root_class_name: Some("_cls_xedit_".to_owned()),
+            ..Default::default()
+        };
+        let coodesker_profile =
+            compiled.resolve_capture_profile(&coodesker_rename, None, None, None, None);
+        assert_eq!(
+            coodesker_profile.editable,
+            mioclip_core::manifest::EditablePolicy::Always
+        );
+        assert!(!coodesker_profile.suppress_non_ibeam);
+        let explorer_list = mioclip_core::manifest::WindowSnapshot {
+            process: "explorer.exe".to_owned(),
+            class_name: Some("CabinetWClass".to_owned()),
+            root_class_name: Some("CabinetWClass".to_owned()),
+            ..Default::default()
+        };
+        let explorer_profile =
+            compiled.resolve_capture_profile(&explorer_list, None, None, None, None);
+        assert_eq!(
+            explorer_profile.editable,
+            mioclip_core::manifest::EditablePolicy::Win32EditOnly
+        );
+        assert!(explorer_profile.suppress_non_ibeam);
     }
 
     let _ = fs::remove_dir_all(&dir);
@@ -135,7 +161,7 @@ fn seed_official_manifest_macos_rules_compile_and_match() {
         RulePlatform::Macos,
     )
     .expect("seed_official.json should parse cleanly for macOS");
-    assert_eq!(parsed.version, "1.3.6");
+    assert_eq!(parsed.version, "1.3.7");
     assert_eq!(parsed.items.len(), 9);
     assert!(
         parsed
@@ -339,7 +365,7 @@ fn toggle_rule_and_preserve_cache_on_upgrade_required_sync_error() {
     mgr.set_rule_enabled(OFFICIAL_SUBSCRIPTION_ID, "herdr-terminal", false)
         .unwrap();
     let compiled = mgr.compile(&Settings::default());
-    assert_eq!(compiled.active_rule_count(), 12);
+    assert_eq!(compiled.active_rule_count(), 13);
     assert_eq!(
         compiled.clipboard_policy_for_process("herdr-app.exe"),
         (None, true)
@@ -361,7 +387,7 @@ fn toggle_rule_and_preserve_cache_on_upgrade_required_sync_error() {
     // Existing healthy cached rules continue working despite remote v2 error.
     assert_eq!(
         reloaded.compile(&Settings::default()).active_rule_count(),
-        12
+        13
     );
 
     let _ = fs::remove_dir_all(&dir);
@@ -431,7 +457,7 @@ fn seed_upgrade_replaces_older_cached_official_and_blocks_remote_downgrade() {
 
     let mut mgr = SubscriptionManager::load_in(Some(dir.clone()));
     let manifest = &mgr.manifests[OFFICIAL_SUBSCRIPTION_ID];
-    assert_eq!(manifest.version, "1.3.6");
+    assert_eq!(manifest.version, "1.3.7");
     #[cfg(windows)]
     {
         assert!(manifest.items.iter().any(|i| i.id == "fork-git-client"));
@@ -457,7 +483,7 @@ fn seed_upgrade_replaces_older_cached_official_and_blocks_remote_downgrade() {
     }]);
 
     let after = SubscriptionManager::load_in(Some(dir.clone()));
-    assert_eq!(after.manifests[OFFICIAL_SUBSCRIPTION_ID].version, "1.3.6");
+    assert_eq!(after.manifests[OFFICIAL_SUBSCRIPTION_ID].version, "1.3.7");
     #[cfg(windows)]
     assert!(
         after.manifests[OFFICIAL_SUBSCRIPTION_ID]
