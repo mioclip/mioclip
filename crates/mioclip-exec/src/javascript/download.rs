@@ -153,17 +153,17 @@ pub(super) struct DownloadResult {
 #[cfg(test)]
 pub(super) static TEST_MIN_SEGMENT_BYTES_OVERRIDE: AtomicU64 = AtomicU64::new(0);
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 pub(super) struct MinSegmentOverrideGuard(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 impl Drop for MinSegmentOverrideGuard {
     fn drop(&mut self) {
         TEST_MIN_SEGMENT_BYTES_OVERRIDE.store(0, Ordering::Relaxed);
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 pub(super) fn override_min_segment_bytes(bytes: u64) -> MinSegmentOverrideGuard {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     let guard = LOCK
