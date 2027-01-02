@@ -20,12 +20,12 @@ fn seed_official_manifest_parses_cleanly_with_zero_incompatibilities() {
     let manifest = &mgr.manifests[OFFICIAL_SUBSCRIPTION_ID];
     #[cfg(target_os = "linux")]
     {
-        assert_eq!(manifest.version, "1.3.7");
+        assert_eq!(manifest.version, "1.3.8");
         assert!(manifest.items.is_empty());
     }
     #[cfg(target_os = "macos")]
     {
-        assert_eq!(manifest.version, "1.3.7");
+        assert_eq!(manifest.version, "1.3.8");
         assert_eq!(manifest.items.len(), 9);
         assert!(manifest.items.iter().all(|i| i.status
             == mioclip_core::manifest::RuleSupportStatus::Supported
@@ -116,19 +116,40 @@ fn seed_official_manifest_parses_cleanly_with_zero_incompatibilities() {
             mintty_policy.paste_shortcut,
             mioclip_core::manifest::PasteShortcut::ShiftInsert
         );
-        let coodesker_rename = mioclip_core::manifest::WindowSnapshot {
+        let coodesker_progman = mioclip_core::manifest::WindowSnapshot {
             process: "explorer.exe".to_owned(),
-            class_name: Some("_cls_xedit_".to_owned()),
-            root_class_name: Some("_cls_xedit_".to_owned()),
+            class_name: Some("Progman".to_owned()),
+            root_class_name: Some("Progman".to_owned()),
             ..Default::default()
         };
-        let coodesker_profile =
-            compiled.resolve_capture_profile(&coodesker_rename, None, None, None, None);
+        let coodesker_progman_profile =
+            compiled.resolve_capture_profile(&coodesker_progman, None, None, None, None);
         assert_eq!(
-            coodesker_profile.editable,
-            mioclip_core::manifest::EditablePolicy::Always
+            coodesker_progman_profile.editable,
+            mioclip_core::manifest::EditablePolicy::ClientCursors
         );
-        assert!(!coodesker_profile.suppress_non_ibeam);
+        assert_eq!(
+            coodesker_progman_profile.editable_cursors,
+            vec![mioclip_core::manifest::CursorKind::Ibeam]
+        );
+        assert!(coodesker_progman_profile.suppress_non_ibeam);
+        let coodesker_workerw = mioclip_core::manifest::WindowSnapshot {
+            process: "explorer.exe".to_owned(),
+            class_name: Some("WorkerW".to_owned()),
+            root_class_name: Some("WorkerW".to_owned()),
+            ..Default::default()
+        };
+        let coodesker_workerw_profile =
+            compiled.resolve_capture_profile(&coodesker_workerw, None, None, None, None);
+        assert_eq!(
+            coodesker_workerw_profile.editable,
+            mioclip_core::manifest::EditablePolicy::ClientCursors
+        );
+        assert_eq!(
+            coodesker_workerw_profile.editable_cursors,
+            vec![mioclip_core::manifest::CursorKind::Ibeam]
+        );
+        assert!(coodesker_workerw_profile.suppress_non_ibeam);
         let explorer_list = mioclip_core::manifest::WindowSnapshot {
             process: "explorer.exe".to_owned(),
             class_name: Some("CabinetWClass".to_owned()),
@@ -161,7 +182,7 @@ fn seed_official_manifest_macos_rules_compile_and_match() {
         RulePlatform::Macos,
     )
     .expect("seed_official.json should parse cleanly for macOS");
-    assert_eq!(parsed.version, "1.3.7");
+    assert_eq!(parsed.version, "1.3.8");
     assert_eq!(parsed.items.len(), 9);
     assert!(
         parsed
@@ -457,7 +478,7 @@ fn seed_upgrade_replaces_older_cached_official_and_blocks_remote_downgrade() {
 
     let mut mgr = SubscriptionManager::load_in(Some(dir.clone()));
     let manifest = &mgr.manifests[OFFICIAL_SUBSCRIPTION_ID];
-    assert_eq!(manifest.version, "1.3.7");
+    assert_eq!(manifest.version, "1.3.8");
     #[cfg(windows)]
     {
         assert!(manifest.items.iter().any(|i| i.id == "fork-git-client"));
@@ -483,7 +504,7 @@ fn seed_upgrade_replaces_older_cached_official_and_blocks_remote_downgrade() {
     }]);
 
     let after = SubscriptionManager::load_in(Some(dir.clone()));
-    assert_eq!(after.manifests[OFFICIAL_SUBSCRIPTION_ID].version, "1.3.7");
+    assert_eq!(after.manifests[OFFICIAL_SUBSCRIPTION_ID].version, "1.3.8");
     #[cfg(windows)]
     assert!(
         after.manifests[OFFICIAL_SUBSCRIPTION_ID]

@@ -202,6 +202,8 @@ pub fn is_win32_text_control_class(class_lower: &str) -> bool {
                 | "tdbmemo"
                 | "tunicodedit"
                 | "tunicodememo"
+                // Coodesker 2.0 ATL-superclassed Explorer rename Edit control.
+                | "_cls_xedit_"
         )
 }
 
@@ -763,6 +765,7 @@ mod tests {
             "tedit",
             "tmemo",
             "trichedit",
+            "_cls_xedit_",
         ] {
             assert!(is_win32_text_control_class(cls), "expected match: {cls}");
         }
